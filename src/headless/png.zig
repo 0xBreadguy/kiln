@@ -4,6 +4,7 @@
 const std = @import("std");
 const gl = @import("../gfx/gl.zig").c;
 const pool = @import("../pool.zig");
+const tmp_name = @import("../tmp_name.zig");
 
 /// Reads the full `width x height` RGBA8 framebuffer flipped to top-row-first order.
 pub fn readFramebufferRgba(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
@@ -936,17 +937,16 @@ pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: 
     }
 
     var tmp_buf: [640]u8 = undefined;
-    const tid = std.Thread.getCurrentId();
-    const ns: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ basename, tid, ns }) catch return error.UnsafeOutputPath;
+    const sfx = tmp_name.next();
+    const tmp_file_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.{d}.tmp", .{ basename, sfx.pid, sfx.seq, sfx.ns }) catch return error.UnsafeOutputPath;
 
-    const file = try cur_dir.createFile(tmp_name, .{ .exclusive = true });
-    errdefer cur_dir.deleteFile(tmp_name) catch {};
+    const file = try cur_dir.createFile(tmp_file_name, .{ .exclusive = true });
+    errdefer cur_dir.deleteFile(tmp_file_name) catch {};
     {
         defer file.close();
         try file.writeAll(bytes);
     }
-    try cur_dir.rename(tmp_name, basename);
+    try cur_dir.rename(tmp_file_name, basename);
 }
 
 pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, out_path: []const u8) !void {

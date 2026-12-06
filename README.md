@@ -94,7 +94,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v0.4.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v0.4.2
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -137,7 +137,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 wasm.root_module.addImport("kiln-core", kiln_dep.module("kiln-core"));
 ```
 
-**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig 0.14.1 emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
+**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig 0.14.1 emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, `std.Thread.getCurrentId()`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
 

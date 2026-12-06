@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository instructions for AI coding agents working on **Kiln** (`v0.4.0`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
+Repository instructions for AI coding agents working on **Kiln** (`v0.4.2`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
 
 ## Project overview
 
@@ -51,6 +51,7 @@ Do not break these without an explicit requirement and updated tests:
    - Always compile `deps/clay_impl.c` with `-std=c11 -fno-sanitize=undefined -DCLAY_DISABLE_SIMD` (`-DCLAY_DISABLE_SIMD` prevents ARM64 NEON hash collisions).
    - Keep `Clay__currentContext` thread-local (`__thread` on Clang/GCC so macOS `__STDC_NO_THREADS__` and Android `-femulated-tls` both isolate contexts).
    - On Android targets (`target.result.abi.isAndroid()`), keep `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>`, and `-mfloat-abi=softfp` on `arm`/`thumb`.
+   - Keep the layout, text atlas, and renderer path free of Zig `threadlocal`s, including `std.Thread.getCurrentId()` and Debug-only `std.Thread.Mutex` owner tracking. Zig 0.14.1 lowers them to native ELF TLS on Android, which bionic below API 29 cannot load. Use `src/tmp_name.zig` for temp-file suffixes. The CI Android job's TLS gate covers this through `kiln_android_smoke_render` in `tools/android_smoke.zig`.
 2. **Tagged-union `CustomElement` (`src/layout/custom.zig`):**
    - Keep `CustomElement.payload` a tagged union (`union(CustomKind)`). Zig 0.14.1 `ReleaseFast` miscompiles comptime-constant bare-union literals inside structs.
 3. **`kiln-core` freestanding boundary (`src/core.zig`):**

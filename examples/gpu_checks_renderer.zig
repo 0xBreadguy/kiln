@@ -747,6 +747,50 @@ fn checkReplayAfterUpload(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Rend
     }
 }
 
+// -----------------------------------------------------------------------------
+// glProgramBinary disk cache: cold write (temp file + atomic rename) then warm reload
+// -----------------------------------------------------------------------------
+fn checkProgramBinaryCache(allocator: std.mem.Allocator, caps: kiln.gfx.gl.GlCaps) !void {
+    const shaders = kiln.gfx.shaders;
+    if (!caps.has_program_binary) {
+        std.debug.print("[kiln-verify:renderer-ext] note: GL_NUM_PROGRAM_BINARY_FORMATS == 0; program-binary cache check skipped\n", .{});
+        return;
+    }
+    var name_buf: [64]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, ".kiln-progcache-check-{d}", .{std.time.nanoTimestamp()});
+    const cwd = std.fs.cwd();
+    try cwd.makeDir(name);
+    defer cwd.deleteTree(name) catch {};
+    const abs = try cwd.realpathAlloc(allocator, name);
+    defer allocator.free(abs);
+
+    shaders.setCacheDir(abs);
+    defer shaders.setCacheDir("");
+
+    var cold = shaders.ProgramCache.init(allocator, caps);
+    if (!cold.enabled) return fail("program cache not enabled for {s}", .{abs});
+    const cold_prog = try cold.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+    gl.glDeleteProgram(cold_prog);
+    cold.deinit(true);
+    if (cold.misses != 1 or cold.hits != 0) return fail("cold link: hits={d} misses={d}, want 0/1", .{ cold.hits, cold.misses });
+
+    var dir = try cwd.openDir(name, .{ .iterate = true });
+    defer dir.close();
+    var bins: usize = 0;
+    var it = dir.iterate();
+    while (try it.next()) |e| {
+        if (std.mem.endsWith(u8, e.name, ".tmp")) return fail("leftover temp file {s}", .{e.name});
+        if (std.mem.startsWith(u8, e.name, "ksh1_") and std.mem.endsWith(u8, e.name, ".bin")) bins += 1;
+    }
+    if (bins != 1) return fail("cold link wrote {d} cache files, want 1", .{bins});
+
+    var warm = shaders.ProgramCache.init(allocator, caps);
+    const warm_prog = try warm.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+    gl.glDeleteProgram(warm_prog);
+    warm.deinit(true);
+    if (warm.hits != 1 or warm.misses != 0) return fail("warm link: hits={d} misses={d}, want 1/0", .{ warm.hits, warm.misses });
+}
+
 /// Runs every renderer-extension GPU check on its own headless context.
 /// Call before creating any other GL context; returns an error on the first failed check.
 pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []const u8) !void {
@@ -770,10 +814,11 @@ pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []cons
     try checkPaintOrder(allocator, egl.fbo, r, layout);
     try checkClip(allocator, egl.fbo, r, layout);
     try checkImages(allocator, egl.fbo, r, layout);
+    try checkProgramBinaryCache(allocator, r.caps);
     try expectNoGlError("renderer extension checks");
 
     std.debug.print(
-        "[kiln-verify:renderer-ext] PASS: 16 textures -> 2 image draws (bit-exact), 40-card CustomPass -> 1 draw, 4-lane paint order, replayStable/replayPatched pixel-identical, stale-texture replay skipped safely\n",
+        "[kiln-verify:renderer-ext] PASS: 16 textures -> 2 image draws (bit-exact), 40-card CustomPass -> 1 draw, 4-lane paint order, replayStable/replayPatched pixel-identical, stale-texture replay skipped safely, program-binary cache write+reload\n",
         .{},
     );
 }
