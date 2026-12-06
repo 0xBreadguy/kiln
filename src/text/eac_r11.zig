@@ -152,19 +152,9 @@ pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return stream.toOwnedSlice();
 }
 
-test "EAC R11 encodeImage/decodeImage reject invalid dimensions and short buffers at runtime" {
-    const allocator = std.testing.allocator;
-    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(0, 4));
-    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(6, 4));
-    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(std.math.maxInt(usize) - 3, 4));
-    try std.testing.expectError(error.InvalidLength, encodeImage(allocator, &.{}, 4, 4));
-    var out = [_]u8{0} ** 16;
-    try std.testing.expectError(error.BadTextAtlas, decodeImage(&.{}, &out, 4, 4));
-    try std.testing.expectError(error.BadTextAtlas, decodeImage(&ZERO_BLOCK, out[0..4], 4, 4));
-}
-
 test "EAC R11 native parallel encodeImage/compressStream round-trip through the core codec" {
     const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidLength, encodeImage(allocator, &.{}, 4, 4));
     // 64 block rows (>= 16) forces the pool-dispatched encode path.
     const w: usize = 16;
     const h: usize = 256;

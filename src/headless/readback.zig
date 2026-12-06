@@ -990,3 +990,57 @@ pub fn convertHalfFloatToRgba16Le(
 
     convertRowsRange(src_bits, dst_u16, row_elems, height, 0, height, flip_y, use_nt);
 }
+
+test "readback convertHalfFloatToRgba16Le (all 65536 f16 incl NaN + threaded NT) and parallelCopyBytes" {
+    const allocator = std.testing.allocator;
+
+    // 1. Exhaustive 65,536 raw f16 bit patterns including all 2,046 NaNs, +/-Inf, subnormals, and negatives.
+    var all_in: [65536]f16 = undefined;
+    var all_out: [65536]u16 = undefined;
+    for (0..65536) |bits| {
+        all_in[bits] = @bitCast(@as(u16, @intCast(bits)));
+    }
+    convertHalfFloatToRgba16Le(&all_in, &all_out, 16384, 1, false);
+    for (0..65536) |bits| {
+        const h = all_in[bits];
+        const expected: u16 = if (std.math.isNan(h))
+            0
+        else blk: {
+            const f: f32 = std.math.clamp(@as(f32, @floatCast(h)), 0.0, 1.0);
+            break :blk std.mem.nativeToLittle(u16, @intFromFloat(@round(f * 65535.0)));
+        };
+        try std.testing.expectEqual(expected, all_out[bits]);
+    }
+
+    // 2. Threaded + non-temporal path (>= 262,144 pixels, height >= 64) with Y-flip.
+    const w: usize = 512;
+    const h: usize = 512;
+    const src = try allocator.alloc(f16, w * h * 4);
+    defer allocator.free(src);
+    const dst = try allocator.alloc(u16, w * h * 4);
+    defer allocator.free(dst);
+    for (0..w * h * 4) |i| {
+        src[i] = @bitCast(@as(u16, @truncate(i)));
+    }
+    convertHalfFloatToRgba16Le(src.ptr, dst.ptr, w, h, true);
+    for ([_]usize{ 0, 1, 63, 255, 511 }) |y| {
+        const sy = h - 1 - y;
+        for ([_]usize{ 0, 13, 257, 511 }) |x| {
+            for (0..4) |c| {
+                const bits: u16 = @bitCast(src[(sy * w + x) * 4 + c]);
+                try std.testing.expectEqual(all_out[bits], dst[(y * w + x) * 4 + c]);
+            }
+        }
+    }
+
+    // 3. parallelCopyBytes >= 1 MiB (exercises x86_64 movntdq + sfence copyWorker with unaligned head/tail).
+    const copy_len: usize = 1024 * 1024 + 37;
+    const raw_src = try allocator.alloc(u8, copy_len + 3);
+    defer allocator.free(raw_src);
+    const raw_dst = try allocator.alloc(u8, copy_len + 3);
+    defer allocator.free(raw_dst);
+    for (raw_src, 0..) |*b, i| b.* = @truncate(i *% 131 +% 7);
+    @memset(raw_dst, 0);
+    parallelCopyBytes(raw_src.ptr + 3, raw_dst.ptr + 1, copy_len);
+    try std.testing.expectEqualSlices(u8, raw_src[3 .. 3 + copy_len], raw_dst[1 .. 1 + copy_len]);
+}

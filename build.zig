@@ -147,7 +147,7 @@ pub fn build(b: *std.Build) void {
     });
     unit_tests.root_module.addImport("kiln-core", kiln_core_mod);
     unit_tests.addIncludePath(b.path("deps"));
-    addClayCSource(b, unit_tests.root_module, b.graph.host, "-O2", requested_android_api);
+    addClayCSource(b, unit_tests.root_module, b.graph.host, clay_opt_flag, requested_android_api);
     unit_tests.linkLibC();
     unit_tests.linkSystemLibrary("m");
     const run_unit_tests = b.addRunArtifact(unit_tests);
@@ -161,12 +161,25 @@ pub fn build(b: *std.Build) void {
     });
     const run_core_tests = b.addRunArtifact(core_tests);
 
+    const atlas_kiln_mod = if (target.query.isNative()) kiln_mod else blk: {
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{core_import},
+        });
+        m.addIncludePath(b.path("deps"));
+        addClayCSource(b, m, b.graph.host, clay_opt_flag, requested_android_api);
+        break :blk m;
+    };
+
     const atlas_tests = b.addTest(.{
         .root_source_file = b.path("src/text/atlas_tests.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     });
-    atlas_tests.root_module.addImport("kiln", kiln_mod);
+    atlas_tests.root_module.addImport("kiln", atlas_kiln_mod);
     atlas_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
     const brand = b.path("assets/fonts/PlusJakartaSans-Regular.ttf");
     const mono = b.path("assets/fonts/JetBrainsMono-Medium.ttf");
@@ -246,15 +259,18 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // 6. `zig build bench` — ReleaseFast Auto-Research Benchmark & Correctness Harness
     // -------------------------------------------------------------------------
-    const kiln_bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-        .imports = &.{core_import},
-    });
-    kiln_bench_mod.addIncludePath(b.path("deps"));
-    addClayCSource(b, kiln_bench_mod, target, "-O3", requested_android_api);
+    const kiln_bench_mod = if (optimize == .ReleaseFast) kiln_mod else blk: {
+        const m = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{core_import},
+        });
+        m.addIncludePath(b.path("deps"));
+        addClayCSource(b, m, target, "-O3", requested_android_api);
+        break :blk m;
+    };
 
     const bench_exe = b.addExecutable(.{
         .name = "kiln-bench",
@@ -309,15 +325,28 @@ pub fn build(b: *std.Build) void {
     if (!target.result.abi.isAndroid()) {
         smoke_android_step.dependOn(&b.addFail("smoke-android requires an Android -Dtarget (e.g. aarch64-linux-android.28 or arm-linux-androideabi.28 -Dcpu=baseline+v7a)").step);
     } else {
+        const android_smoke_opt: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSafe else optimize;
+        const android_kiln_mod = if (android_smoke_opt == optimize) kiln_mod else blk: {
+            const m = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = android_smoke_opt,
+                .link_libc = true,
+                .imports = &.{core_import},
+            });
+            m.addIncludePath(b.path("deps"));
+            addClayCSource(b, m, target, "-O2", requested_android_api);
+            break :blk m;
+        };
         const android_smoke = b.addStaticLibrary(.{
             .name = "kiln_android_smoke",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/android_smoke.zig"),
                 .target = target,
-                .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
+                .optimize = android_smoke_opt,
                 .link_libc = true,
                 .pic = true,
-                .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+                .imports = &.{.{ .name = "kiln", .module = android_kiln_mod }},
             }),
         });
         android_smoke.linkLibC();

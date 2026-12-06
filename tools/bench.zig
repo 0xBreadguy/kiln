@@ -25,22 +25,29 @@ fn nsToUs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000.0;
 }
 
+fn isSoftwareRenderer() bool {
+    const renderer_str = kiln.gfx.gl.getString(gl.GL_RENDERER);
+    return std.mem.indexOf(u8, renderer_str, "llvmpipe") != null or
+        std.mem.indexOf(u8, renderer_str, "Software") != null or
+        std.mem.indexOf(u8, renderer_str, "Apple Software") != null;
+}
+
 // -----------------------------------------------------------------------------
 // 1. 4K RGBA16F -> RGBA16LE Readback Conversion Benchmark
 // -----------------------------------------------------------------------------
 fn refHalfToU16Le(h: f16) u16 {
+    if (std.math.isNan(h)) return 0;
     const f: f32 = std.math.clamp(@as(f32, @floatCast(h)), 0.0, 1.0);
     return std.mem.nativeToLittle(u16, @intFromFloat(@round(f * 65535.0)));
 }
 
 fn benchReadback4k(allocator: std.mem.Allocator) !void {
-    // Exhaustive correctness check across all 65,536 possible f16 bit patterns (skipping NaN/Inf? Wait: check finite + Inf + negative + subnormal!)
+    // Exhaustive correctness check across all 65,536 raw f16 bit patterns (including NaN, +/-Inf, negative, subnormal).
     {
         var all_in: [65536]f16 = undefined;
         var all_out: [65536]u16 = undefined;
         for (0..65536) |bits| {
-            const h: f16 = @bitCast(@as(u16, @intCast(bits)));
-            all_in[bits] = if (std.math.isNan(h)) 0.0 else h;
+            all_in[bits] = @bitCast(@as(u16, @intCast(bits)));
         }
         kiln.headless.readback.convertHalfFloatToRgba16Le(&all_in, &all_out, 16384, 1, false);
         for (0..65536) |bits| {
@@ -114,12 +121,9 @@ fn benchReadback4k(allocator: std.mem.Allocator) !void {
     );
 
     // GPU ReadbackRing self-test & real 4K PBO benchmark (CPU convert vs GPU 2WxH RGBA8 quantize)
-    var hdr_fbo = kiln.headless.egl.EglHeadless.init(.{ .width = 64, .height = 64, .format = .rgba16f }) catch return;
+    var hdr_fbo = try kiln.headless.egl.EglHeadless.init(.{ .width = 64, .height = 64, .format = .rgba16f });
     defer hdr_fbo.deinit();
-    const renderer_str = kiln.gfx.gl.getString(gl.GL_RENDERER);
-    const is_software = std.mem.indexOf(u8, renderer_str, "llvmpipe") != null or
-        std.mem.indexOf(u8, renderer_str, "Software") != null or
-        std.mem.indexOf(u8, renderer_str, "Apple Software") != null;
+    const is_software = isSoftwareRenderer();
 
     const gw: i32 = if (is_software) 256 else 3840;
     const gh: i32 = if (is_software) 256 else 2160;
@@ -209,6 +213,22 @@ fn benchReadback4k(allocator: std.mem.Allocator) !void {
             },
         );
     } else {
+        // Exercise CPU fallback `pushAndPop` + zero-copy `pushTextureAndMap`/`MappedFrame.release`
+        // across rgba16, p010, and nv12 on software CI renderers too (~2 ms at 256x256).
+        _ = try ring.pushAndPop(hdr_fbo.fbo);
+        const cpu_frame = (try ring.flushLast()).?;
+        if (!std.mem.eql(u8, cpu_frame, std.mem.sliceAsBytes(expected_bytes))) {
+            return error.CpuFallbackReadbackMismatch;
+        }
+        if (gpu_ok) {
+            _ = try ring.pushTextureAndMap(hdr_fbo.color_tex);
+            const mapped = (try ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+            const map_ok = std.mem.eql(u8, mapped.bytes, std.mem.sliceAsBytes(expected_bytes));
+            mapped.release();
+            _ = try ring.flushLast();
+            if (!map_ok) return error.GpuQuantMismatch;
+        }
+
         var p010_ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .p010);
         defer p010_ring.deinit();
         const p010_ok = p010_ring.enableGpuQuantPack();
@@ -216,7 +236,22 @@ fn benchReadback4k(allocator: std.mem.Allocator) !void {
         defer nv12_ring.deinit();
         const nv12_ok = nv12_ring.enableGpuQuantPack();
         if (!p010_ok or !nv12_ok) return error.GpuYuvSelfTestFailed;
-        std.debug.print("[bench:readback_gpu] {d}x{d} rgba16={} p010={} nv12={} | gate=OK\n", .{ gw, gh, gpu_ok, p010_ok, nv12_ok });
+
+        _ = try p010_ring.pushTextureAndMap(hdr_fbo.color_tex);
+        const p010_map = (try p010_ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+        const p010_len = p010_map.bytes.len;
+        p010_map.release();
+        _ = try p010_ring.flushLast();
+        if (p010_len != guw * guh * 3) return error.GpuP010SizeMismatch;
+
+        _ = try nv12_ring.pushTextureAndMap(hdr_fbo.color_tex);
+        const nv12_map = (try nv12_ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+        const nv12_len = nv12_map.bytes.len;
+        nv12_map.release();
+        _ = try nv12_ring.flushLast();
+        if (nv12_len != (guw * guh * 3) / 2) return error.GpuNv12SizeMismatch;
+
+        std.debug.print("[bench:readback_gpu] {d}x{d} rgba16={} p010={} nv12={} (mapped+cpu_fallback) | gate=OK\n", .{ gw, gh, gpu_ok, p010_ok, nv12_ok });
     }
 }
 
@@ -659,38 +694,72 @@ fn buildDenseTimelineScene(
     return layout.endLayout();
 }
 
-fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
-    var egl = try kiln.headless.egl.EglHeadless.init(.{
-        .width = 1920,
-        .height = 1080,
-        .format = .rgba8,
-    });
-    defer egl.deinit();
-    egl.bind();
+const BenchGpuCtx = struct {
+    egl: kiln.headless.egl.EglHeadless,
+    renderer: *kiln.gfx.renderer.Renderer,
+    layout: *kiln.layout.clay.LayoutContext,
+    vp: BenchViewport = .{},
+    is_software: bool,
 
-    const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
-        .fb_width = 1920,
-        .fb_height = 1080,
-        .logical_width = 1920,
-        .logical_height = 1080,
-    }, demo_atlas_bytes);
-    defer renderer.deinit();
-    renderer.setMainFbo(egl.fbo);
+    fn init(allocator: std.mem.Allocator) !BenchGpuCtx {
+        var egl = try kiln.headless.egl.EglHeadless.init(.{
+            .width = 1920,
+            .height = 1080,
+            .format = .rgba8,
+        });
+        errdefer egl.deinit();
+        egl.bind();
 
-    const layout = try kiln.layout.clay.LayoutContext.init(allocator, .{
-        .width = 1920.0,
-        .height = 1080.0,
-        .max_elements = 4096,
-    }, kiln.text.atlas.TextAtlas.measureCallback, renderer.text_atlas.?);
-    defer layout.deinit();
+        const is_sw = isSoftwareRenderer();
+        const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
+            .fb_width = 1920,
+            .fb_height = 1080,
+            .logical_width = 1920,
+            .logical_height = 1080,
+        }, demo_atlas_bytes);
+        errdefer renderer.deinit();
+        renderer.setMainFbo(egl.fbo);
 
-    var vp = BenchViewport{};
+        const layout = try kiln.layout.clay.LayoutContext.init(allocator, .{
+            .width = 1920.0,
+            .height = 1080.0,
+            .max_elements = 4096,
+        }, kiln.text.atlas.TextAtlas.measureCallback, renderer.text_atlas.?);
+
+        return .{
+            .egl = egl,
+            .renderer = renderer,
+            .layout = layout,
+            .is_software = is_sw,
+        };
+    }
+
+    fn deinit(self: *BenchGpuCtx) void {
+        self.layout.deinit();
+        self.renderer.deinit();
+        self.egl.deinit();
+    }
+};
+
+fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, gpu: *BenchGpuCtx) !void {
+    const renderer = gpu.renderer;
+    const layout = gpu.layout;
+    const vp = &gpu.vp;
+
     var sem = kiln.layout.semantics.SemanticTree.init(allocator);
     defer sem.deinit();
 
-    // Warmup 5 frames with key=42
-    for (0..5) |i| {
-        const cmds = buildDenseTimelineScene(layout, &vp, 42, i);
+    // Cap timed frame counts on software renderers (Mesa llvmpipe / Apple Software Renderer)
+    // where medians are un-gated, while preserving full 120-frame hardware runs and all gates.
+    const warmup_frames: usize = if (gpu.is_software) 1 else 5;
+    const cached_frames: usize = if (gpu.is_software) 4 else 100;
+    const changed_frames: usize = if (gpu.is_software) 2 else 20;
+    const ui_frames: usize = cached_frames + changed_frames;
+    const retained_frames: usize = if (gpu.is_software) 4 else 120;
+
+    // Warmup with key=42
+    for (0..warmup_frames) |i| {
+        const cmds = buildDenseTimelineScene(layout, vp, 42, i);
         renderer.render(cmds, .{
             .logical_w = 1920,
             .logical_h = 1080,
@@ -702,26 +771,28 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     }
     gl.glFinish();
 
-    // Reset counters for 120-frame timed benchmark:
-    // 100 frames with unchanged key=100, then 20 frames with changing keys 101..120
+    // Reset counters for timed benchmark: `cached_frames` with key=100, then `changed_frames` with 101..
     vp.prepare_count = 0;
     vp.describe_count = 0;
-    var samples: [120]u64 = undefined;
-    var layout_samples: [120]u64 = undefined;
-    var render_samples: [120]u64 = undefined;
+    var samples_buf: [120]u64 = undefined;
+    var layout_buf: [120]u64 = undefined;
+    var render_buf: [120]u64 = undefined;
+    const samples = samples_buf[0..ui_frames];
+    const layout_samples = layout_buf[0..ui_frames];
+    const render_samples = render_buf[0..ui_frames];
     var last_draws: usize = 0;
-    for (0..120) |i| {
-        const key: u64 = if (i < 100) 100 else 100 + (i - 99);
+    for (0..ui_frames) |i| {
+        const key: u64 = if (i < cached_frames) 100 else 100 + (i - (cached_frames - 1));
         sem.reset();
         var timer = try std.time.Timer.start();
-        const cmds = buildDenseTimelineScene(layout, &vp, key, i);
+        const cmds = buildDenseTimelineScene(layout, vp, key, i);
         const t_layout = timer.read();
         renderer.render(cmds, .{
             .logical_w = 1920,
             .logical_h = 1080,
             .fb_w = 1920,
             .fb_h = 1080,
-            .frame_index = i + 5,
+            .frame_index = i + warmup_frames,
             .headless = true,
             .semantics = &sem,
         });
@@ -733,15 +804,20 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     }
     gl.glFinish();
 
-    // Pixel + semantic correctness gate: viewport blue pixel + 120 describe calls
-    const px = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, 1100, 200);
+    // Pixel, semantic describe, and .keyed viewport cache-hit gates
+    const px = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, 1100, 200);
     if (px[2] < 180 or px[0] > 80) {
         std.debug.print("[bench:dense_ui] FAIL viewport pixel gate: rgba=({d},{d},{d},{d})\n", .{ px[0], px[1], px[2], px[3] });
         return error.ViewportPixelGateFailed;
     }
-    if (vp.describe_count != 120) {
-        std.debug.print("[bench:dense_ui] FAIL semantic describe count: got {d}, expected 120\n", .{vp.describe_count});
+    if (vp.describe_count != ui_frames) {
+        std.debug.print("[bench:dense_ui] FAIL semantic describe count: got {d}, expected {d}\n", .{ vp.describe_count, ui_frames });
         return error.SemanticDescribeGateFailed;
+    }
+    const expected_prepares = 1 + changed_frames;
+    if (vp.prepare_count != expected_prepares) {
+        std.debug.print("[bench:dense_ui] FAIL keyed viewport prepare count: got {d}, expected {d}\n", .{ vp.prepare_count, expected_prepares });
+        return error.KeyedViewportPrepareGateFailed;
     }
 
     // Batching gate: the 4-lane batcher must not cost the rect/text-only path a single draw.
@@ -750,16 +826,15 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
         return error.DenseUiDrawCountGateFailed;
     }
 
-    const med_us = nsToUs(medianNs(&samples));
-    const med_layout_us = nsToUs(medianNs(&layout_samples));
-    const med_render_us = nsToUs(medianNs(&render_samples));
+    const med_us = nsToUs(medianNs(samples));
+    const med_layout_us = nsToUs(medianNs(layout_samples));
+    const med_render_us = nsToUs(medianNs(render_samples));
     std.debug.print(
-        "[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame (layout={d:.1} us, render={d:.1} us) | draws={d} | keyed_prepares={d}/120 | gate=OK\n",
-        .{ med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count },
+        "[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame (layout={d:.1} us, render={d:.1} us) | draws={d} | keyed_prepares={d}/{d} | gate=OK\n",
+        .{ med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count, ui_frames },
     );
 
-    // Retained dirty-patch replay benchmark (scrubbing active clip highlight across 120 frames
-    // via O(dirty) glBufferSubData without rebuilding Clay layout or orphaning the frame VBO).
+    // Retained dirty-patch replay benchmark (scrubbing active clip highlight via O(dirty) glBufferSubData)
     const cl = kiln.layout.clay;
     var clip_slots: [400]usize = undefined;
     for (0..400) |ci| {
@@ -767,9 +842,10 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     }
     const amber = [4]u8{ 217, 119, 6, 255 };
     const clear_col = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
-    var prev_active: usize = 119; // last frame of full rebuild loop was i=119
-    var retained_samples: [120]u64 = undefined;
-    for (0..120) |i| {
+    var prev_active: usize = (ui_frames - 1) % 400; // last frame of full rebuild loop
+    var retained_buf: [120]u64 = undefined;
+    const retained_samples = retained_buf[0..retained_frames];
+    for (0..retained_frames) |i| {
         const next_active = i % 400;
         const prev_track = prev_active / 20;
         const prev_base = [4]u8{ @intCast(34 + (prev_track * 7) % 30), 40, 54, 255 };
@@ -782,18 +858,18 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     }
     gl.glFinish();
 
-    // Verify patched clip #119 (last iteration) actually rendered amber at its bounding-box center.
+    // Verify last patched clip actually rendered amber at its bounding-box center.
     const last_elem = layout.getElementData(cl.idIndexed("clp", @intCast(prev_active)));
     if (!last_elem.found) return error.ClipBoundsNotFound;
     const cx: i32 = @intFromFloat(last_elem.boundingBox.x + last_elem.boundingBox.width - 6.0);
     const cy: i32 = @intFromFloat(last_elem.boundingBox.y + last_elem.boundingBox.height * 0.5);
-    const cpx = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, cx, cy);
+    const cpx = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, cx, cy);
     if (cpx[0] < 180 or cpx[1] < 90 or cpx[2] > 40) {
         std.debug.print("[bench:dense_ui_retained] FAIL patched clip pixel gate: rgba=({d},{d},{d},{d})\n", .{ cpx[0], cpx[1], cpx[2], cpx[3] });
         return error.PatchedClipPixelGateFailed;
     }
 
-    const ret_us = nsToUs(medianNs(&retained_samples));
+    const ret_us = nsToUs(medianNs(retained_samples));
     std.debug.print(
         "[bench:dense_ui_retained] 400-clip dirty-patch replay: median={d:.1} us/frame ({d:.1}x vs rebuild) | draws={d} | gate=OK\n",
         .{ ret_us, med_us / @max(ret_us, 0.1), renderer.draws },
@@ -973,27 +1049,14 @@ fn buildPassCardScene(layout: *kiln.layout.clay.LayoutContext, pass: *BenchCardP
     return layout.endLayout();
 }
 
-fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
+fn benchRendererExtensions(gpu: *BenchGpuCtx) !void {
     const cl = kiln.layout.clay;
-    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 1920, .height = 1080, .format = .rgba8 });
-    defer egl.deinit();
-    egl.bind();
+    const renderer = gpu.renderer;
+    const layout = gpu.layout;
 
-    const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
-        .fb_width = 1920,
-        .fb_height = 1080,
-        .logical_width = 1920,
-        .logical_height = 1080,
-    }, demo_atlas_bytes);
-    defer renderer.deinit();
-    renderer.setMainFbo(egl.fbo);
-
-    const layout = try cl.LayoutContext.init(allocator, .{
-        .width = 1920.0,
-        .height = 1080.0,
-        .max_elements = 4096,
-    }, kiln.text.atlas.TextAtlas.measureCallback, renderer.text_atlas.?);
-    defer layout.deinit();
+    const ext_warmup: usize = if (gpu.is_software) 1 else 5;
+    const ext_frames: usize = if (gpu.is_software) 2 else 60;
+    const ext_replay: usize = if (gpu.is_software) 2 else 60;
 
     const params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = 1920, .logical_h = 1080, .fb_w = 1920, .fb_h = 1080, .headless = true };
     const clear_col = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
@@ -1007,12 +1070,14 @@ fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
         const key = try std.fmt.bufPrint(&key_buf, "bench/img/{d}", .{t});
         _ = try renderer.textures.uploadRgba(key, 8, 8, &texels, .{});
     }
-    for (0..5) |_| renderer.render(buildImageGridScene(layout), params);
+    for (0..ext_warmup) |_| renderer.render(buildImageGridScene(layout), params);
     gl.glFinish();
 
-    var img_samples: [60]u64 = undefined;
-    var img_render_samples: [60]u64 = undefined;
-    for (0..60) |i| {
+    var img_samples_buf: [60]u64 = undefined;
+    var img_render_buf: [60]u64 = undefined;
+    const img_samples = img_samples_buf[0..ext_frames];
+    const img_render_samples = img_render_buf[0..ext_frames];
+    for (0..ext_frames) |i| {
         var timer = try std.time.Timer.start();
         const cmds = buildImageGridScene(layout);
         const t_layout = timer.read();
@@ -1029,15 +1094,16 @@ fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
     }
     for ([_]usize{ 0, 7, 8, 15 }) |row| {
         const bb = layout.getElementData(cl.idIndexed("img-cell", @intCast(row * 16 + 5))).boundingBox;
-        const px = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, @intFromFloat(bb.x + 28), @intFromFloat(bb.y + 28));
+        const px = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @intFromFloat(bb.x + 28), @intFromFloat(bb.y + 28));
         if (!std.mem.eql(u8, &px, &benchImageColor(row))) {
             std.debug.print("[bench:image_lane] FAIL pixel gate row {d}: rgba=({d},{d},{d},{d})\n", .{ row, px[0], px[1], px[2], px[3] });
             return error.ImageLanePixelGateFailed;
         }
     }
     if (!renderer.retainedFrameValid()) return error.ImageLaneRetainedGateFailed;
-    var img_replay_samples: [60]u64 = undefined;
-    for (&img_replay_samples) |*s| {
+    var img_replay_buf: [60]u64 = undefined;
+    const img_replay_samples = img_replay_buf[0..ext_replay];
+    for (img_replay_samples) |*s| {
         var timer = try std.time.Timer.start();
         renderer.replayStable(clear_col);
         s.* = timer.read();
@@ -1046,7 +1112,7 @@ fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
     if (renderer.image_draws != img_image_draws) return error.ImageLaneReplayGateFailed;
     std.debug.print(
         "[bench:image_lane] 256 images / 16 textures: median={d:.1} us/frame (render={d:.1} us) | draws={d} (image={d}) | replay={d:.1} us | gate=OK\n",
-        .{ nsToUs(medianNs(&img_samples)), nsToUs(medianNs(&img_render_samples)), img_draws, img_image_draws, nsToUs(medianNs(&img_replay_samples)) },
+        .{ nsToUs(medianNs(img_samples)), nsToUs(medianNs(img_render_samples)), img_draws, img_image_draws, nsToUs(medianNs(img_replay_samples)) },
     );
 
     // --- 5b. Batched CustomPass: 400 cards (queueSdfRect + queuePassInstance + queueText) ---
@@ -1057,12 +1123,14 @@ fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
     pass.init();
     defer pass.deinit();
 
-    for (0..5) |_| renderer.render(buildPassCardScene(layout, &pass, &labels), params);
+    for (0..ext_warmup) |_| renderer.render(buildPassCardScene(layout, &pass, &labels), params);
     gl.glFinish();
     pass.draw_calls = 0;
-    var pass_samples: [60]u64 = undefined;
-    var pass_render_samples: [60]u64 = undefined;
-    for (0..60) |i| {
+    var pass_samples_buf: [60]u64 = undefined;
+    var pass_render_buf: [60]u64 = undefined;
+    const pass_samples = pass_samples_buf[0..ext_frames];
+    const pass_render_samples = pass_render_buf[0..ext_frames];
+    for (0..ext_frames) |i| {
         var timer = try std.time.Timer.start();
         const cmds = buildPassCardScene(layout, &pass, &labels);
         const t_layout = timer.read();
@@ -1073,32 +1141,33 @@ fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
     gl.glFinish();
     const pass_draws = renderer.draws;
     // One batch per frame: [401 rects][400 pass instances][400 labels] -> 3 draws, 1 pass.draw.
-    if (pass.draw_calls != 60 or pass.last_count != 400 or renderer.pass_draws != 1 or pass_draws != 3) {
+    if (pass.draw_calls != ext_frames or pass.last_count != 400 or renderer.pass_draws != 1 or pass_draws != 3) {
         std.debug.print(
-            "[bench:custom_pass] FAIL batching gate: pass.draw={d}/60 frames, instances={d}, draws={d} (pass={d}), want 60 / 400 / 3 (1)\n",
-            .{ pass.draw_calls, pass.last_count, pass_draws, renderer.pass_draws },
+            "[bench:custom_pass] FAIL batching gate: pass.draw={d}/{d} frames, instances={d}, draws={d} (pass={d}), want {d} / 400 / 3 (1)\n",
+            .{ pass.draw_calls, ext_frames, pass.last_count, pass_draws, renderer.pass_draws, ext_frames },
         );
         return error.CustomPassBatchingGateFailed;
     }
     const card_bb = layout.getElementData(cl.idIndexed("pass-card", 399)).boundingBox;
-    const card_px = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, @intFromFloat(card_bb.x + card_bb.width - 8), @intFromFloat(card_bb.y + card_bb.height * 0.5));
+    const card_px = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @intFromFloat(card_bb.x + card_bb.width - 8), @intFromFloat(card_bb.y + card_bb.height * 0.5));
     if (!std.mem.eql(u8, &card_px, &[4]u8{ 51, 102, 204, 255 })) {
         std.debug.print("[bench:custom_pass] FAIL pixel gate: rgba=({d},{d},{d},{d})\n", .{ card_px[0], card_px[1], card_px[2], card_px[3] });
         return error.CustomPassPixelGateFailed;
     }
     if (!renderer.retainedFrameValid()) return error.CustomPassRetainedGateFailed;
-    var pass_replay_samples: [60]u64 = undefined;
-    for (&pass_replay_samples) |*s| {
+    var pass_replay_buf: [60]u64 = undefined;
+    const pass_replay_samples = pass_replay_buf[0..ext_replay];
+    for (pass_replay_samples) |*s| {
         var timer = try std.time.Timer.start();
         renderer.replayStable(clear_col);
         s.* = timer.read();
     }
     gl.glFinish();
-    if (pass.draw_calls != 120) return error.CustomPassReplayGateFailed;
+    if (pass.draw_calls != ext_frames + ext_replay) return error.CustomPassReplayGateFailed;
     if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
     std.debug.print(
         "[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay={d:.1} us | gate=OK\n",
-        .{ nsToUs(medianNs(&pass_samples)), nsToUs(medianNs(&pass_render_samples)), pass_draws, renderer.pass_draws, nsToUs(medianNs(&pass_replay_samples)) },
+        .{ nsToUs(medianNs(pass_samples)), nsToUs(medianNs(pass_render_samples)), pass_draws, renderer.pass_draws, nsToUs(medianNs(pass_replay_samples)) },
     );
 }
 
@@ -1118,6 +1187,12 @@ pub fn main() !void {
         try benchPngSize(allocator, "1080p", 1920, 1080, 5);
         try benchPngSize(allocator, "4k", 3840, 2160, 3);
     }
-    if (filter == null or std.mem.eql(u8, filter.?, "ui")) try benchDenseUiAndKeyedVp(allocator);
-    if (filter == null or std.mem.eql(u8, filter.?, "ext")) try benchRendererExtensions(allocator);
+    const run_ui = filter == null or std.mem.eql(u8, filter.?, "ui");
+    const run_ext = filter == null or std.mem.eql(u8, filter.?, "ext");
+    if (run_ui or run_ext) {
+        var gpu = try BenchGpuCtx.init(allocator);
+        defer gpu.deinit();
+        if (run_ui) try benchDenseUiAndKeyedVp(allocator, &gpu);
+        if (run_ext) try benchRendererExtensions(&gpu);
+    }
 }
