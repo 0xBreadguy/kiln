@@ -750,6 +750,47 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
         "[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame (layout={d:.1} us, render={d:.1} us) | draws={d} | keyed_prepares={d}/120 | gate=OK\n",
         .{ med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count },
     );
+
+    // Retained dirty-patch replay benchmark (scrubbing active clip highlight across 120 frames
+    // via O(dirty) glBufferSubData without rebuilding Clay layout or orphaning the frame VBO).
+    const cl = kiln.layout.clay;
+    var clip_slots: [400]usize = undefined;
+    for (0..400) |ci| {
+        clip_slots[ci] = renderer.findRectSlot(cl.idIndexed("clp", @intCast(ci)).id) orelse return error.ClipSlotNotFound;
+    }
+    const amber = [4]u8{ 217, 119, 6, 255 };
+    const clear_col = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
+    var prev_active: usize = 119; // last frame of full rebuild loop was i=119
+    var retained_samples: [120]u64 = undefined;
+    for (0..120) |i| {
+        const next_active = i % 400;
+        const prev_track = prev_active / 20;
+        const prev_base = [4]u8{ @intCast(34 + (prev_track * 7) % 30), 40, 54, 255 };
+        var t = try std.time.Timer.start();
+        renderer.patchRectColor(clip_slots[prev_active], prev_base, prev_base);
+        renderer.patchRectColor(clip_slots[next_active], amber, amber);
+        renderer.replayPatched(clear_col);
+        retained_samples[i] = t.read();
+        prev_active = next_active;
+    }
+    gl.glFinish();
+
+    // Verify patched clip #119 (last iteration) actually rendered amber at its bounding-box center.
+    const last_elem = layout.getElementData(cl.idIndexed("clp", @intCast(prev_active)));
+    if (!last_elem.found) return error.ClipBoundsNotFound;
+    const cx: i32 = @intFromFloat(last_elem.boundingBox.x + last_elem.boundingBox.width - 6.0);
+    const cy: i32 = @intFromFloat(last_elem.boundingBox.y + last_elem.boundingBox.height * 0.5);
+    const cpx = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, cx, cy);
+    if (cpx[0] < 180 or cpx[1] < 90 or cpx[2] > 40) {
+        std.debug.print("[bench:dense_ui_retained] FAIL patched clip pixel gate: rgba=({d},{d},{d},{d})\n", .{ cpx[0], cpx[1], cpx[2], cpx[3] });
+        return error.PatchedClipPixelGateFailed;
+    }
+
+    const ret_us = nsToUs(medianNs(&retained_samples));
+    std.debug.print(
+        "[bench:dense_ui_retained] 400-clip dirty-patch replay: median={d:.1} us/frame ({d:.1}x vs rebuild) | draws={d} | gate=OK\n",
+        .{ ret_us, med_us / @max(ret_us, 0.1), renderer.draws },
+    );
 }
 
 pub fn main() !void {

@@ -189,6 +189,9 @@ pub const Renderer = struct {
     text_tile_nodes: std.ArrayList(TileNode),
     text_batch_start: usize = 0,
     rect_instances: std.ArrayList(SdfInstance),
+    rect_elem_ids: std.ArrayList(u32),
+    dirty_rect_ranges: [8]DrawSpan = undefined,
+    dirty_rect_count: usize = 0,
     rect_batch_start: usize = 0,
     draw_list: std.ArrayList(DrawOp),
     prepared_viewports: std.ArrayList(PreparedViewport),
@@ -253,6 +256,7 @@ pub const Renderer = struct {
             .text_bounds = std.ArrayList(Bounds).init(allocator),
             .text_tile_nodes = std.ArrayList(TileNode).init(allocator),
             .rect_instances = std.ArrayList(SdfInstance).init(allocator),
+            .rect_elem_ids = std.ArrayList(u32).init(allocator),
             .draw_list = std.ArrayList(DrawOp).init(allocator),
             .prepared_viewports = std.ArrayList(PreparedViewport).init(allocator),
             .cached_viewports = std.ArrayList(CachedViewport).init(allocator),
@@ -333,6 +337,7 @@ pub const Renderer = struct {
         self.text_bounds.deinit();
         self.text_tile_nodes.deinit();
         self.rect_instances.deinit();
+        self.rect_elem_ids.deinit();
         self.draw_list.deinit();
         self.prepared_viewports.deinit();
         self.cached_viewports.deinit();
@@ -425,6 +430,8 @@ pub const Renderer = struct {
         self.text_instances.clearRetainingCapacity();
         self.clearTextSpatial();
         self.rect_instances.clearRetainingCapacity();
+        self.rect_elem_ids.clearRetainingCapacity();
+        self.dirty_rect_count = 0;
         self.draw_list.clearRetainingCapacity();
         self.prepared_viewports.clearRetainingCapacity();
         self.text_batch_start = 0;
@@ -457,7 +464,7 @@ pub const Renderer = struct {
                     const rd = cmd.renderData.rectangle;
                     const col = clayColorU8(rd.backgroundColor);
                     if (col[3] > 0) {
-                        self.drawSdfRect(bb, .{
+                        self.drawSdfRect(bb, cmd.id, .{
                             .col_top = col,
                             .col_bot = col,
                             .radii = .{ rd.cornerRadius.topLeft, rd.cornerRadius.topRight, rd.cornerRadius.bottomRight, rd.cornerRadius.bottomLeft },
@@ -469,7 +476,7 @@ pub const Renderer = struct {
                     const bw: f32 = @floatFromInt(@max(bd.width.left, @max(bd.width.top, @max(bd.width.right, bd.width.bottom))));
                     const col = clayColorU8(bd.color);
                     if (bw > 0.0 and col[3] > 0) {
-                        self.drawSdfRect(bb, .{
+                        self.drawSdfRect(bb, 0, .{
                             .border_col = col,
                             .border_w = bw,
                             .radii = .{ bd.cornerRadius.topLeft, bd.cornerRadius.topRight, bd.cornerRadius.bottomRight, bd.cornerRadius.bottomLeft },
@@ -527,7 +534,7 @@ pub const Renderer = struct {
                 clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
                     if (cmd.renderData.custom.customData) |raw_ptr| {
                         const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
-                        self.queueCustom(bb, elem, &next_vp_idx);
+                        self.queueCustom(bb, cmd.id, elem, &next_vp_idx);
                     }
                 },
                 else => {},
@@ -540,6 +547,78 @@ pub const Renderer = struct {
 
     /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
     pub fn replayStable(self: *Renderer, clear_color: [4]f32) void {
+        self.clear(clear_color, false);
+        self.setBlend(true);
+        self.submitFrame(false);
+        self.setScissor(false);
+    }
+
+    /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`.
+    pub fn findRectSlot(self: *const Renderer, elem_id: u32) ?usize {
+        if (elem_id == 0) return null;
+        for (self.rect_elem_ids.items, 0..) |id, idx| {
+            if (id == elem_id) return idx;
+        }
+        return null;
+    }
+
+    fn markRectDirty(self: *Renderer, slot: usize) void {
+        if (self.dirty_rect_count < self.dirty_rect_ranges.len) {
+            // Coalesce with last range if adjacent or overlapping.
+            if (self.dirty_rect_count > 0) {
+                const last = &self.dirty_rect_ranges[self.dirty_rect_count - 1];
+                if (slot >= last.first and slot <= last.end) {
+                    if (slot == last.end) last.end = slot + 1;
+                    return;
+                }
+            }
+            self.dirty_rect_ranges[self.dirty_rect_count] = .{ .first = slot, .end = slot + 1 };
+            self.dirty_rect_count += 1;
+        } else {
+            var lo = slot;
+            var hi = slot + 1;
+            for (self.dirty_rect_ranges[0..self.dirty_rect_count]) |r| {
+                lo = @min(lo, r.first);
+                hi = @max(hi, r.end);
+            }
+            self.dirty_rect_ranges[0] = .{ .first = lo, .end = hi };
+            self.dirty_rect_count = 1;
+        }
+    }
+
+    /// Updates a retained SDF rect's fill color in-place for O(dirty) `replayPatched()` uploads.
+    pub fn patchRectColor(self: *Renderer, slot: usize, fill_top: [4]u8, fill_bottom: [4]u8) void {
+        if (slot >= self.rect_instances.items.len) return;
+        const inst = &self.rect_instances.items[slot];
+        if (std.mem.eql(u8, &inst.color_top, &fill_top) and std.mem.eql(u8, &inst.color_bottom, &fill_bottom)) return;
+        inst.color_top = fill_top;
+        inst.color_bottom = fill_bottom;
+        self.markRectDirty(slot);
+    }
+
+    /// Updates a retained SDF rect's progress/meter fill fraction and accent color in-place.
+    pub fn patchRectFillFraction(self: *Renderer, slot: usize, fill_frac: f32, accent: [4]u8) void {
+        if (slot >= self.rect_instances.items.len) return;
+        const inst = &self.rect_instances.items[slot];
+        inst.params[1] = fill_frac;
+        inst.fill_accent = accent;
+        self.markRectDirty(slot);
+    }
+
+    /// Uploads only dirty patched `SdfInstance` ranges via `glBufferSubData` and replays the
+    /// retained GPU draw list without running Clay layout or rebuilding/orphaning the frame VBO.
+    pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
+        if (self.dirty_rect_count > 0 and self.rect_instances.items.len > 0) {
+            const vbo_slot = self.frame_ring_idx;
+            const rect_base = std.mem.sliceAsBytes(self.text_instances.items).len;
+            const stride = @sizeOf(SdfInstance);
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[vbo_slot]);
+            for (self.dirty_rect_ranges[0..self.dirty_rect_count]) |r| {
+                const slice = std.mem.sliceAsBytes(self.rect_instances.items[r.first..r.end]);
+                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(rect_base + r.first * stride), @intCast(slice.len), slice.ptr);
+            }
+            self.dirty_rect_count = 0;
+        }
         self.clear(clear_color, false);
         self.setBlend(true);
         self.submitFrame(false);
@@ -716,11 +795,11 @@ pub const Renderer = struct {
         };
     }
 
-    fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
+    fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
         switch (elem.kind) {
             .sdf_rect => {
                 const p = elem.payload.sdf_rect;
-                self.drawSdfRect(bb, .{
+                self.drawSdfRect(bb, elem_id, .{
                     .col_top = floatColorU8(p.fill_top),
                     .col_bot = floatColorU8(p.fill_bottom),
                     .border_col = floatColorU8(p.border_color),
@@ -773,7 +852,7 @@ pub const Renderer = struct {
         self.draw_list.append(op) catch {};
     }
 
-    fn drawSdfRect(self: *Renderer, bb: clay.Clay_BoundingBox, s: SdfStyle) void {
+    fn drawSdfRect(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, s: SdfStyle) void {
         const margin: f32 = if (s.glow_str > 0.001) @max(s.glow_spread, 4.0) else 1.5;
         const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
         const bounds = Bounds.fromRect(rect);
@@ -801,7 +880,10 @@ pub const Renderer = struct {
             .glow = .{ s.glow_col[0], s.glow_col[1], s.glow_col[2], s.glow_str },
             .params = .{ s.glow_spread, s.fill_frac },
             .fill_accent = s.fill_accent,
-        }) catch {};
+        }) catch return;
+        self.rect_elem_ids.append(elem_id) catch {
+            _ = self.rect_instances.pop();
+        };
     }
 
     fn drawText(
