@@ -19,6 +19,9 @@ pub const GL_RGBA16F: c.GLenum = 0x881A;
 pub const GL_HALF_FLOAT: c.GLenum = 0x140B;
 pub const GL_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FE;
 pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: c.GLenum = 0x84FF;
+pub const GL_UNPACK_ROW_LENGTH: c.GLenum = 0x0CF2;
+pub const GL_UNPACK_SKIP_ROWS: c.GLenum = 0x0CF3;
+pub const GL_UNPACK_SKIP_PIXELS: c.GLenum = 0x0CF4;
 pub const GL_PIXEL_PACK_BUFFER: c.GLenum = 0x88EB;
 
 pub const GlCaps = struct {
