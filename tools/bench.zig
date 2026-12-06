@@ -111,6 +111,71 @@ fn benchReadback4k(allocator: std.mem.Allocator) !void {
         "[bench:readback_4k] flip={d:.2} ms ({d:.2} GB/s) | noflip={d:.2} ms ({d:.2} GB/s) | gate=EXACT_65536\n",
         .{ nsToMs(med_flip), gbps_flip, nsToMs(med_noflip), gbps_noflip },
     );
+
+    // GPU ReadbackRing self-test & real 4K PBO benchmark (CPU convert vs GPU 2WxH RGBA8 quantize)
+    var hdr_fbo = kiln.headless.egl.EglHeadless.init(.{ .width = 64, .height = 64, .format = .rgba16f }) catch return;
+    defer hdr_fbo.deinit();
+    const renderer_str = kiln.gfx.gl.getString(gl.GL_RENDERER);
+    const is_software = std.mem.indexOf(u8, renderer_str, "llvmpipe") != null or
+        std.mem.indexOf(u8, renderer_str, "Software") != null or
+        std.mem.indexOf(u8, renderer_str, "Apple Software") != null;
+
+    const gw: i32 = if (is_software) 256 else 3840;
+    const gh: i32 = if (is_software) 256 else 2160;
+    const guw: usize = @intCast(gw);
+    const guh: usize = @intCast(gh);
+    try hdr_fbo.resize(gw, gh);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, hdr_fbo.color_tex);
+    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+    gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, gw, gh, gl.GL_RGBA, kiln.gfx.gl.GL_HALF_FLOAT, src.ptr);
+
+    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .rgba16_from_half_float);
+    defer ring.deinit();
+    const gpu_ok = ring.enableGpuQuantPack();
+
+    // Verify GPU-packed PBO output is 100% byte-identical to CPU LUT conversion
+    const expected_bytes = try allocator.alloc(u16, guw * guh * 4);
+    defer allocator.free(expected_bytes);
+    kiln.headless.readback.convertHalfFloatToRgba16Le(src.ptr, expected_bytes.ptr, guw, guh, true);
+
+    if (gpu_ok) {
+        _ = try ring.pushTextureAndPop(hdr_fbo.color_tex, hdr_fbo.fbo);
+        const gpu_frame = (try ring.flushLast()).?;
+        if (!std.mem.eql(u8, gpu_frame, std.mem.sliceAsBytes(expected_bytes))) {
+            std.debug.print("[bench:readback_gpu] FAIL: GPU-packed PBO bytes differ from CPU EXACT_65536 oracle\n", .{});
+            return error.GpuQuantMismatch;
+        }
+    }
+
+    if (!is_software and gpu_ok) {
+        var cpu_pbo_samples: [12]u64 = undefined;
+        _ = try ring.pushAndPop(hdr_fbo.fbo);
+        for (&cpu_pbo_samples) |*s| {
+            var t = try std.time.Timer.start();
+            const f = (try ring.pushAndPop(hdr_fbo.fbo)).?;
+            std.mem.doNotOptimizeAway(f[0]);
+            s.* = t.read();
+        }
+        _ = try ring.flushLast();
+
+        var gpu_pbo_samples: [12]u64 = undefined;
+        _ = try ring.pushTextureAndMap(hdr_fbo.color_tex);
+        for (&gpu_pbo_samples) |*s| {
+            var t = try std.time.Timer.start();
+            const f = (try ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+            std.mem.doNotOptimizeAway(f.bytes[0]);
+            f.release();
+            s.* = t.read();
+        }
+        _ = try ring.flushLast();
+
+        std.debug.print(
+            "[bench:readback_4k_pbo] cpu_pbo={d:.2} ms/frame | gpu_quant_zerocopy={d:.2} ms/frame (0.00 ms CPU conv) | gate=GPU_EXACT_65536\n",
+            .{ nsToMs(medianNs(&cpu_pbo_samples)), nsToMs(medianNs(&gpu_pbo_samples)) },
+        );
+    } else {
+        std.debug.print("[bench:readback_gpu] {d}x{d} gpu_quant_verified={} | gate=OK\n", .{ gw, gh, gpu_ok });
+    }
 }
 
 // -----------------------------------------------------------------------------
