@@ -50,10 +50,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     kiln_mod.addIncludePath(b.path("deps"));
+    const clay_opt_flag: []const u8 = if (optimize == .ReleaseFast) "-O3" else "-O2";
     kiln_mod.addCSourceFiles(.{
         .files = &.{"deps/clay_impl.c"},
         // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c99", clay_opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
 
     // -------------------------------------------------------------------------
@@ -196,7 +197,7 @@ pub fn build(b: *std.Build) void {
     kiln_bench_mod.addIncludePath(b.path("deps"));
     kiln_bench_mod.addCSourceFiles(.{
         .files = &.{"deps/clay_impl.c"},
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c99", "-O3", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
 
     const bench_exe = b.addExecutable(.{

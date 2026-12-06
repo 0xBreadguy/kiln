@@ -14,18 +14,19 @@ const semantics_mod = @import("../layout/semantics.zig");
 
 const SCISSOR_STACK_MAX: usize = 32;
 const FRAME_RING_SLOTS: usize = 3;
-const TEXT_QUADS_PER_WINDOW = @as(usize, std.math.maxInt(u16)) / 4;
 
+/// Compact SDF rect instance (88 bytes vs 136 bytes): 8-bit normalized RGBA colors
+/// unpack directly into `vec4` attributes on GLES 3.0 and Desktop OpenGL 4.1 Core.
 const SdfInstance = extern struct {
     rect: [4]f32,
     geometry: [4]f32,
     radii: [4]f32,
-    color_top: [4]f32,
-    color_bottom: [4]f32,
-    border_color: [4]f32,
+    color_top: [4]u8,
+    color_bottom: [4]u8,
+    border_color: [4]u8,
     glow: [4]f32,
     params: [2]f32,
-    fill_accent: [4]f32,
+    fill_accent: [4]u8,
 };
 
 const Bounds = struct {
@@ -48,16 +49,16 @@ const Bounds = struct {
 };
 
 const SdfStyle = struct {
-    col_top: [4]f32 = .{ 0, 0, 0, 0 },
-    col_bot: [4]f32 = .{ 0, 0, 0, 0 },
-    border_col: [4]f32 = .{ 0, 0, 0, 0 },
+    col_top: [4]u8 = .{ 0, 0, 0, 0 },
+    col_bot: [4]u8 = .{ 0, 0, 0, 0 },
+    border_col: [4]u8 = .{ 0, 0, 0, 0 },
     border_w: f32 = 0.0,
     glow_col: [3]f32 = .{ 0, 0, 0 },
     glow_str: f32 = 0.0,
     glow_spread: f32 = 0.0,
     radii: [4]f32 = .{ 0, 0, 0, 0 },
     fill_frac: f32 = 0.0,
-    fill_accent: [4]f32 = .{ 0, 0, 0, 0 },
+    fill_accent: [4]u8 = .{ 0, 0, 0, 0 },
 };
 
 const ScrimLocs = struct {
@@ -173,16 +174,14 @@ pub const Renderer = struct {
     // Geometry buffers
     quad_vao: gl.GLuint = 0,
     quad_vbo: gl.GLuint = 0,
-    text_vaos: [FRAME_RING_SLOTS]gl.GLuint = .{0} ** FRAME_RING_SLOTS,
     frame_vbos: [FRAME_RING_SLOTS]gl.GLuint = .{0} ** FRAME_RING_SLOTS,
     frame_vbo_caps: [FRAME_RING_SLOTS]usize = .{0} ** FRAME_RING_SLOTS,
-    text_ebo: gl.GLuint = 0,
-    text_window_bases: [FRAME_RING_SLOTS]usize = .{0} ** FRAME_RING_SLOTS,
     frame_ring_idx: usize = 0,
+    text_vao: gl.GLuint = 0,
     rect_vao: gl.GLuint = 0,
 
     // Per-frame batch storage
-    text_verts: std.ArrayList(text_mod.ColoredVertex),
+    text_instances: std.ArrayList(text_mod.GlyphInstance),
     text_bounds: std.ArrayList(Bounds),
     text_extent: ?Bounds = null,
     text_tile_mask: u64 = 0,
@@ -250,7 +249,7 @@ pub const Renderer = struct {
             .fb_h = @max(cfg.fb_height, 1),
             .logical_w = @max(cfg.logical_width, 1.0),
             .logical_h = @max(cfg.logical_height, 1.0),
-            .text_verts = std.ArrayList(text_mod.ColoredVertex).init(allocator),
+            .text_instances = std.ArrayList(text_mod.GlyphInstance).init(allocator),
             .text_bounds = std.ArrayList(Bounds).init(allocator),
             .text_tile_nodes = std.ArrayList(TileNode).init(allocator),
             .rect_instances = std.ArrayList(SdfInstance).init(allocator),
@@ -283,24 +282,9 @@ pub const Renderer = struct {
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 2 * @sizeOf(f32), null);
 
-        // Triple-buffered frame VBO ring + indexed text VAOs
-        gl.glGenVertexArrays(FRAME_RING_SLOTS, &self.text_vaos);
+        // Triple-buffered frame VBO ring + instanced text & SDF rect VAOs
         gl.glGenBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
-        gl.glGenBuffers(1, &self.text_ebo);
-        const indices = try allocator.alloc(u16, TEXT_QUADS_PER_WINDOW * 6);
-        defer allocator.free(indices);
-        for (0..TEXT_QUADS_PER_WINDOW) |i| {
-            const v: u16 = @intCast(i * 4);
-            indices[i * 6 ..][0..6].* = .{ v, v + 1, v + 2, v, v + 2, v + 3 };
-        }
-        for (0..FRAME_RING_SLOTS) |slot| {
-            gl.glBindVertexArray(self.text_vaos[slot]);
-            gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.text_ebo);
-            if (slot == 0) gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, @intCast(indices.len * @sizeOf(u16)), indices.ptr, gl.GL_STATIC_DRAW);
-            for (0..3) |attr| gl.glEnableVertexAttribArray(@intCast(attr));
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
-            self.setTextWindow(slot, 0);
-        }
+        initInstanceVao(text_mod.GlyphInstance, &self.text_vao, self.caps.separate_vertex_bindings);
         initInstanceVao(SdfInstance, &self.rect_vao, self.caps.separate_vertex_bindings);
         gl.glBindVertexArray(0);
 
@@ -336,9 +320,8 @@ pub const Renderer = struct {
             }
             if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
             if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
-            if (self.text_vaos[0] != 0) gl.glDeleteVertexArrays(FRAME_RING_SLOTS, &self.text_vaos);
             if (self.frame_vbos[0] != 0) gl.glDeleteBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
-            if (self.text_ebo != 0) gl.glDeleteBuffers(1, &self.text_ebo);
+            if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
             if (self.rect_vao != 0) gl.glDeleteVertexArrays(1, &self.rect_vao);
         }
         self.program_cache.deinit(gl_valid);
@@ -346,7 +329,7 @@ pub const Renderer = struct {
         if (self.owns_atlas) {
             if (self.text_atlas) |a| a.deinitEx(gl_valid);
         }
-        self.text_verts.deinit();
+        self.text_instances.deinit();
         self.text_bounds.deinit();
         self.text_tile_nodes.deinit();
         self.rect_instances.deinit();
@@ -439,7 +422,7 @@ pub const Renderer = struct {
         }
 
         self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
-        self.text_verts.clearRetainingCapacity();
+        self.text_instances.clearRetainingCapacity();
         self.clearTextSpatial();
         self.rect_instances.clearRetainingCapacity();
         self.draw_list.clearRetainingCapacity();
@@ -472,8 +455,8 @@ pub const Renderer = struct {
             switch (cmd.commandType) {
                 clay.CLAY_RENDER_COMMAND_TYPE_RECTANGLE => {
                     const rd = cmd.renderData.rectangle;
-                    const col = normColor(rd.backgroundColor);
-                    if (col[3] > 0.002) {
+                    const col = clayColorU8(rd.backgroundColor);
+                    if (col[3] > 0) {
                         self.drawSdfRect(bb, .{
                             .col_top = col,
                             .col_bot = col,
@@ -484,9 +467,10 @@ pub const Renderer = struct {
                 clay.CLAY_RENDER_COMMAND_TYPE_BORDER => {
                     const bd = cmd.renderData.border;
                     const bw: f32 = @floatFromInt(@max(bd.width.left, @max(bd.width.top, @max(bd.width.right, bd.width.bottom))));
-                    if (bw > 0.0 and bd.color.a / 255.0 > 0.001) {
+                    const col = clayColorU8(bd.color);
+                    if (bw > 0.0 and col[3] > 0) {
                         self.drawSdfRect(bb, .{
-                            .border_col = normColor(bd.color),
+                            .border_col = col,
                             .border_w = bw,
                             .radii = .{ bd.cornerRadius.topLeft, bd.cornerRadius.topRight, bd.cornerRadius.bottomRight, bd.cornerRadius.bottomLeft },
                         });
@@ -504,7 +488,7 @@ pub const Renderer = struct {
                             td.fontId,
                             td.fontSize,
                             td.letterSpacing,
-                            normColor(td.textColor),
+                            clayColorU8(td.textColor),
                         );
                     }
                 },
@@ -732,16 +716,16 @@ pub const Renderer = struct {
             .sdf_rect => {
                 const p = elem.payload.sdf_rect;
                 self.drawSdfRect(bb, .{
-                    .col_top = p.fill_top,
-                    .col_bot = p.fill_bottom,
-                    .border_col = p.border_color,
+                    .col_top = floatColorU8(p.fill_top),
+                    .col_bot = floatColorU8(p.fill_bottom),
+                    .border_col = floatColorU8(p.border_color),
                     .border_w = p.border_width,
                     .glow_col = p.glow_color,
                     .glow_str = p.glow_strength,
                     .glow_spread = p.glow_spread,
                     .radii = p.corner_radii,
                     .fill_frac = p.fill_fraction,
-                    .fill_accent = p.fill_accent,
+                    .fill_accent = floatColorU8(p.fill_accent),
                 });
             },
             .scrim => self.queueDraw(.{ .scrim = .{ .box = .{ bb.x, bb.y, bb.width, bb.height }, .sg = elem.payload.scrim } }),
@@ -790,8 +774,8 @@ pub const Renderer = struct {
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
 
-        const is_hollow_border = s.col_top[3] <= 0.001 and
-            s.col_bot[3] <= 0.001 and
+        const is_hollow_border = s.col_top[3] == 0 and
+            s.col_bot[3] == 0 and
             s.glow_str <= 0.001 and
             s.fill_frac <= 0.001 and
             s.border_w > 0.0;
@@ -824,7 +808,7 @@ pub const Renderer = struct {
         font_id: u16,
         font_size: u16,
         letter_spacing: u16,
-        color: [4]f32,
+        color: [4]u8,
     ) void {
         const atlas = self.text_atlas orelse return;
         const vis = self.visible_bounds;
@@ -832,11 +816,11 @@ pub const Renderer = struct {
         // Fast conservative vertical cull before shaping glyphs
         if (y + box_h + 16.0 < vis.y0 or y - 16.0 > vis.y1 or x > vis.x1 + 16.0) return;
 
-        const first = self.text_verts.items.len;
-        const raw_ink = atlas.appendColoredQuadsBounded(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing, color) orelse return;
+        const first = self.text_instances.items.len;
+        const raw_ink = atlas.appendGlyphInstancesBounded(&self.text_instances, str, x, y, box_h, font_id, font_size, letter_spacing, color) orelse return;
         const ink = Bounds{ .x0 = raw_ink.x0, .y0 = raw_ink.y0, .x1 = raw_ink.x1, .y1 = raw_ink.y1 };
         if (self.isClipped(ink)) {
-            self.text_verts.shrinkRetainingCapacity(first);
+            self.text_instances.shrinkRetainingCapacity(first);
             return;
         }
         const idx: u32 = @intCast(self.text_bounds.items.len);
@@ -960,9 +944,9 @@ pub const Renderer = struct {
             self.draw_list.append(.{ .rects = .{ .first = self.rect_batch_start, .end = rect_end } }) catch {};
             self.rect_batch_start = rect_end;
         }
-        const text_end = self.text_verts.items.len;
+        const text_end = self.text_instances.items.len;
         if (self.text_batch_start != text_end) {
-            self.draw_list.append(.{ .text = .{ .first = self.text_batch_start / 4, .end = text_end / 4 } }) catch {};
+            self.draw_list.append(.{ .text = .{ .first = self.text_batch_start, .end = text_end } }) catch {};
             self.text_batch_start = text_end;
         }
         self.clearTextSpatial();
@@ -970,7 +954,7 @@ pub const Renderer = struct {
 
     fn submitFrame(self: *Renderer, upload: bool) void {
         const slot = self.frame_ring_idx;
-        const text_bytes = std.mem.sliceAsBytes(self.text_verts.items);
+        const text_bytes = std.mem.sliceAsBytes(self.text_instances.items);
         const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
         const rect_base = text_bytes.len;
         const byte_count = rect_base + rect_bytes.len;
@@ -1070,48 +1054,20 @@ pub const Renderer = struct {
     fn submitRects(self: *Renderer, byte_base: usize, span: DrawSpan) void {
         self.useProgram(self.prog_sdf_rect);
         self.bindVao(self.rect_vao);
-        const stride = @sizeOf(SdfInstance);
-        const offset = byte_base + span.first * stride;
-        if (self.caps.separate_vertex_bindings and @hasDecl(gl, "glBindVertexBuffer")) {
-            gl.glBindVertexBuffer(0, self.frame_vbos[self.frame_ring_idx], @intCast(offset), stride);
-        } else {
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[self.frame_ring_idx]);
-            inline for (@typeInfo(SdfInstance).@"struct".fields, 0..) |field, attr| {
-                gl.glVertexAttribPointer(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset + @offsetOf(SdfInstance, field.name)));
-            }
-        }
+        bindInstanceBuffer(SdfInstance, self.frame_vbos[self.frame_ring_idx], byte_base + span.first * @sizeOf(SdfInstance), self.caps.separate_vertex_bindings);
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(span.end - span.first));
         self.draws += 1;
     }
 
-    fn setTextWindow(self: *Renderer, slot: usize, first_quad: usize) void {
-        const stride = @sizeOf(text_mod.ColoredVertex);
-        const offset = first_quad * 4 * stride;
-        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset));
-        gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset + @offsetOf(text_mod.ColoredVertex, "uv")));
-        gl.glVertexAttribPointer(2, 4, gl.GL_UNSIGNED_BYTE, gl.GL_TRUE, stride, @ptrFromInt(offset + @offsetOf(text_mod.ColoredVertex, "color")));
-        self.text_window_bases[slot] = first_quad;
-    }
-
     fn submitText(self: *Renderer, first: usize, end: usize) void {
         const atlas = self.text_atlas orelse return;
-        const slot = self.frame_ring_idx;
         self.useProgram(self.prog_text);
-        self.bindVao(self.text_vaos[slot]);
+        self.bindVao(self.text_vao);
         self.bindTexture0(atlas.tex_id);
-        var quad = first;
-        while (quad < end) {
-            const base = quad - quad % TEXT_QUADS_PER_WINDOW;
-            if (self.text_window_bases[slot] != base) {
-                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
-                self.setTextWindow(slot, base);
-            }
-            const stop = @min(end, base + TEXT_QUADS_PER_WINDOW);
-            gl.glDrawElements(gl.GL_TRIANGLES, @intCast((stop - quad) * 6), gl.GL_UNSIGNED_SHORT, @ptrFromInt((quad - base) * 6 * @sizeOf(u16)));
-            self.draws += 1;
-            self.text_draws += 1;
-            quad = stop;
-        }
+        bindInstanceBuffer(text_mod.GlyphInstance, self.frame_vbos[self.frame_ring_idx], first * @sizeOf(text_mod.GlyphInstance), self.caps.separate_vertex_bindings);
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(end - first));
+        self.draws += 1;
+        self.text_draws += 1;
     }
 
     fn useProgram(self: *Renderer, program: gl.GLuint) void {
@@ -1181,25 +1137,57 @@ pub const Renderer = struct {
     }
 };
 
+fn fieldAttribSpec(comptime FieldType: type) struct { len: gl.GLint, gl_type: gl.GLenum, normalized: gl.GLboolean } {
+    const info = @typeInfo(FieldType).array;
+    return switch (info.child) {
+        f32 => .{ .len = info.len, .gl_type = gl.GL_FLOAT, .normalized = gl.GL_FALSE },
+        u8 => .{ .len = info.len, .gl_type = gl.GL_UNSIGNED_BYTE, .normalized = gl.GL_TRUE },
+        else => @compileError("unsupported instance attribute field type"),
+    };
+}
+
 fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
     gl.glGenVertexArrays(1, vao);
     gl.glBindVertexArray(vao.*);
     inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
+        const spec = comptime fieldAttribSpec(field.type);
         gl.glEnableVertexAttribArray(attr);
         if (separate_bindings and @hasDecl(gl, "glVertexAttribFormat")) {
-            gl.glVertexAttribFormat(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, @offsetOf(Instance, field.name));
+            gl.glVertexAttribFormat(attr, spec.len, spec.gl_type, spec.normalized, @offsetOf(Instance, field.name));
             gl.glVertexAttribBinding(attr, 0);
         } else gl.glVertexAttribDivisor(attr, 1);
     }
     if (separate_bindings and @hasDecl(gl, "glVertexBindingDivisor")) gl.glVertexBindingDivisor(0, 1);
 }
 
-fn normColor(c: clay.Clay_Color) [4]f32 {
+fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, separate_bindings: bool) void {
+    const stride = @sizeOf(Instance);
+    if (separate_bindings and @hasDecl(gl, "glBindVertexBuffer")) {
+        gl.glBindVertexBuffer(0, vbo, @intCast(offset), stride);
+    } else {
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
+        inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
+            const spec = comptime fieldAttribSpec(field.type);
+            gl.glVertexAttribPointer(attr, spec.len, spec.gl_type, spec.normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, field.name)));
+        }
+    }
+}
+
+fn clayColorU8(c: clay.Clay_Color) [4]u8 {
     return .{
-        std.math.clamp(c.r / 255.0, 0.0, 1.0),
-        std.math.clamp(c.g / 255.0, 0.0, 1.0),
-        std.math.clamp(c.b / 255.0, 0.0, 1.0),
-        std.math.clamp(c.a / 255.0, 0.0, 1.0),
+        @intFromFloat(@round(std.math.clamp(c.r, 0.0, 255.0))),
+        @intFromFloat(@round(std.math.clamp(c.g, 0.0, 255.0))),
+        @intFromFloat(@round(std.math.clamp(c.b, 0.0, 255.0))),
+        @intFromFloat(@round(std.math.clamp(c.a, 0.0, 255.0))),
+    };
+}
+
+fn floatColorU8(c: [4]f32) [4]u8 {
+    return .{
+        @intFromFloat(@round(std.math.clamp(c[0], 0.0, 1.0) * 255.0)),
+        @intFromFloat(@round(std.math.clamp(c[1], 0.0, 1.0) * 255.0)),
+        @intFromFloat(@round(std.math.clamp(c[2], 0.0, 1.0) * 255.0)),
+        @intFromFloat(@round(std.math.clamp(c[3], 0.0, 1.0) * 255.0)),
     };
 }
 

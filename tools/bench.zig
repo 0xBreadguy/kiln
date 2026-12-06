@@ -642,12 +642,15 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     vp.prepare_count = 0;
     vp.describe_count = 0;
     var samples: [120]u64 = undefined;
+    var layout_samples: [120]u64 = undefined;
+    var render_samples: [120]u64 = undefined;
     var last_draws: usize = 0;
     for (0..120) |i| {
         const key: u64 = if (i < 100) 100 else 100 + (i - 99);
         sem.reset();
         var timer = try std.time.Timer.start();
         const cmds = buildDenseTimelineScene(layout, &vp, key, i);
+        const t_layout = timer.read();
         renderer.render(cmds, .{
             .logical_w = 1920,
             .logical_h = 1080,
@@ -657,7 +660,10 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
             .headless = true,
             .semantics = &sem,
         });
-        samples[i] = timer.read();
+        const t_total = timer.read();
+        layout_samples[i] = t_layout;
+        render_samples[i] = t_total - t_layout;
+        samples[i] = t_total;
         last_draws = renderer.draws;
     }
     gl.glFinish();
@@ -674,9 +680,11 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     }
 
     const med_us = nsToUs(medianNs(&samples));
+    const med_layout_us = nsToUs(medianNs(&layout_samples));
+    const med_render_us = nsToUs(medianNs(&render_samples));
     std.debug.print(
-        "[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame | draws={d} | keyed_prepares={d}/120 | gate=OK\n",
-        .{ med_us, last_draws, vp.prepare_count },
+        "[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame (layout={d:.1} us, render={d:.1} us) | draws={d} | keyed_prepares={d}/120 | gate=OK\n",
+        .{ med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count },
     );
 }
 

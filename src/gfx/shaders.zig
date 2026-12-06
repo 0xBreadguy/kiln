@@ -155,8 +155,8 @@ pub const TEXT_VERT_SRC =
     \\#version 300 es
     \\precision highp float;
     \\
-    \\layout(location = 0) in vec2 aPos;
-    \\layout(location = 1) in vec2 aUv;
+    \\layout(location = 0) in vec4 aPosRect; // x0, y0, x1, y1
+    \\layout(location = 1) in vec4 aUvRect;  // u0, v0, u1, v1
     \\layout(location = 2) in vec4 aColor;
     \\
     \\uniform vec2 uVirtualRes;
@@ -164,12 +164,16 @@ pub const TEXT_VERT_SRC =
     \\out vec2 vUv;
     \\flat out vec4 vColor;
     \\
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\
     \\void main() {
-    \\    vUv = aUv;
+    \\    vec2 c = CORNER[gl_VertexID];
+    \\    vec2 pos = mix(aPosRect.xy, aPosRect.zw, c);
+    \\    vUv = mix(aUvRect.xy, aUvRect.zw, c);
     \\    vColor = aColor;
     \\    vec2 ndc = vec2(
-    \\        (aPos.x / uVirtualRes.x) * 2.0 - 1.0,
-    \\        1.0 - (aPos.y / uVirtualRes.y) * 2.0
+    \\        (pos.x / uVirtualRes.x) * 2.0 - 1.0,
+    \\        1.0 - (pos.y / uVirtualRes.y) * 2.0
     \\    );
     \\    gl_Position = vec4(ndc, 0.0, 1.0);
     \\}

@@ -61,7 +61,79 @@ pub fn allocPrint(allocator: std.mem.Allocator, comptime format: []const u8, arg
     return join(allocator, &Static.literal, &values);
 }
 
+fn formatUnsignedFast(buf: *[24]u8, v: u64) []const u8 {
+    var x = v;
+    var pos: usize = 24;
+    if (x == 0) {
+        buf[23] = '0';
+        return buf[23..24];
+    }
+    while (x > 0) {
+        pos -= 1;
+        buf[pos] = @intCast('0' + (x % 10));
+        x /= 10;
+    }
+    return buf[pos..24];
+}
+
 noinline fn join(allocator: std.mem.Allocator, literal: []const []const u8, args: []const Arg) []const u8 {
+    var fast_buf: [256]u8 = undefined;
+    var fpos: usize = 0;
+    var fits_fast = true;
+
+    for (args, 0..) |arg, i| {
+        const lit = literal[i];
+        if (fpos + lit.len > fast_buf.len) {
+            fits_fast = false;
+            break;
+        }
+        @memcpy(fast_buf[fpos..][0..lit.len], lit);
+        fpos += lit.len;
+
+        var num_buf: [24]u8 = undefined;
+        var flt_buf: [64]u8 = undefined;
+        const piece: []const u8 = switch (arg) {
+            .str => |s| s,
+            .unsigned => |v| formatUnsignedFast(&num_buf, v),
+            .signed => |v| if (v >= 0)
+                formatUnsignedFast(&num_buf, @intCast(v))
+            else
+                num_buf[0..std.fmt.formatIntBuf(&num_buf, v, 10, .lower, .{})],
+            .float32 => |v| std.fmt.bufPrint(&flt_buf, "{d:.1}", .{v}) catch {
+                fits_fast = false;
+                break;
+            },
+            .float64 => |v| std.fmt.bufPrint(&flt_buf, "{d:.1}", .{v}) catch {
+                fits_fast = false;
+                break;
+            },
+            .float32_2 => |v| std.fmt.bufPrint(&flt_buf, "{d:.2}", .{v}) catch {
+                fits_fast = false;
+                break;
+            },
+            .float64_2 => |v| std.fmt.bufPrint(&flt_buf, "{d:.2}", .{v}) catch {
+                fits_fast = false;
+                break;
+            },
+        };
+        if (fpos + piece.len > fast_buf.len) {
+            fits_fast = false;
+            break;
+        }
+        @memcpy(fast_buf[fpos..][0..piece.len], piece);
+        fpos += piece.len;
+    }
+
+    if (fits_fast) {
+        const tail = literal[args.len];
+        if (fpos + tail.len <= fast_buf.len) {
+            @memcpy(fast_buf[fpos..][0..tail.len], tail);
+            fpos += tail.len;
+            return allocator.dupe(u8, fast_buf[0..fpos]) catch "";
+        }
+    }
+
+    // Fallback for unusually long formatted labels (> 256 bytes)
     var scratch: [max_args][320]u8 = undefined;
     var parts: [2 * max_args + 1][]const u8 = undefined;
     for (args, 0..) |arg, i| {

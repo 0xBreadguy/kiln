@@ -129,6 +129,8 @@ pub const BakedFace = struct {
     ascent: f32,
     descent: f32,
     line_gap: f32,
+    /// Non-negative when all printable ASCII glyphs (32..126) share identical `xadvance`.
+    mono_advance: f32 = -1.0,
     glyphs: [GLYPHS_PER_FACE]GlyphMetric = [_]GlyphMetric{.{}} ** GLYPHS_PER_FACE,
 };
 
@@ -342,6 +344,13 @@ fn takePreloaded(blob: []const u8) ?[]u8 {
 
 pub const ColoredVertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]u8 };
 
+/// Compact instanced glyph payload (36 bytes/glyph vs 80 bytes for 4 expanded vertices).
+pub const GlyphInstance = extern struct {
+    pos: [4]f32, // x0, y0, x1, y1 in logical coordinates
+    uv: [4]f32, // u0, v0, u1, v1 in atlas UVs
+    color: [4]u8, // normalized RGBA8
+};
+
 pub const InitOptions = struct {
     upload: bool = true,
     use_r11_eac: bool = true,
@@ -353,6 +362,7 @@ pub const TextAtlas = struct {
     source_blob: []const u8,
     tex_id: if (builtin.is_test) u32 else gl_mod.c.GLuint = 0,
     font_count: usize,
+    has_kerning: [MAX_FONTS]bool = .{false} ** MAX_FONTS,
     faces: []BakedFace,
     kern: [][KERN_N * KERN_N]i16,
     lookup_stride: usize,
@@ -401,7 +411,26 @@ pub const TextAtlas = struct {
             .auto_tracking = opts.auto_tracking,
         };
 
+        for (self.faces) |*face| {
+            const first_adv = face.glyphs[0].xadvance;
+            var is_mono = first_adv >= 0.0;
+            for (1..ASCII_COUNT) |gi| {
+                if (@as(u32, @bitCast(face.glyphs[gi].xadvance)) != @as(u32, @bitCast(first_adv))) {
+                    is_mono = false;
+                    break;
+                }
+            }
+            face.mono_advance = if (is_mono) first_adv else -1.0;
+        }
         for (0..self.font_count) |fi| {
+            var any_kern = false;
+            for (self.kern[fi]) |kv| {
+                if (kv != 0) {
+                    any_kern = true;
+                    break;
+                }
+            }
+            self.has_kerning[fi] = any_kern;
             for (0..stride) |sz| {
                 self.face_indices[fi * stride + sz] = @intCast(self.nearestFace(fi, @floatFromInt(sz)));
             }
@@ -547,6 +576,7 @@ pub const TextAtlas = struct {
     pub const LineMeasure = struct {
         picked: Picked,
         table: *const [KERN_N * KERN_N]i16,
+        has_kern: bool = true,
         spacing: f32,
         row: *const [KERN_N]i16 = &no_kern_row,
         advance: f32 = 0,
@@ -556,17 +586,48 @@ pub const TextAtlas = struct {
             const face = line.picked.face;
             const scale = line.picked.scale;
             var pen = line.advance;
+            if (!line.has_kern and scale == 1.0) {
+                if (face.mono_advance >= 0.0) {
+                    var all_ascii = true;
+                    for (bytes) |b| {
+                        if (b < 32 or b > 126) {
+                            all_ascii = false;
+                            break;
+                        }
+                    }
+                    if (all_ascii) {
+                        line.advance = pen + @as(f32, @floatFromInt(bytes.len)) * (face.mono_advance + line.spacing);
+                        line.truncated = false;
+                        return;
+                    }
+                }
+                var i: usize = 0;
+                var last: usize = 0;
+                while (i < bytes.len) {
+                    last = i;
+                    const gi = nextGlyph(bytes, &i);
+                    pen += face.glyphs[gi].xadvance + line.spacing;
+                }
+                line.advance = pen;
+                if (bytes.len != 0) {
+                    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1;
+                    line.truncated = seq_len > bytes.len - last;
+                }
+                return;
+            }
             var row = line.row;
             var i: usize = 0;
             var last: usize = 0;
             while (i < bytes.len) {
                 last = i;
                 const gi = nextGlyph(bytes, &i);
-                if (kernClass(gi)) |class| {
-                    const units = row[class];
-                    if (units != 0) pen += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
-                    row = line.table[class * KERN_N ..][0..KERN_N];
-                } else row = &no_kern_row;
+                if (line.has_kern) {
+                    if (kernClass(gi)) |class| {
+                        const units = row[class];
+                        if (units != 0) pen += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
+                        row = line.table[class * KERN_N ..][0..KERN_N];
+                    } else row = &no_kern_row;
+                }
                 pen += face.glyphs[gi].xadvance * scale + line.spacing;
             }
             line.advance = pen;
@@ -584,7 +645,12 @@ pub const TextAtlas = struct {
 
     pub fn lineMeasure(self: *const TextAtlas, font_id: u16, font_size: u16, letter_spacing: u16) LineMeasure {
         const picked = self.pickFace(font_id, font_size);
-        return .{ .picked = picked, .table = &self.kern[picked.kern_font], .spacing = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking };
+        return .{
+            .picked = picked,
+            .table = &self.kern[picked.kern_font],
+            .has_kern = self.has_kerning[picked.kern_font],
+            .spacing = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking,
+        };
     }
 
     pub fn measureText(
@@ -659,6 +725,7 @@ pub const TextAtlas = struct {
         const baseline_y = @round(y + top_pad + face.ascent * scale);
         var pen_x = @round(x);
 
+        const has_kern = self.has_kerning[picked.kern_font];
         const table = &self.kern[picked.kern_font];
         var row = &no_kern_row;
         const reserved = if (std.math.mul(usize, text.len, 4)) |capacity| blk: {
@@ -673,13 +740,42 @@ pub const TextAtlas = struct {
         var emitted = false;
 
         var i: usize = 0;
+        if (!has_kern and scale == 1.0) {
+            while (i < text.len) {
+                const gi = nextGlyph(text, &i);
+                const g = &face.glyphs[gi];
+                if (g.w > 0.0 and g.h > 0.0) {
+                    const gx0 = @round(pen_x + g.xoff);
+                    const gy0 = baseline_y + @round(g.yoff);
+                    const gx1 = gx0 + g.w;
+                    const gy1 = gy0 + g.h;
+                    if (!reserved) verts.ensureUnusedCapacity(4) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+                    verts.appendSliceAssumeCapacity(&.{
+                        .{ .pos = .{ gx0, gy0 }, .uv = .{ g.u0, g.v0 }, .color = rgba },
+                        .{ .pos = .{ gx1, gy0 }, .uv = .{ g.u1, g.v0 }, .color = rgba },
+                        .{ .pos = .{ gx1, gy1 }, .uv = .{ g.u1, g.v1 }, .color = rgba },
+                        .{ .pos = .{ gx0, gy1 }, .uv = .{ g.u0, g.v1 }, .color = rgba },
+                    });
+                    min_x = @min(min_x, gx0);
+                    min_y = @min(min_y, gy0);
+                    max_x = @max(max_x, gx1);
+                    max_y = @max(max_y, gy1);
+                    emitted = true;
+                }
+                pen_x += g.xadvance + ls;
+            }
+            return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+        }
+
         while (i < text.len) {
             const gi = nextGlyph(text, &i);
-            if (kernClass(gi)) |class| {
-                const units = row[class];
-                if (units != 0) pen_x += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
-                row = table[class * KERN_N ..][0..KERN_N];
-            } else row = &no_kern_row;
+            if (has_kern) {
+                if (kernClass(gi)) |class| {
+                    const units = row[class];
+                    if (units != 0) pen_x += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
+                    row = table[class * KERN_N ..][0..KERN_N];
+                } else row = &no_kern_row;
+            }
             const g = &face.glyphs[gi];
             if (g.w > 0.0 and g.h > 0.0) {
                 const gx0 = @round(pen_x + g.xoff * scale);
@@ -687,10 +783,107 @@ pub const TextAtlas = struct {
                 const gx1 = gx0 + g.w * scale;
                 const gy1 = gy0 + g.h * scale;
                 if (!reserved) verts.ensureUnusedCapacity(4) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
-                verts.appendAssumeCapacity(.{ .pos = .{ gx0, gy0 }, .uv = .{ g.u0, g.v0 }, .color = rgba });
-                verts.appendAssumeCapacity(.{ .pos = .{ gx1, gy0 }, .uv = .{ g.u1, g.v0 }, .color = rgba });
-                verts.appendAssumeCapacity(.{ .pos = .{ gx1, gy1 }, .uv = .{ g.u1, g.v1 }, .color = rgba });
-                verts.appendAssumeCapacity(.{ .pos = .{ gx0, gy1 }, .uv = .{ g.u0, g.v1 }, .color = rgba });
+                verts.appendSliceAssumeCapacity(&.{
+                    .{ .pos = .{ gx0, gy0 }, .uv = .{ g.u0, g.v0 }, .color = rgba },
+                    .{ .pos = .{ gx1, gy0 }, .uv = .{ g.u1, g.v0 }, .color = rgba },
+                    .{ .pos = .{ gx1, gy1 }, .uv = .{ g.u1, g.v1 }, .color = rgba },
+                    .{ .pos = .{ gx0, gy1 }, .uv = .{ g.u0, g.v1 }, .color = rgba },
+                });
+                min_x = @min(min_x, gx0);
+                min_y = @min(min_y, gy0);
+                max_x = @max(max_x, gx1);
+                max_y = @max(max_y, gy1);
+                emitted = true;
+            }
+            pen_x += g.xadvance * scale + ls;
+        }
+        return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+    }
+
+    pub fn appendGlyphInstancesBounded(
+        self: *const TextAtlas,
+        instances: *std.ArrayList(GlyphInstance),
+        text: []const u8,
+        x: f32,
+        y: f32,
+        box_h: f32,
+        font_id: u16,
+        font_size: u16,
+        letter_spacing: u16,
+        rgba: [4]u8,
+    ) ?InkBounds {
+        const picked = self.pickFace(font_id, font_size);
+        const face = picked.face;
+        const scale = picked.scale;
+        const ls: f32 = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking;
+
+        const glyph_h = (face.ascent - face.descent) * scale;
+        const top_pad = (box_h - glyph_h) * 0.5;
+        const baseline_y = @round(y + top_pad + face.ascent * scale);
+        var pen_x = @round(x);
+
+        const has_kern = self.has_kerning[picked.kern_font];
+        const table = &self.kern[picked.kern_font];
+        var row = &no_kern_row;
+        const reserved = blk: {
+            instances.ensureUnusedCapacity(text.len) catch break :blk false;
+            break :blk true;
+        };
+
+        var min_x: f32 = std.math.inf(f32);
+        var min_y: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        var max_y: f32 = -std.math.inf(f32);
+        var emitted = false;
+
+        var i: usize = 0;
+        if (!has_kern and scale == 1.0) {
+            while (i < text.len) {
+                const gi = nextGlyph(text, &i);
+                const g = &face.glyphs[gi];
+                if (g.w > 0.0 and g.h > 0.0) {
+                    const gx0 = @round(pen_x + g.xoff);
+                    const gy0 = baseline_y + @round(g.yoff);
+                    const gx1 = gx0 + g.w;
+                    const gy1 = gy0 + g.h;
+                    if (!reserved) instances.ensureUnusedCapacity(1) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+                    instances.appendAssumeCapacity(.{
+                        .pos = .{ gx0, gy0, gx1, gy1 },
+                        .uv = .{ g.u0, g.v0, g.u1, g.v1 },
+                        .color = rgba,
+                    });
+                    min_x = @min(min_x, gx0);
+                    min_y = @min(min_y, gy0);
+                    max_x = @max(max_x, gx1);
+                    max_y = @max(max_y, gy1);
+                    emitted = true;
+                }
+                pen_x += g.xadvance + ls;
+            }
+            return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+        }
+
+        while (i < text.len) {
+            const gi = nextGlyph(text, &i);
+            if (has_kern) {
+                if (kernClass(gi)) |class| {
+                    const units = row[class];
+                    if (units != 0) pen_x += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
+                    row = table[class * KERN_N ..][0..KERN_N];
+                } else row = &no_kern_row;
+            }
+            const g = &face.glyphs[gi];
+            if (g.w > 0.0 and g.h > 0.0) {
+                const gx0 = @round(pen_x + g.xoff * scale);
+                const gy0 = baseline_y + @round(g.yoff * scale);
+                const gx1 = gx0 + g.w * scale;
+                const gy1 = gy0 + g.h * scale;
+                if (!reserved) instances.ensureUnusedCapacity(1) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+                instances.appendAssumeCapacity(.{
+                    .pos = .{ gx0, gy0, gx1, gy1 },
+                    .uv = .{ g.u0, g.v0, g.u1, g.v1 },
+                    .color = rgba,
+                });
                 min_x = @min(min_x, gx0);
                 min_y = @min(min_y, gy0);
                 max_x = @max(max_x, gx1);
@@ -717,4 +910,77 @@ test "trackedPx / decodeFont round-trips signed quarter-pixel tracking" {
     const f_plain = decodeFont(3);
     try std.testing.expectEqual(@as(u16, 3), f_plain.base);
     try std.testing.expectEqual(@as(?f32, null), f_plain.tracking_px);
+}
+
+test "appendGlyphInstancesBounded and monospace O(1) measureText match legacy quad path" {
+    const allocator = std.testing.allocator;
+    var face = BakedFace{
+        .font_id = 0,
+        .px = 14.0,
+        .unit_scale = 1.0,
+        .ascent = 11.0,
+        .descent = -3.0,
+        .line_gap = 2.0,
+        .mono_advance = 8.5,
+    };
+    for (0..ASCII_COUNT) |i| {
+        face.glyphs[i] = .{
+            .u0 = @as(f32, @floatFromInt(i)) / 128.0,
+            .v0 = 0.25,
+            .u1 = @as(f32, @floatFromInt(i + 1)) / 128.0,
+            .v1 = 0.5,
+            .xoff = 1.0,
+            .yoff = -9.0,
+            .w = 7.0,
+            .h = 10.0,
+            .xadvance = 8.5,
+        };
+    }
+    var faces = [_]BakedFace{face};
+    var kern = [_][KERN_N * KERN_N]i16{.{0} ** (KERN_N * KERN_N)};
+    var face_indices = [_]u8{0} ** 65;
+    const atlas = TextAtlas{
+        .allocator = allocator,
+        .source_blob = &.{},
+        .font_count = 1,
+        .has_kerning = .{false} ** MAX_FONTS,
+        .faces = &faces,
+        .kern = &kern,
+        .lookup_stride = face_indices.len,
+        .face_indices = &face_indices,
+        .width = 128,
+        .height = 64,
+        .used_rows = 32,
+        .overflow_glyphs = 0,
+        .missing_glyphs = 0,
+    };
+
+    const dims = atlas.measureText("C123", 0, 14, 0);
+    try std.testing.expectEqual(@as(f32, 34.0), dims.width);
+
+    var verts = std.ArrayList(ColoredVertex).init(allocator);
+    defer verts.deinit();
+    var insts = std.ArrayList(GlyphInstance).init(allocator);
+    defer insts.deinit();
+
+    const color_f = [4]f32{ 230.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 1.0 };
+    const color_u8 = [4]u8{ 230, 235, 245, 255 };
+    const b_verts = atlas.appendColoredQuadsBounded(&verts, "C123", 10.0, 20.0, 24.0, 0, 14, 0, color_f).?;
+    const b_insts = atlas.appendGlyphInstancesBounded(&insts, "C123", 10.0, 20.0, 24.0, 0, 14, 0, color_u8).?;
+    try std.testing.expectEqual(b_verts, b_insts);
+    try std.testing.expectEqual(@as(usize, 4), insts.items.len);
+    try std.testing.expectEqual(insts.items.len * 4, verts.items.len);
+    for (insts.items, 0..) |g, idx| {
+        const v0 = verts.items[idx * 4 + 0];
+        const v2 = verts.items[idx * 4 + 2];
+        try std.testing.expectEqual(v0.pos[0], g.pos[0]);
+        try std.testing.expectEqual(v0.pos[1], g.pos[1]);
+        try std.testing.expectEqual(v2.pos[0], g.pos[2]);
+        try std.testing.expectEqual(v2.pos[1], g.pos[3]);
+        try std.testing.expectEqual(v0.uv[0], g.uv[0]);
+        try std.testing.expectEqual(v0.uv[1], g.uv[1]);
+        try std.testing.expectEqual(v2.uv[0], g.uv[2]);
+        try std.testing.expectEqual(v2.uv[1], g.uv[3]);
+        try std.testing.expectEqual(v0.color, g.color);
+    }
 }
