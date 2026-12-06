@@ -39,6 +39,9 @@ zig build test
 # semantic snapshot/act/seek, 4K export_frame, and 3-frame PBO readback; no SDL3 needed)
 zig build test-headless
 
+# Run the ReleaseFast benchmark & correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
+zig build bench
+
 # Build or launch the interactive SDL3 multi-pass HDR viewport demo
 zig build build-demo
 zig build demo

@@ -344,7 +344,10 @@ fn chunkWorker(job: *EncodeJob) void {
     const frl = job.row_bytes + 1;
     const need = job.rows_per_chunk * frl + job.row_bytes + 96;
     if (tl_filt.len < need) {
-        if (tl_filt.len != 0) std.heap.c_allocator.free(tl_filt);
+        if (tl_filt.len != 0) {
+            std.heap.c_allocator.free(tl_filt);
+            tl_filt = &.{};
+        }
         tl_filt = std.heap.c_allocator.alloc(u8, need) catch {
             job.oom.store(true, .release);
             return;
@@ -520,7 +523,10 @@ fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba
     defer g_arena_mu.unlock();
 
     if (g_out_arena.len < arena_need) {
-        if (g_out_arena.len != 0) std.heap.page_allocator.free(g_out_arena);
+        if (g_out_arena.len != 0) {
+            std.heap.page_allocator.free(g_out_arena);
+            g_out_arena = &.{};
+        }
         g_out_arena = try std.heap.page_allocator.alloc(u8, arena_need);
     }
 

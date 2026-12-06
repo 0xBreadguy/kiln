@@ -315,6 +315,13 @@ pub const HeadlessDriver = struct {
             const prev_frame = self.clock.frame_index;
             var timer = std.time.Timer.start() catch null;
 
+            errdefer {
+                const need_resize = self.egl.width != prev_w or self.egl.height != prev_h or self.dpr != prev_dpr;
+                if (need_resize) self.resize(prev_w, prev_h, prev_dpr) catch {};
+                self.clock.seekFrame(prev_frame);
+                if (need_resize or time_ms != null) self.renderCurrent();
+            }
+
             if (width != null and height != null) try self.resize(width.?, height.?, dpr);
             if (time_ms) |ms| self.clock.seekTimeMs(ms);
             self.stepOne();
@@ -327,8 +334,8 @@ pub const HeadlessDriver = struct {
                 try self.resize(prev_w, prev_h, prev_dpr);
             }
             self.clock.seekFrame(prev_frame);
-            if (resized_back) {
-                // Re-render restored dimensions so FBO and semantic bounds stay valid for subsequent snapshots.
+            if (resized_back or time_ms != null) {
+                // Re-render restored dimensions/frame so FBO and semantic bounds stay valid for subsequent snapshots.
                 self.renderCurrent();
             }
 

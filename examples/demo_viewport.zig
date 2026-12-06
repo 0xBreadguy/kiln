@@ -1,4 +1,4 @@
-//! Flagship Kiln v0.1 demo & end-to-end headless EGL verification suite.
+//! Flagship Kiln demo & end-to-end headless EGL/CGL verification suite.
 //! Proves:
 //! - Clay v0.14 layout + KLA1 pre-baked EAC-R11 font atlas + instanced SDF rects
 //! - Two-phase multi-pass custom GPU viewport (`GL_RGBA16F` HDR + bloom composite) sharing `ProgramCache`

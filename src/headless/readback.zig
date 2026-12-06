@@ -78,10 +78,60 @@ pub const ReadbackRing = struct {
     slot_bytes: usize,
     pending: [SLOTS]bool = .{false} ** SLOTS,
     pending_gpu_packed: [SLOTS]bool = .{false} ** SLOTS,
+    active_map: ?usize = null,
     write_idx: usize = 0,
     flip_y: bool = true,
-    flipped_buf: []u8,
+    flipped_buf: []align(16) u8,
     gpu_pack: GpuPackState = .{},
+
+    const SavedGlState = struct {
+        draw_fbo: gl.GLint = 0,
+        read_fbo: gl.GLint = 0,
+        viewport: [4]gl.GLint = .{ 0, 0, 0, 0 },
+        program: gl.GLint = 0,
+        vao: gl.GLint = 0,
+        active_tex: gl.GLint = gl.GL_TEXTURE0,
+        tex0: gl.GLint = 0,
+        pack_align: gl.GLint = 4,
+        unpack_align: gl.GLint = 4,
+        blend: bool = false,
+        scissor: bool = false,
+        dither: bool = false,
+
+        fn save() SavedGlState {
+            var s = SavedGlState{};
+            gl.glGetIntegerv(gl.GL_DRAW_FRAMEBUFFER_BINDING, &s.draw_fbo);
+            gl.glGetIntegerv(gl.GL_READ_FRAMEBUFFER_BINDING, &s.read_fbo);
+            gl.glGetIntegerv(gl.GL_VIEWPORT, &s.viewport);
+            gl.glGetIntegerv(gl.GL_CURRENT_PROGRAM, &s.program);
+            gl.glGetIntegerv(gl.GL_VERTEX_ARRAY_BINDING, &s.vao);
+            gl.glGetIntegerv(gl.GL_ACTIVE_TEXTURE, &s.active_tex);
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &s.tex0);
+            gl.glGetIntegerv(gl.GL_PACK_ALIGNMENT, &s.pack_align);
+            gl.glGetIntegerv(gl.GL_UNPACK_ALIGNMENT, &s.unpack_align);
+            s.blend = gl.glIsEnabled(gl.GL_BLEND) == gl.GL_TRUE;
+            s.scissor = gl.glIsEnabled(gl.GL_SCISSOR_TEST) == gl.GL_TRUE;
+            s.dither = gl.glIsEnabled(gl.GL_DITHER) == gl.GL_TRUE;
+            return s;
+        }
+
+        fn restore(self: SavedGlState) void {
+            gl.glBindFramebuffer(gl.GL_DRAW_FRAMEBUFFER, @bitCast(self.draw_fbo));
+            gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, @bitCast(self.read_fbo));
+            gl.glViewport(self.viewport[0], self.viewport[1], self.viewport[2], self.viewport[3]);
+            gl.glUseProgram(@bitCast(self.program));
+            gl.glBindVertexArray(@bitCast(self.vao));
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, @bitCast(self.tex0));
+            gl.glActiveTexture(@bitCast(self.active_tex));
+            gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, self.pack_align);
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, self.unpack_align);
+            if (self.blend) gl.glEnable(gl.GL_BLEND) else gl.glDisable(gl.GL_BLEND);
+            if (self.scissor) gl.glEnable(gl.GL_SCISSOR_TEST) else gl.glDisable(gl.GL_SCISSOR_TEST);
+            if (self.dither) gl.glEnable(gl.GL_DITHER) else gl.glDisable(gl.GL_DITHER);
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32, format: PixelFormat) !ReadbackRing {
         if (width <= 0 or height <= 0) return error.InvalidSize;
@@ -92,7 +142,7 @@ pub const ReadbackRing = struct {
             .rgba16_from_half_float => 8,
         };
         const slot_bytes = uw * uh * bpp;
-        const flipped_buf = try allocator.alloc(u8, slot_bytes);
+        const flipped_buf = try allocator.alignedAlloc(u8, 16, slot_bytes);
         errdefer allocator.free(flipped_buf);
 
         var pbos = [_]gl.GLuint{0} ** SLOTS;
@@ -130,6 +180,9 @@ pub const ReadbackRing = struct {
         if (self.format != .rgba16_from_half_float) return false;
         if (self.gpu_pack.attempted) return self.gpu_pack.verified;
         self.gpu_pack.attempted = true;
+
+        const saved = SavedGlState.save();
+        defer saved.restore();
 
         var max_tex: gl.GLint = 0;
         gl.glGetIntegerv(gl.GL_MAX_TEXTURE_SIZE, &max_tex);
@@ -276,6 +329,7 @@ pub const ReadbackRing = struct {
     /// Enqueues an async `glReadPixels` from `fbo` into the current PBO slot and returns
     /// the previously queued slot's top-row-first pixels if ready (pipelined 1-frame latency).
     pub fn pushAndPop(self: *ReadbackRing, fbo: gl.GLuint) !?[]const u8 {
+        if (self.active_map != null) return error.FrameStillMapped;
         const cur = self.write_idx;
         const prev = (cur + 1) % SLOTS;
         defer gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
@@ -304,13 +358,18 @@ pub const ReadbackRing = struct {
     /// universal `GL_UNSIGNED_BYTE` PBO readback. Falls back to `pushAndPop(fallback_fbo)` if the
     /// live driver did not pass the `EXACT_65536` self-test.
     pub fn pushTextureAndPop(self: *ReadbackRing, src_tex: gl.GLuint, fallback_fbo: gl.GLuint) !?[]const u8 {
+        if (self.active_map != null) return error.FrameStillMapped;
         if (self.format != .rgba16_from_half_float or !self.enableGpuQuantPack()) {
             return self.pushAndPop(fallback_fbo);
         }
 
         const cur = self.write_idx;
         const prev = (cur + 1) % SLOTS;
-        defer gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+        const saved = SavedGlState.save();
+        defer {
+            gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+            saved.restore();
+        }
 
         const pack_w: i32 = @intCast(self.width * 2);
         const pack_h: i32 = @intCast(self.height);
@@ -353,6 +412,7 @@ pub const ReadbackRing = struct {
             _ = gl.glUnmapBuffer(gl_mod.GL_PIXEL_PACK_BUFFER);
             gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
             self.ring.pending[self.slot] = false;
+            if (self.ring.active_map == self.slot) self.ring.active_map = null;
         }
     };
 
@@ -360,10 +420,18 @@ pub const ReadbackRing = struct {
     /// without copying into `flipped_buf` (ideal for `ffmpeg` stdin piping). Caller MUST call
     /// `frame.release()` before the next push. Returns `null` if GPU quant is unavailable or priming.
     pub fn pushTextureAndMap(self: *ReadbackRing, src_tex: gl.GLuint) !?MappedFrame {
+        if (self.active_map != null) return error.FrameStillMapped;
         if (self.format != .rgba16_from_half_float or !self.enableGpuQuantPack()) return null;
 
         const cur = self.write_idx;
         const prev = (cur + 1) % SLOTS;
+        if (self.pending[prev] and !self.pending_gpu_packed[prev]) return error.MixedReadbackFormat;
+
+        const saved = SavedGlState.save();
+        defer {
+            gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+            saved.restore();
+        }
 
         const pack_w: i32 = @intCast(self.width * 2);
         const pack_h: i32 = @intCast(self.height);
@@ -389,15 +457,13 @@ pub const ReadbackRing = struct {
         self.write_idx = prev;
 
         if (!self.pending[prev]) {
-            gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
             return null;
         }
         gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, self.pbos[prev]);
         const ptr = gl.glMapBufferRange(gl_mod.GL_PIXEL_PACK_BUFFER, 0, @intCast(self.slot_bytes), gl.GL_MAP_READ_BIT) orelse {
-            gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
             return error.PboMapFailed;
         };
-        gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+        self.active_map = prev;
         return MappedFrame{
             .ring = self,
             .slot = prev,
@@ -407,6 +473,7 @@ pub const ReadbackRing = struct {
 
     /// Drains the final in-flight PBO slot at the end of an export clip.
     pub fn flushLast(self: *ReadbackRing) !?[]const u8 {
+        if (self.active_map != null) return error.FrameStillMapped;
         const prev = (self.write_idx + 1) % SLOTS;
         if (!self.pending[prev]) return null;
         defer {
