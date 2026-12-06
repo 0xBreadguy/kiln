@@ -6,12 +6,21 @@
 //! untrusted third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
 //!
 //! Usage:
-//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] \
-//!       --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+//!       (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
+//!       [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
 const std = @import("std");
+const builtin = @import("builtin");
 const kiln = @import("kiln");
 const atlas_mod = kiln.text.atlas;
 const eac_r11 = kiln.text.eac_r11;
+
+const debug_mode = builtin.mode == .debug or builtin.mode == .safe;
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = debug_mode,
+    .networking = false,
+    .signal_stack_size = if (debug_mode) 1 << 18 else null,
+};
 
 const stb = struct {
     pub const stbtt__buf = extern struct {
@@ -286,6 +295,21 @@ fn validateSfntBounds(blob: []const u8) !void {
     }
 }
 
+const USAGE_FMT =
+    \\usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+    \\  (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
+    \\  [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+    \\limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256
+    \\
+;
+
+fn writeStdout(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
+    try w.interface.print(fmt, args);
+    try w.interface.flush();
+}
+
 fn nextArg(args: []const []const u8, i: *usize) ![]const u8 {
     if (i.* + 1 >= args.len) return error.InvalidArguments;
     i.* += 1;
@@ -298,11 +322,13 @@ fn findGlyphIndexChecked(info: *const stb.stbtt_fontinfo, cp: c_int) !c_int {
     return gid;
 }
 
-pub fn main(init: std.process.Init) !void {
-    const io = init.io;
-    const allocator = init.arena.allocator();
+pub fn main(init: std.process.Init.Minimal) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
 
-    const args = try init.minimal.args.toSlice(allocator);
+    const args = try init.args.toSlice(allocator);
     var out_path: ?[]const u8 = null;
     var atlas_w: usize = atlas_mod.DEFAULT_ATLAS_W;
     var max_h: usize = atlas_mod.DEFAULT_ATLAS_W;
@@ -312,7 +338,10 @@ pub fn main(init: std.process.Init) !void {
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
         const a = args[arg_i];
-        if (std.mem.eql(u8, a, "--out")) {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try writeStdout(io, USAGE_FMT, .{ atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_FONTS });
+            return;
+        } else if (std.mem.eql(u8, a, "--out")) {
             out_path = try nextArg(args, &arg_i);
         } else if (std.mem.eql(u8, a, "--width")) {
             atlas_w = try std.fmt.parseInt(usize, try nextArg(args, &arg_i), 10);
@@ -365,8 +394,7 @@ pub fn main(init: std.process.Init) !void {
         atlas_w < 4 or atlas_w > atlas_mod.MAX_ATLAS_DIM or atlas_w % 4 != 0 or
         max_h < 8 or max_h > atlas_mod.MAX_ATLAS_DIM or max_h % 8 != 0)
     {
-        std.debug.print("usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...\n", .{});
-        std.debug.print("limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256\n", .{
+        std.debug.print(USAGE_FMT, .{
             atlas_mod.MAX_ATLAS_DIM,
             atlas_mod.MAX_ATLAS_DIM,
             atlas_mod.MAX_FONTS,
@@ -566,12 +594,13 @@ pub fn main(init: std.process.Init) !void {
     // Bottom-left skyline packing with 1 px zero gutter.
     const order = try allocator.alloc(usize, rects.items.len);
     for (order, 0..) |*index, i| index.* = i;
-    std.mem.sort(usize, order, rects.items, struct {
+    std.sort.heap(usize, order, rects.items, struct {
         fn lt(all: []const Rect, lhs: usize, rhs: usize) bool {
             const a = all[lhs];
             const b = all[rhs];
             if (a.h != b.h) return a.h > b.h;
-            return a.w > b.w;
+            if (a.w != b.w) return a.w > b.w;
+            return lhs < rhs;
         }
     }.lt);
 
@@ -671,7 +700,8 @@ pub fn main(init: std.process.Init) !void {
     defer out_file.close(io);
     try out_file.writeStreamingAll(io, blob.written());
 
-    std.debug.print(
+    try writeStdout(
+        io,
         "[kiln-bake-atlas] KLA1 {d}x{d} ({d} fonts, {d} faces, {d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, zero_leaks={d})\n",
         .{ atlas_w, atlas_height, font_count, faces.len, eac.len / 1024, compressed.len / 1024, stats.rmse, stats.zero_leaks },
     );

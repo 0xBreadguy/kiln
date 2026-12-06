@@ -1009,21 +1009,38 @@ fn benchRendererExtensions(io: std.Io, gpu: *BenchGpuCtx) !void {
     });
 }
 
+const Suite = enum { readback, eac, png, ui, ext };
+const BENCH_USAGE = "usage: kiln-bench [readback|eac|png|ui|ext]\n";
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const filter: ?[]const u8 = if (args.len > 1) args[1] else null;
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help"))) {
+        var buf: [128]u8 = undefined;
+        var w = std.Io.File.stdout().writerStreaming(io, &buf);
+        try w.interface.writeAll(BENCH_USAGE);
+        try w.interface.flush();
+        return;
+    }
+    if (args.len > 2) {
+        std.debug.print("unexpected extra arguments\n" ++ BENCH_USAGE, .{});
+        return error.InvalidArguments;
+    }
+    const suite: ?Suite = if (args.len == 2) std.meta.stringToEnum(Suite, args[1]) orelse {
+        std.debug.print("unknown filter: {s}\n" ++ BENCH_USAGE, .{args[1]});
+        return error.InvalidArguments;
+    } else null;
 
     std.debug.print("=== Kiln Benchmark Suite (ReleaseFast) ===\n", .{});
-    if (filter == null or std.mem.eql(u8, filter.?, "readback")) try benchReadback4k(allocator, io);
-    if (filter == null or std.mem.eql(u8, filter.?, "eac")) try benchEacR11Bake(allocator, io);
-    if (filter == null or std.mem.eql(u8, filter.?, "png")) {
+    if (suite == null or suite == .readback) try benchReadback4k(allocator, io);
+    if (suite == null or suite == .eac) try benchEacR11Bake(allocator, io);
+    if (suite == null or suite == .png) {
         try benchPngSize(allocator, io, "1080p", 1920, 1080, 5);
         try benchPngSize(allocator, io, "4k", 3840, 2160, 3);
     }
-    const run_ui = filter == null or std.mem.eql(u8, filter.?, "ui");
-    const run_ext = filter == null or std.mem.eql(u8, filter.?, "ext");
+    const run_ui = suite == null or suite == .ui;
+    const run_ext = suite == null or suite == .ext;
     if (run_ui or run_ext) {
         var gpu = try BenchGpuCtx.init(allocator);
         defer gpu.deinit();

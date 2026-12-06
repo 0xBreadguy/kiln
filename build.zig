@@ -34,7 +34,7 @@ pub fn addBakeAtlasStep(
 ) std.Build.LazyPath {
     const run = b.addRunArtifact(baker);
     run.addArg("--out");
-    const out_file = run.addOutputFileArg(opts.output_name);
+    const out_file = run.addOutputFileArg2(opts.output_name, .{});
     run.addArgs(&.{
         "--width",        b.fmt("{d}", .{opts.width}),
         "--max-height",   b.fmt("{d}", .{opts.max_height}),
@@ -113,6 +113,7 @@ pub fn build(b: *std.Build) void {
     // 3. `zig build test` — Pure CPU unit tests + KLA1 baked-atlas tests
     // -------------------------------------------------------------------------
     const unit_tests = b.addTest(.{
+        .name = "kiln-unit-tests",
         .root_module = createKilnModule(b, null, kiln_core_mod, b.graph.host, optimize, requested_android_api, true),
     });
     unit_tests.root_module.linkSystemLibrary("m", .{});
@@ -121,6 +122,7 @@ pub fn build(b: *std.Build) void {
     // Every test moved into `kiln-core` runs from the core root, which is never
     // linked against libc here (proves the core tests need neither libc nor Clay).
     const core_tests = b.addTest(.{
+        .name = "kiln-core-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/core.zig"),
             .target = b.graph.host,
@@ -135,6 +137,7 @@ pub fn build(b: *std.Build) void {
         createKilnModule(b, null, kiln_core_mod, b.graph.host, optimize, requested_android_api, true);
 
     const atlas_tests = b.addTest(.{
+        .name = "kiln-atlas-tests",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/text/atlas_tests.zig"),
             .target = b.graph.host,
@@ -143,15 +146,15 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
         }),
     });
-    const subset_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+    const subset_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_subset_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = regular_font, .sizes = "36", .subset = "kiln?" },
         .{ .path = mono_font, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },
     } });
-    const full_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+    const full_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_full_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = regular_font, .sizes = "36" },
         .{ .path = mono_font, .sizes = "16,64,32" },
     } });
-    const mono16_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+    const mono16_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_mono16_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = mono_font, .sizes = "16" },
     } });
     inline for (.{
@@ -434,7 +437,8 @@ fn androidLibcFile(b: *std.Build, ndk: []const u8, t: std.Build.ResolvedTarget, 
         .x86_64 => "x86_64-linux-android",
         else => return error.UnsupportedAndroidArch,
     };
-    const ndk_abs = std.Io.Dir.path.resolveAlloc(b.allocator, &.{ndk}) catch @panic("OOM");
+    if (ndk.len == 0) return error.NdkSysrootNotFound;
+    const ndk_abs = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, ndk, b.allocator) catch return error.NdkSysrootNotFound;
     const sysroot = b.pathJoin(&.{ ndk_abs, "toolchains", "llvm", "prebuilt", host_tag, "sysroot" });
     const crt_dir = b.pathJoin(&.{ sysroot, "usr", "lib", triple, b.fmt("{d}", .{api}) });
     if (!dirExists(b.graph.io, sysroot)) return error.NdkSysrootNotFound;
@@ -454,7 +458,7 @@ fn androidLibcFile(b: *std.Build, ndk: []const u8, t: std.Build.ResolvedTarget, 
 }
 
 fn dirExists(io: std.Io, path: []const u8) bool {
-    var d = std.Io.Dir.openDirAbsolute(io, path, .{}) catch return false;
+    var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
     d.close(io);
     return true;
 }
@@ -475,7 +479,7 @@ pub fn linkDesktop(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarg
     linkHeadless(step, target);
     const m = step.root_module;
     const graph = step.step.owner.graph;
-    if (target.result.os.tag == .macos) {
+    if (target.result.os.tag == .macos and graph.host.result.os.tag == .macos) {
         inline for (.{ "/opt/homebrew", "/usr/local" }) |prefix| {
             if (dirExists(graph.io, prefix ++ "/include")) m.addSystemIncludePath(graph.cwdRelativePath(prefix ++ "/include"));
             if (dirExists(graph.io, prefix ++ "/lib")) m.addLibraryPath(graph.cwdRelativePath(prefix ++ "/lib"));

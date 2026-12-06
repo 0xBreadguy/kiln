@@ -6,6 +6,7 @@
 //! - Deterministic headless EGL `snapshot / act / seek / resize / export_frame` (1080p & 4K) + PBO `ReadbackRing`
 //! - Interactive 60 fps SDL3 desktop host with 4 Hz idle pacing
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const kiln = @import("kiln");
 const gl_mod = kiln.gfx.gl;
@@ -17,6 +18,18 @@ const semantics_mod = kiln.layout.semantics;
 const viewport_mod = kiln.gfx.viewport;
 const motion = kiln.motion;
 const host_types = kiln.host.types;
+
+const debug_mode = builtin.mode == .debug or builtin.mode == .safe;
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = debug_mode,
+    .networking = false,
+    .signal_stack_size = if (debug_mode) 1 << 18 else null,
+};
+
+const DEMO_USAGE = if (build_options.enable_sdl3)
+    "usage: kiln-demo [--verify-headless | --ndjson] (default: interactive SDL3)\n"
+else
+    "usage: kiln-headless-verify [--verify-headless | --ndjson] (default: --verify-headless)\n";
 
 const DEMO_ATLAS = @embedFile("demo_atlas");
 const gpu_checks_renderer = @import("gpu_checks_renderer.zig");
@@ -534,24 +547,54 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
     }
 }
 
-pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
-    const io = init.io;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+pub fn main(init: std.process.Init.Minimal) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var safe_alloc: if (debug_mode) std.heap.SafeAllocator else void = if (debug_mode) .init(std.heap.page_allocator, .{}) else {};
+    defer if (comptime debug_mode) {
+        _ = safe_alloc.deinit();
+    };
+    const allocator = if (comptime debug_mode) safe_alloc.allocator() else std.heap.c_allocator;
 
-    for (args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--verify-headless")) {
-            try verifyHeadless(allocator, io);
+    var arg_it = try init.args.iterateAllocator(allocator);
+    defer arg_it.deinit();
+    _ = arg_it.next();
+    var mode: ?enum { verify, ndjson } = null;
+    while (arg_it.next()) |a| {
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            var buf: [256]u8 = undefined;
+            var w = std.Io.File.stdout().writerStreaming(io, &buf);
+            try w.interface.writeAll(DEMO_USAGE);
+            try w.interface.flush();
             return;
         }
-        if (std.mem.eql(u8, a, "--ndjson")) {
+        const next_mode: @TypeOf(mode.?) = if (std.mem.eql(u8, a, "--verify-headless"))
+            .verify
+        else if (std.mem.eql(u8, a, "--ndjson"))
+            .ndjson
+        else {
+            std.debug.print("unknown arg: {s}\n" ++ DEMO_USAGE, .{a});
+            return error.InvalidArguments;
+        };
+        if (mode != null) {
+            std.debug.print("conflicting or duplicate mode arg: {s}\n" ++ DEMO_USAGE, .{a});
+            return error.InvalidArguments;
+        }
+        mode = next_mode;
+    }
+
+    if (mode) |m| switch (m) {
+        .verify => {
+            try verifyHeadless(allocator, io);
+            return;
+        },
+        .ndjson => {
             var app = DemoApp{};
             var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{}, DEMO_ATLAS, app.callbacks());
             defer driver.deinit();
             try driver.runStdioLoop();
             return;
-        }
-    }
+        },
+    };
     if (comptime build_options.enable_sdl3) {
         try runInteractive(allocator, io);
     } else {

@@ -70,10 +70,10 @@ const Shot = struct {
         return self.px[i..][0..4].*;
     }
 
-    fn expectSame(self: Shot, env: CheckEnv, comptime msg: []const u8) !void {
+    fn expectSame(self: Shot, env: CheckEnv, msg: []const u8) !void {
         const again = try take(env.allocator, env.fbo);
         defer again.deinit(env.allocator);
-        if (!std.mem.eql(u8, self.px, again.px)) return fail(msg, .{});
+        if (!std.mem.eql(u8, self.px, again.px)) return fail("{s}", .{msg});
     }
 
     fn maxRed(self: Shot, x0: i32, y0: i32, x1: i32, y1: i32) u8 {
@@ -95,7 +95,7 @@ fn near(a: [4]u8, b: [4]u8, tol: i32) bool {
 }
 
 /// Every pixel of `r` inset by `inset` must be within `tol` of `want`.
-fn expectRegion(shot: Shot, comptime what: []const u8, r: LogicalRect, inset: f32, want: [4]u8, tol: i32) !void {
+noinline fn expectRegion(shot: Shot, what: []const u8, r: LogicalRect, inset: f32, want: [4]u8, tol: i32) !void {
     const x0: i32 = @ceil(r.x + inset);
     const y0: i32 = @ceil(r.y + inset);
     const x1: i32 = @floor(r.x + r.w - inset);
@@ -106,17 +106,17 @@ fn expectRegion(shot: Shot, comptime what: []const u8, r: LogicalRect, inset: f3
         while (x < x1) : (x += 1) {
             const got = shot.at(x, y);
             if (!near(got, want, tol)) {
-                return fail(what ++ ": pixel ({d},{d}) = ({d},{d},{d},{d}), want ({d},{d},{d},{d}) +-{d}", .{
-                    x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3], tol,
+                return fail("{s}: pixel ({d},{d}) = ({d},{d},{d},{d}), want ({d},{d},{d},{d}) +-{d}", .{
+                    what, x, y, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3], tol,
                 });
             }
         }
     }
 }
 
-fn expectNoGlError(comptime what: []const u8) !void {
+fn expectNoGlError(what: []const u8) !void {
     const err = gl.glGetError();
-    if (err != gl.GL_NO_ERROR) return fail(what ++ ": glGetError() = 0x{x}", .{err});
+    if (err != gl.GL_NO_ERROR) return fail("{s}: glGetError() = 0x{x}", .{ what, err });
 }
 
 /// Kiln binds image textures on units 1..8 but must hand GL back with unit 0 active, so host and
@@ -616,7 +616,7 @@ fn checkPaintOrder(env: CheckEnv) !void {
     const shot = try Shot.take(env.allocator, env.fbo);
     defer shot.deinit(env.allocator);
     const c6 = OrderScene.cell(6);
-    inline for (.{
+    const checks = [_]struct { []const u8, LogicalRect, f32, [4]u8, i32 }{
         .{ "image over text", OrderScene.cell(0), 0, OrderScene.RED, 0 },
         .{ "rect over pass", OrderScene.cell(1), 2, OrderScene.GREEN, 2 },
         .{ "rect over image", OrderScene.cell(2), 2, OrderScene.GREEN, 2 },
@@ -626,7 +626,8 @@ fn checkPaintOrder(env: CheckEnv) !void {
         .{ "rect under image", LogicalRect{ .x = c6.x, .y = c6.y, .w = 20, .h = 60 }, 2, OrderScene.GREEN, 2 },
         .{ "image over rect", LogicalRect{ .x = c6.x + 20, .y = c6.y, .w = 20, .h = 60 }, 0, OrderScene.RED, 0 },
         .{ "pass over image", LogicalRect{ .x = c6.x + 40, .y = c6.y, .w = 20, .h = 60 }, 8, OrderScene.BLUE, 0 },
-    }) |chk| try expectRegion(shot, chk[0], chk[1], chk[2], chk[3], chk[4]);
+    };
+    for (checks) |chk| try expectRegion(shot, chk[0], chk[1], chk[2], chk[3], chk[4]);
 
     // 4 visible quads reached the pass; the off-screen one was culled.
     var total: usize = 0;

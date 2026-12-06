@@ -181,7 +181,7 @@ inline fn bitrev(code: u16, len: u5) u16 {
     return @bitReverse(code) >> @intCast(16 - @as(u5, len));
 }
 
-fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
+noinline fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
     const n = counts_in.len;
     var counts: [288]u32 = undefined;
     @memcpy(counts[0..n], counts_in);
@@ -203,10 +203,10 @@ fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
         const Ctx = struct {
             c: []const u32,
             fn less(ctx: @This(), a: u16, b: u16) bool {
-                return ctx.c[a] < ctx.c[b];
+                return if (ctx.c[a] != ctx.c[b]) ctx.c[a] < ctx.c[b] else a < b;
             }
         };
-        std.mem.sort(u16, order[0..m], Ctx{ .c = &counts }, Ctx.less);
+        std.sort.heap(u16, order[0..m], Ctx{ .c = &counts }, Ctx.less);
         var weight: [576]u64 = undefined;
         var parent: [576]u16 = undefined;
         for (0..m) |i| weight[i] = counts[order[i]];
