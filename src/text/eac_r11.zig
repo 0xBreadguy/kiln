@@ -31,9 +31,14 @@ pub const MODIFIER_TABLE = [16][8]i32{
 pub const ZERO_BLOCK = [8]u8{ 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 pub const FULL_BLOCK = [8]u8{ 0xFF, 0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
+pub fn checkedByteSize(width: usize, height: usize) !usize {
+    if (width == 0 or height == 0 or width % 4 != 0 or height % 4 != 0) return error.InvalidDimensions;
+    const blocks = std.math.mul(usize, width / 4, height / 4) catch return error.InvalidDimensions;
+    return std.math.mul(usize, blocks, BLOCK_BYTES) catch return error.InvalidDimensions;
+}
+
 pub fn byteSize(width: usize, height: usize) usize {
-    std.debug.assert(width % 4 == 0 and height % 4 == 0);
-    return (width / 4) * (height / 4) * BLOCK_BYTES;
+    return checkedByteSize(width, height) catch unreachable;
 }
 
 inline fn u8To11(v: u8) i32 {
@@ -460,9 +465,10 @@ fn encodeImgWorker(job: *EncodeImgJob) void {
 }
 
 pub fn encodeImage(allocator: std.mem.Allocator, r8: []const u8, width: usize, height: usize) ![]u8 {
-    std.debug.assert(width % 4 == 0 and height % 4 == 0);
-    std.debug.assert(r8.len == width * height);
-    const out = try allocator.alloc(u8, byteSize(width, height));
+    const out_bytes = try checkedByteSize(width, height);
+    const expected_pixels = std.math.mul(usize, width, height) catch return error.InvalidDimensions;
+    if (r8.len != expected_pixels) return error.InvalidLength;
+    const out = try allocator.alloc(u8, out_bytes);
     errdefer allocator.free(out);
 
     const blocks_x = width / 4;
@@ -485,8 +491,9 @@ pub fn encodeImage(allocator: std.mem.Allocator, r8: []const u8, width: usize, h
 }
 
 pub fn decodeImage(eac: []const u8, out_r8: []u8, width: usize, height: usize) !void {
-    if (width % 4 != 0 or height % 4 != 0) return error.BadTextAtlas;
-    if (eac.len != byteSize(width, height) or out_r8.len != width * height) return error.BadTextAtlas;
+    const expected_eac = checkedByteSize(width, height) catch return error.BadTextAtlas;
+    const expected_pixels = std.math.mul(usize, width, height) catch return error.BadTextAtlas;
+    if (eac.len != expected_eac or out_r8.len != expected_pixels) return error.BadTextAtlas;
     const blocks_x = width / 4;
     const blocks_y = height / 4;
     var src: usize = 0;
@@ -637,4 +644,15 @@ test "EAC R11 zero, full, flat, and antialiased edge blocks preserve exact zeros
         const diff = if (a >= b) a - b else b - a;
         try std.testing.expect(diff <= 8);
     }
+}
+
+test "EAC R11 encodeImage/decodeImage reject invalid dimensions and short buffers at runtime" {
+    const allocator = std.testing.allocator;
+    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(0, 4));
+    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(6, 4));
+    try std.testing.expectError(error.InvalidDimensions, checkedByteSize(std.math.maxInt(usize) - 3, 4));
+    try std.testing.expectError(error.InvalidLength, encodeImage(allocator, &.{}, 4, 4));
+    var out = [_]u8{0} ** 16;
+    try std.testing.expectError(error.BadTextAtlas, decodeImage(&.{}, &out, 4, 4));
+    try std.testing.expectError(error.BadTextAtlas, decodeImage(&ZERO_BLOCK, out[0..4], 4, 4));
 }

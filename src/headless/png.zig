@@ -790,16 +790,17 @@ pub const PngStreamEncoder = struct {
         if (sjob.base.oom.load(.acquire)) return error.OutOfMemory;
 
         // Update cached chunk payloads & prev_rgba ONLY for dirty chunks (race-free after worker barrier).
+        // Allocate replacement buffers before freeing old ones and invalidate `has_prev` on any OOM
+        // so recoverable allocation failures can never leave stale metadata paired with an empty slice.
+        errdefer self.has_prev = false;
         for (0..num_chunks) |c| {
             if (!dirty[c]) continue;
             const src_payload = g_out_arena[c * stride ..][0..chunks[c].len];
             var entry = &self.cache[c];
             if (entry.bytes.len < src_payload.len) {
-                if (entry.bytes.len != 0) {
-                    self.allocator.free(entry.bytes);
-                    entry.bytes = &.{};
-                }
-                entry.bytes = try self.allocator.alloc(u8, src_payload.len);
+                const fresh = try self.allocator.alloc(u8, src_payload.len);
+                if (entry.bytes.len != 0) self.allocator.free(entry.bytes);
+                entry.bytes = fresh;
             }
             @memcpy(entry.bytes[0..src_payload.len], src_payload);
             entry.len = chunks[c].len;
@@ -888,11 +889,61 @@ pub fn writePng(allocator: std.mem.Allocator, out_path: []const u8, width: i32, 
     try writeBytesToFile(out_path, png_bytes);
 }
 
+/// Rejects absolute paths, drive prefixes, backslashes, NUL bytes, empty segments, `.`, and `..`
+/// so untrusted protocol clients (e.g. NDJSON `snapshot`/`export_frame`) cannot escape `base_dir`.
+pub fn validateSafeRelativePath(rel_path: []const u8) !void {
+    if (rel_path.len == 0 or rel_path.len > 512) return error.UnsafeOutputPath;
+    if (rel_path[0] == '/' or rel_path[rel_path.len - 1] == '/') return error.UnsafeOutputPath;
+    for (rel_path) |ch| {
+        if (ch == 0 or ch == '\\' or ch == ':') return error.UnsafeOutputPath;
+    }
+    var it = std.mem.splitScalar(u8, rel_path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return error.UnsafeOutputPath;
+        }
+    }
+}
+
+/// Writes `bytes` to a validated relative path inside `base_dir` via an exclusively created
+/// sibling temp file + atomic rename (never following a final-component symlink to truncate a target).
+pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: []const u8) !void {
+    try validateSafeRelativePath(rel_path);
+    const parent_rel = std.fs.path.dirname(rel_path);
+    const basename = std.fs.path.basename(rel_path);
+
+    var target_dir: std.fs.Dir = base_dir;
+    var opened_sub: ?std.fs.Dir = null;
+    defer if (opened_sub) |*d| d.close();
+    if (parent_rel) |sub| {
+        if (sub.len > 0) {
+            try base_dir.makePath(sub);
+            opened_sub = try base_dir.openDir(sub, .{});
+            target_dir = opened_sub.?;
+        }
+    }
+
+    var tmp_buf: [640]u8 = undefined;
+    const tid = std.Thread.getCurrentId();
+    const ns: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
+    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ basename, tid, ns }) catch return error.UnsafeOutputPath;
+
+    const file = try target_dir.createFile(tmp_name, .{ .exclusive = true });
+    errdefer target_dir.deleteFile(tmp_name) catch {};
+    {
+        defer file.close();
+        try file.writeAll(bytes);
+    }
+    try target_dir.rename(tmp_name, basename);
+}
+
 pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, out_path: []const u8) !void {
     if (width <= 0 or height <= 0) return error.InvalidSize;
     const uw: usize = @intCast(width);
     const uh: usize = @intCast(height);
-    const raw = try allocator.alloc(u8, uw * uh * 4);
+    const px_count = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
+    const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
+    const raw = try allocator.alloc(u8, byte_count);
     defer allocator.free(raw);
 
     gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
@@ -902,6 +953,33 @@ pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width
     const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
     defer allocator.free(png_bytes);
     try writeBytesToFile(out_path, png_bytes);
+}
+
+/// Captures `fbo` and writes it atomically to a validated relative path inside `base_dir`.
+pub fn captureFramebufferPngInDir(
+    allocator: std.mem.Allocator,
+    fbo: gl.GLuint,
+    width: i32,
+    height: i32,
+    base_dir: std.fs.Dir,
+    rel_path: []const u8,
+) !void {
+    try validateSafeRelativePath(rel_path);
+    if (width <= 0 or height <= 0) return error.InvalidSize;
+    const uw: usize = @intCast(width);
+    const uh: usize = @intCast(height);
+    const px_count = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
+    const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
+    const raw = try allocator.alloc(u8, byte_count);
+    defer allocator.free(raw);
+
+    gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
+    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+    gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
+
+    const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
+    defer allocator.free(png_bytes);
+    try writeBytesAtomicInDir(base_dir, rel_path, png_bytes);
 }
 
 test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row damage" {
@@ -948,4 +1026,47 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
     defer inflated.deinit();
     try std.compress.zlib.decompress(fbs.reader(), inflated.writer());
     try std.testing.expectEqual(h * (w * 4 + 1), inflated.items.len);
+}
+
+test "PngStreamEncoder recovers cleanly from mid-stream OOM without stale slice corruption" {
+    const w: usize = 512;
+    const h: usize = 256;
+    const rgba_a = try std.testing.allocator.alloc(u8, w * h * 4);
+    defer std.testing.allocator.free(rgba_a);
+    @memset(rgba_a, 0); // highly compressible solid black
+
+    const rgba_b = try std.testing.allocator.alloc(u8, w * h * 4);
+    defer std.testing.allocator.free(rgba_b);
+    var rng = std.Random.DefaultPrng.init(42);
+    rng.random().bytes(rgba_b); // high-entropy frame requiring much larger chunk allocations
+
+    var fail_state = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+    var stream = PngStreamEncoder.init(fail_state.allocator());
+    defer stream.deinit();
+
+    // 1. Prime with small compressible frame A (succeeds).
+    const f0 = try stream.encode(std.testing.allocator, w, h, rgba_a);
+    defer std.testing.allocator.free(f0);
+
+    // 2. Force OOM on the very next cache growth during large dirty frame B.
+    fail_state.fail_index = fail_state.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, stream.encode(std.testing.allocator, w, h, rgba_b));
+
+    // 3. Re-enable allocations and retry frame A: must succeed cleanly and decode validly.
+    fail_state.fail_index = std.math.maxInt(usize);
+    const f2 = try stream.encode(std.testing.allocator, w, h, rgba_a);
+    defer std.testing.allocator.free(f2);
+    try std.testing.expect(f2.len > 32);
+}
+
+test "validateSafeRelativePath rejects absolute, traversal, and backslash paths" {
+    try validateSafeRelativePath("verify_720p.png");
+    try validateSafeRelativePath("zig-out/verify_4k.png");
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath(""));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("/etc/passwd"));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("../escape.png"));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("sub/../escape.png"));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("sub\\file.png"));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("a//b.png"));
+    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("bad\x00.png"));
 }

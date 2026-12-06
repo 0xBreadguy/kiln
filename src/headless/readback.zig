@@ -225,22 +225,40 @@ pub const ReadbackRing = struct {
         }
     };
 
+    pub const MAX_DIM: i32 = 16384;
+    pub const MAX_SLOT_BYTES: usize = 512 * 1024 * 1024;
+
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32, format: PixelFormat) !ReadbackRing {
-        if (width <= 0 or height <= 0) return error.InvalidSize;
+        if (width <= 0 or height <= 0 or width > MAX_DIM or height > MAX_DIM) return error.InvalidSize;
         const uw: usize = @intCast(width);
         const uh: usize = @intCast(height);
         const slot_bytes: usize = switch (format) {
-            .rgba8 => uw * uh * 4,
-            .rgba16_from_half_float => uw * uh * 8,
+            .rgba8 => blk: {
+                const px = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
+                break :blk std.math.mul(usize, px, 4) catch return error.InvalidSize;
+            },
+            .rgba16_from_half_float => blk: {
+                if (uw > @as(usize, @intCast(std.math.maxInt(i32))) / 2) return error.InvalidSize;
+                const px = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
+                break :blk std.math.mul(usize, px, 8) catch return error.InvalidSize;
+            },
             .p010 => blk: {
                 if ((uw & 1) != 0 or (uh & 1) != 0) return error.InvalidSize;
-                break :blk uw * (uh + uh / 2) * 2;
+                const rows = std.math.add(usize, uh, uh / 2) catch return error.InvalidSize;
+                if (rows > @as(usize, @intCast(std.math.maxInt(i32)))) return error.InvalidSize;
+                const px = std.math.mul(usize, uw, rows) catch return error.InvalidSize;
+                break :blk std.math.mul(usize, px, 2) catch return error.InvalidSize;
             },
             .nv12 => blk: {
                 if ((uw & 3) != 0 or (uh & 1) != 0) return error.InvalidSize;
-                break :blk uw * (uh + uh / 2);
+                const rows = std.math.add(usize, uh, uh / 2) catch return error.InvalidSize;
+                if (rows > @as(usize, @intCast(std.math.maxInt(i32)))) return error.InvalidSize;
+                break :blk std.math.mul(usize, uw, rows) catch return error.InvalidSize;
             },
         };
+        if (slot_bytes == 0 or slot_bytes > MAX_SLOT_BYTES or slot_bytes > @as(usize, @intCast(std.math.maxInt(gl.GLsizeiptr)))) {
+            return error.InvalidSize;
+        }
         const flipped_buf = try allocator.alignedAlloc(u8, 16, slot_bytes);
         errdefer allocator.free(flipped_buf);
 

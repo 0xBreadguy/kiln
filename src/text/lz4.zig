@@ -26,7 +26,10 @@ fn matchLength(a: [*]const u8, b: [*]const u8, limit: usize) usize {
     return len;
 }
 
+pub const MAX_INPUT_LEN: usize = std.math.maxInt(u31);
+
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
+    if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
     const heads = try allocator.alloc(u32, 1 << 16);
     defer allocator.free(heads);
     const chain = try allocator.alloc(u32, 1 << 16);
@@ -97,7 +100,8 @@ fn literalCost(literals: usize) usize {
 }
 
 pub fn compressDense(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
-    if (input.len < 12 or input.len > std.math.maxInt(u31)) return compress(allocator, input);
+    if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
+    if (input.len < 12) return compress(allocator, input);
     const nodes = try allocator.alloc(ParseNode, input.len + 1);
     defer allocator.free(nodes);
     @memset(nodes, .{});
@@ -276,6 +280,7 @@ pub fn decompress(input: []const u8, output: []u8) !void {
 
 /// Ultra-fast 1-probe greedy LZ4 block compressor (~300-800 MB/s, zero DP table).
 pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
+    if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
     var out = std.ArrayList(u8).init(allocator);
     errdefer out.deinit();
     if (input.len < 13) {

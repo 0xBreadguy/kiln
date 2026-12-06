@@ -11,6 +11,12 @@ const cursor_mod = @import("../json/cursor.zig");
 const host_mod = @import("../host/host.zig");
 const loop_mod = @import("../loop.zig");
 
+pub const MAX_VIEWPORT_DIM: i32 = 8192;
+pub const MAX_VIEWPORT_PIXELS: u64 = 8192 * 4320; // 8K UHD budget
+pub const MAX_PROBES_PER_SNAPSHOT: usize = 256;
+pub const MAX_SEEK_FRAMES: u64 = 10_000;
+pub const MAX_SETTLE_FRAMES: u64 = 1_000;
+
 pub const SessionConfig = struct {
     width: i32 = 1920,
     height: i32 = 1080,
@@ -19,6 +25,8 @@ pub const SessionConfig = struct {
     fps_den: u64 = 1,
     seed: u64 = 0x4B49_4C4E_0000_0001,
     clear_color: [4]f32 = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 },
+    /// Trusted directory confining NDJSON `snapshot`/`export_frame` PNG writes (null = current working directory).
+    output_dir: ?[]const u8 = null,
 };
 
 pub const AppCallbacks = struct {
@@ -43,13 +51,28 @@ pub const HeadlessDriver = struct {
     clear_color: [4]f32,
     app: AppCallbacks,
     settled: bool = false,
+    output_dir: ?[]u8 = null,
+
+    fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
+        if (width <= 0 or height <= 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) {
+            return error.InvalidDimensions;
+        }
+        const pixels = @as(u64, @intCast(width)) * @as(u64, @intCast(height));
+        if (pixels > MAX_VIEWPORT_PIXELS) return error.InvalidDimensions;
+        if (!std.math.isFinite(dpr) or dpr < 0.25 or dpr > 8.0) return error.InvalidDimensions;
+        return dpr;
+    }
 
     pub fn init(allocator: std.mem.Allocator, cfg: SessionConfig, atlas_blob: ?[]const u8, app: AppCallbacks) !HeadlessDriver {
+        const safe_dpr = try validateViewport(cfg.width, cfg.height, @max(cfg.dpr, 0.25));
+        const out_dir_copy = if (cfg.output_dir) |d| try allocator.dupe(u8, d) else null;
+        errdefer if (out_dir_copy) |d| allocator.free(d);
+
         var egl_ctx = try egl_mod.EglHeadless.init(.{ .width = cfg.width, .height = cfg.height });
         errdefer egl_ctx.deinit();
 
-        const logical_w = @as(f32, @floatFromInt(cfg.width)) / @max(cfg.dpr, 0.25);
-        const logical_h = @as(f32, @floatFromInt(cfg.height)) / @max(cfg.dpr, 0.25);
+        const logical_w = @as(f32, @floatFromInt(cfg.width)) / safe_dpr;
+        const logical_h = @as(f32, @floatFromInt(cfg.height)) / safe_dpr;
 
         const renderer = try renderer_mod.Renderer.init(allocator, .{
             .fb_width = cfg.width,
@@ -80,13 +103,15 @@ pub const HeadlessDriver = struct {
             .layout_ctx = layout_ctx,
             .semantics = semantics_mod.SemanticTree.init(allocator),
             .clock = clock_mod.VirtualClock.init(cfg.fps_num, cfg.fps_den, cfg.seed),
-            .dpr = @max(cfg.dpr, 0.25),
+            .dpr = safe_dpr,
             .clear_color = cfg.clear_color,
             .app = app,
+            .output_dir = out_dir_copy,
         };
     }
 
     pub fn deinit(self: *HeadlessDriver) void {
+        if (self.output_dir) |d| self.allocator.free(d);
         self.semantics.deinit();
         self.layout_ctx.deinit();
         self.renderer.deinit();
@@ -144,17 +169,29 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn resize(self: *HeadlessDriver, width: i32, height: i32, dpr: f32) !void {
+        const safe_dpr = try validateViewport(width, height, dpr);
         try self.egl.resize(width, height);
         self.renderer.setMainFbo(self.egl.fbo);
-        self.dpr = @max(dpr, 0.25);
+        self.dpr = safe_dpr;
         const lw = @as(f32, @floatFromInt(self.egl.width)) / self.dpr;
         const lh = @as(f32, @floatFromInt(self.egl.height)) / self.dpr;
         self.layout_ctx.setDimensions(lw, lh);
         self.pacer.invalidate();
     }
 
-    pub fn capturePng(self: *HeadlessDriver, out_path: []const u8) !void {
-        try png_mod.captureFramebufferPng(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, out_path);
+    /// Captures the current framebuffer to a validated relative path inside `output_dir` (default `.`),
+    /// writing via an exclusive temp file + atomic rename so protocol clients cannot traverse or overwrite symlinks.
+    pub fn capturePng(self: *HeadlessDriver, rel_path: []const u8) !void {
+        if (self.output_dir) |dir_path| {
+            var dir = if (std.fs.path.isAbsolute(dir_path))
+                try std.fs.openDirAbsolute(dir_path, .{})
+            else
+                try std.fs.cwd().openDir(dir_path, .{});
+            defer dir.close();
+            try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, dir, rel_path);
+        } else {
+            try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, std.fs.cwd(), rel_path);
+        }
     }
 
     pub fn probePixel(self: *const HeadlessDriver, x: i32, y: i32) [4]u8 {
@@ -211,6 +248,7 @@ pub const HeadlessDriver = struct {
                             if (try cur.nextElement(&pair)) px = (try cur.signed(i32)) orelse 0;
                             if (try cur.nextElement(&pair)) py = (try cur.signed(i32)) orelse 0;
                             while (try cur.nextElement(&pair)) try cur.skip();
+                            if (probes.items.len >= MAX_PROBES_PER_SNAPSHOT) return error.TooManyProbes;
                             try probes.append(.{ px, py });
                         }
                     }
@@ -219,10 +257,10 @@ pub const HeadlessDriver = struct {
             .action => action = try (try cur.text()).view(&action_buf),
             .target => target = try cur.optString(),
             .key => key_name = try cur.optString(),
-            .frames => frames = try cur.uint(u64, 1_000_000),
+            .frames => frames = try cur.uint(u64, MAX_SEEK_FRAMES),
             .time_ms => time_ms = try cur.real(),
             .settle => do_settle = (try cur.boolean()) orelse false,
-            .max_frames => max_frames = (try cur.uint(u64, 10_000)) orelse 180,
+            .max_frames => max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
             .width => width = try cur.signed(i32),
             .height => height = try cur.signed(i32),
             .dpr => dpr = (try cur.real32()) orelse self.dpr,

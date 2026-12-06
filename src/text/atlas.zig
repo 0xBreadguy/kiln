@@ -265,13 +265,27 @@ pub fn decodeAtlasMetadata(
     for (faces) |*face| {
         const font_id = try r.int(u16);
         if (font_id >= parsed.header.font_count) return error.BadTextAtlas;
+        const px = try r.float();
+        const unit_scale = try r.float();
+        const ascent = try r.float();
+        const descent = try r.float();
+        const line_gap = try r.float();
+        if (!std.math.isFinite(px) or px < 1.0 or px > 512.0 or
+            !std.math.isFinite(unit_scale) or unit_scale <= 0.0 or unit_scale > 10.0 or
+            !std.math.isFinite(ascent) or @abs(ascent) > 2048.0 or
+            !std.math.isFinite(descent) or @abs(descent) > 2048.0 or
+            !std.math.isFinite(line_gap) or @abs(line_gap) > 2048.0 or
+            ascent < descent)
+        {
+            return error.BadTextAtlas;
+        }
         face.* = .{
             .font_id = font_id,
-            .px = try r.float(),
-            .unit_scale = try r.float(),
-            .ascent = try r.float(),
-            .descent = try r.float(),
-            .line_gap = try r.float(),
+            .px = px,
+            .unit_scale = unit_scale,
+            .ascent = ascent,
+            .descent = descent,
+            .line_gap = line_gap,
             .glyphs = undefined,
         };
         for (&face.glyphs) |*g| {
@@ -279,12 +293,16 @@ pub fn decodeAtlasMetadata(
             const y: usize = try r.int(u16);
             const w: usize = try r.int(u8);
             const h: usize = try r.int(u8);
+            const xoff: f32 = @floatFromInt(try r.int(i8));
+            const yoff: f32 = @floatFromInt(try r.int(i8));
+            const xadv = @as(f32, @floatFromInt(try r.int(i16))) * face.unit_scale;
+            if (!std.math.isFinite(xadv) or xadv < 0.0) return error.BadTextAtlas;
             g.* = .{
-                .xoff = @floatFromInt(try r.int(i8)),
-                .yoff = @floatFromInt(try r.int(i8)),
+                .xoff = xoff,
+                .yoff = yoff,
                 .w = @floatFromInt(w),
                 .h = @floatFromInt(h),
-                .xadvance = @as(f32, @floatFromInt(try r.int(i16))) * face.unit_scale,
+                .xadvance = xadv,
             };
             if (w != 0 and h != 0) {
                 if (x + w > parsed.header.atlas_w or y + h > parsed.header.used_rows) return error.BadTextAtlas;
@@ -1002,5 +1020,45 @@ test "appendGlyphInstancesBounded and monospace O(1) measureText match legacy qu
         try std.testing.expectEqual(v2.uv[0], g.uv[2]);
         try std.testing.expectEqual(v2.uv[1], g.uv[3]);
         try std.testing.expectEqual(v0.color, g.color);
+    }
+}
+
+test "decodeAtlasMetadata rejects NaN, Inf, zero, and negative face floats" {
+    const allocator = std.testing.allocator;
+    const bad_px_values = [_]f32{ std.math.nan(f32), std.math.inf(f32), 0.0, -14.0, 9999.0 };
+    for (bad_px_values) |bad_px| {
+        const meta_len = metadataByteLen(1, 1);
+        const raw = try allocator.alloc(u8, meta_len);
+        defer allocator.free(raw);
+        @memset(raw, 0);
+        // face[0]: font_id=0, px=bad_px, unit_scale=0.01, ascent=10, descent=-2, line_gap=1
+        std.mem.writeInt(u16, raw[0..2], 0, .little);
+        std.mem.writeInt(u32, raw[2..6], @bitCast(bad_px), .little);
+        std.mem.writeInt(u32, raw[6..10], @bitCast(@as(f32, 0.01)), .little);
+        std.mem.writeInt(u32, raw[10..14], @bitCast(@as(f32, 10.0)), .little);
+        std.mem.writeInt(u32, raw[14..18], @bitCast(@as(f32, -2.0)), .little);
+        std.mem.writeInt(u32, raw[18..22], @bitCast(@as(f32, 1.0)), .little);
+
+        var comp = try lz4.compressFast(allocator, raw);
+        defer comp.deinit();
+
+        const parsed = ParsedAtlas{
+            .header = .{
+                .atlas_w = 64,
+                .atlas_h = 64,
+                .used_rows = 32,
+                .font_count = 1,
+                .face_count = 1,
+                .compressed_metadata_len = @intCast(comp.items.len),
+                .compressed_bitmap_len = 0,
+                .overflow_glyphs = 0,
+                .missing_glyphs = 0,
+            },
+            .metadata = comp.items,
+            .compressed = &.{},
+        };
+        var faces: [1]BakedFace = undefined;
+        var kern: [1][KERN_N * KERN_N]i16 = undefined;
+        try std.testing.expectError(error.BadTextAtlas, decodeAtlasMetadata(allocator, parsed, &faces, &kern));
     }
 }
