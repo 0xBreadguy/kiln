@@ -59,7 +59,8 @@ pub fn build(b: *std.Build) void {
     kiln_mod.addCSourceFiles(.{
         .files = &.{"deps/clay_impl.c"},
         // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
-        .flags = &.{ "-std=c99", clay_opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        // C11 enables `_Thread_local` Clay__currentContext for cross-thread LayoutContext safety.
+        .flags = &.{ "-std=c11", clay_opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
 
     // -------------------------------------------------------------------------
@@ -119,7 +120,7 @@ pub fn build(b: *std.Build) void {
     unit_tests.addIncludePath(b.path("deps"));
     unit_tests.addCSourceFiles(.{
         .files = &.{"deps/clay_impl.c"},
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c11", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
     unit_tests.linkLibC();
     unit_tests.linkSystemLibrary("m");
@@ -202,7 +203,7 @@ pub fn build(b: *std.Build) void {
     kiln_bench_mod.addIncludePath(b.path("deps"));
     kiln_bench_mod.addCSourceFiles(.{
         .files = &.{"deps/clay_impl.c"},
-        .flags = &.{ "-std=c99", "-O3", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c11", "-O3", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
 
     const bench_exe = b.addExecutable(.{

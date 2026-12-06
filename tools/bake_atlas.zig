@@ -1,6 +1,10 @@
 //! Manifest-driven host build tool: rasterizes fonts with `stb_truetype` and emits a
 //! `KLA1` pre-baked glyph atlas (LZ4 metadata + chunked LZ4 `GL_COMPRESSED_R11_EAC` + Wyhash).
 //!
+//! Trust boundary: build-time host tool for trusted project font assets (never linked into target
+//! runtime binaries). Structural SFNT bounds are pre-validated before `stbtt_InitFont`, but
+//! untrusted third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
+//!
 //! Usage:
 //!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] \
 //!       --font <path.ttf>:<sz1,sz2,...> [--font <path2.ttf>:<sz1,sz2,...>]
@@ -39,11 +43,84 @@ fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
         const trimmed = std.mem.trim(u8, tok, " \t");
         if (trimmed.len == 0) continue;
         const sz = try std.fmt.parseFloat(f32, trimmed);
-        if (sz < 6.0 or sz > 256.0) return error.InvalidFontSize;
+        if (!std.math.isFinite(sz) or sz < 6.0 or sz > 256.0) return error.InvalidFontSize;
         try sizes.append(sz);
     }
     if (sizes.items.len == 0) return error.InvalidFontSpec;
     return .{ .path = path, .sizes = try sizes.toOwnedSlice() };
+}
+
+/// Pre-validates SFNT header, table directory, and core table bounds (`head`, `hhea`, `maxp`,
+/// `cmap`, `hmtx`, `loca`, `glyf`/`CFF `) against `blob.len` before handing bytes to length-unaware
+/// `stbtt_InitFont`. Rejects truncated or out-of-range SFNT files deterministically.
+fn validateSfntBounds(blob: []const u8) !void {
+    if (blob.len < 12) return error.InvalidFontFile;
+    const sfnt_ver = std.mem.readInt(u32, blob[0..4], .big);
+    const valid_ver = sfnt_ver == 0x00010000 or
+        std.mem.eql(u8, blob[0..4], "OTTO") or
+        std.mem.eql(u8, blob[0..4], "true") or
+        std.mem.eql(u8, blob[0..4], "typ1");
+    if (!valid_ver) return error.InvalidFontFile;
+
+    const num_tables: usize = std.mem.readInt(u16, blob[4..6], .big);
+    if (num_tables == 0 or num_tables > 256) return error.InvalidFontFile;
+    const dir_end = std.math.add(usize, 12, try std.math.mul(usize, num_tables, 16)) catch return error.InvalidFontFile;
+    if (dir_end > blob.len) return error.InvalidFontFile;
+
+    const TableSlice = struct { off: usize, len: usize };
+    var head: ?TableSlice = null;
+    var hhea: ?TableSlice = null;
+    var maxp: ?TableSlice = null;
+    var cmap: ?TableSlice = null;
+    var hmtx: ?TableSlice = null;
+    var loca: ?TableSlice = null;
+    var glyf: ?TableSlice = null;
+    var cff: ?TableSlice = null;
+
+    for (0..num_tables) |i| {
+        const rec = blob[12 + i * 16 ..][0..16];
+        const tag = rec[0..4];
+        const off: usize = std.mem.readInt(u32, rec[8..12], .big);
+        const len: usize = std.mem.readInt(u32, rec[12..16], .big);
+        const end = std.math.add(usize, off, len) catch return error.InvalidFontFile;
+        if (end > blob.len) return error.InvalidFontFile;
+        const ts = TableSlice{ .off = off, .len = len };
+        if (std.mem.eql(u8, tag, "head")) head = ts else if (std.mem.eql(u8, tag, "hhea")) hhea = ts else if (std.mem.eql(u8, tag, "maxp")) maxp = ts else if (std.mem.eql(u8, tag, "cmap")) cmap = ts else if (std.mem.eql(u8, tag, "hmtx")) hmtx = ts else if (std.mem.eql(u8, tag, "loca")) loca = ts else if (std.mem.eql(u8, tag, "glyf")) glyf = ts else if (std.mem.eql(u8, tag, "CFF ")) cff = ts;
+    }
+
+    const h = head orelse return error.InvalidFontFile;
+    const hh = hhea orelse return error.InvalidFontFile;
+    const mp = maxp orelse return error.InvalidFontFile;
+    const cm = cmap orelse return error.InvalidFontFile;
+    const hm = hmtx orelse return error.InvalidFontFile;
+    if (h.len < 54 or hh.len < 36 or mp.len < 6 or cm.len < 4) return error.InvalidFontFile;
+
+    const upm = std.mem.readInt(u16, blob[h.off + 18 ..][0..2], .big);
+    if (upm == 0) return error.InvalidFontFile;
+    const num_glyphs: usize = std.mem.readInt(u16, blob[mp.off + 4 ..][0..2], .big);
+    const num_hmetrics: usize = std.mem.readInt(u16, blob[hh.off + 34 ..][0..2], .big);
+    if (num_glyphs == 0 or num_hmetrics == 0 or num_hmetrics > num_glyphs) return error.InvalidFontFile;
+    const min_hmtx = num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2;
+    if (hm.len < min_hmtx) return error.InvalidFontFile;
+
+    // Validate cmap encoding directory and subtable offsets lie inside `cmap`.
+    const cmap_tables: usize = std.mem.readInt(u16, blob[cm.off + 2 ..][0..2], .big);
+    const cmap_dir_end = std.math.add(usize, 4, try std.math.mul(usize, cmap_tables, 8)) catch return error.InvalidFontFile;
+    if (cmap_dir_end > cm.len) return error.InvalidFontFile;
+    for (0..cmap_tables) |ci| {
+        const sub_off: usize = std.mem.readInt(u32, blob[cm.off + 4 + ci * 8 + 4 ..][0..4], .big);
+        if (sub_off + 4 > cm.len) return error.InvalidFontFile;
+    }
+
+    if (glyf != null) {
+        const lc = loca orelse return error.InvalidFontFile;
+        const idx_fmt = std.mem.readInt(i16, blob[h.off + 50 ..][0..2], .big);
+        const entry_sz: usize = if (idx_fmt == 0) 2 else if (idx_fmt == 1) 4 else return error.InvalidFontFile;
+        const need_loca = std.math.mul(usize, num_glyphs + 1, entry_sz) catch return error.InvalidFontFile;
+        if (lc.len < need_loca) return error.InvalidFontFile;
+    } else if (cff == null) {
+        return error.InvalidFontFile;
+    }
 }
 
 pub fn main() !void {
@@ -110,6 +187,7 @@ pub fn main() !void {
             try std.fs.cwd().openFile(f.path, .{});
         defer file.close();
         blobs[fi] = try file.readToEndAlloc(allocator, 32 * 1024 * 1024);
+        try validateSfntBounds(blobs[fi]);
         if (stb.stbtt_InitFont(&infos[fi], blobs[fi].ptr, 0) == 0) return error.FontInitFailed;
 
         // Detect monospaced fonts (all printable ASCII 32..126 share identical raw advance)

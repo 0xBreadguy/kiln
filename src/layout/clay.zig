@@ -57,12 +57,12 @@ fn clayMeasureFlatAdapter(
     out_h.* = dims.height;
 }
 
-var clay_error_logged: [16]bool = [_]bool{false} ** 16;
+var clay_error_logged: [16]std.atomic.Value(bool) = [_]std.atomic.Value(bool){std.atomic.Value(bool).init(false)} ** 16;
+var clay_init_mutex: std.Thread.Mutex = .{};
 
 fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.C) void {
     const t: usize = @intCast(err.errorType);
-    if (t < clay_error_logged.len and !clay_error_logged[t]) {
-        clay_error_logged[t] = true;
+    if (t < clay_error_logged.len and !clay_error_logged[t].swap(true, .acq_rel)) {
         const len: usize = if (err.errorText.length > 0) @intCast(err.errorText.length) else 0;
         const msg: []const u8 = if (len > 0 and err.errorText.chars != null) err.errorText.chars[0..len] else "";
         std.log.warn("Kiln Clay error {d}: {s}", .{ t, msg });
@@ -93,7 +93,12 @@ pub const LayoutContext = struct {
         const self = try allocator.create(LayoutContext);
         errdefer allocator.destroy(self);
 
-        // Detach any prior global context before sizing the arena (EGL recreation safety).
+        // Serialize global Clay default-sizing globals during init; per-thread `_Thread_local`
+        // `Clay__currentContext` isolates concurrent layout transactions afterwards.
+        clay_init_mutex.lock();
+        defer clay_init_mutex.unlock();
+
+        // Detach any prior thread-local context before sizing the arena (EGL recreation safety).
         c.Clay_SetCurrentContext(null);
         c.Clay_SetMaxElementCount(cfg.max_elements);
         const min_mem: usize = @intCast(c.Clay_MinMemorySize());
@@ -319,4 +324,55 @@ test "LayoutContext init, layout, element lookup, and recreate detach cleanly" {
         try std.testing.expectApproxEqAbs(@as(f32, 16.0), data.boundingBox.x, 0.5);
         try std.testing.expectApproxEqAbs(@as(f32, 200.0), data.boundingBox.width, 0.5);
     }
+}
+
+test "LayoutContext supports concurrent multi-threaded layout sessions via thread-local Clay context" {
+    const Worker = struct {
+        fn run(tid: usize, failed: *std.atomic.Value(bool)) void {
+            const dummyMeasure = struct {
+                fn call(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) c.Clay_Dimensions {
+                    return .{
+                        .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.5,
+                        .height = @floatFromInt(size),
+                    };
+                }
+            }.call;
+
+            const w: f32 = 800.0 + @as(f32, @floatFromInt(tid)) * 100.0;
+            const ctx = LayoutContext.init(std.heap.c_allocator, .{ .width = w, .height = 600.0, .max_elements = 256 }, dummyMeasure, null) catch {
+                failed.store(true, .release);
+                return;
+            };
+            defer ctx.deinit();
+
+            const box_w: f32 = 100.0 + @as(f32, @floatFromInt(tid)) * 37.0;
+            for (0..32) |_| {
+                ctx.beginLayout();
+                openElement(.{
+                    .id = id("root"),
+                    .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .padding = paddingAll(10) },
+                });
+                openElement(.{
+                    .id = id("probe"),
+                    .layout = .{ .sizing = .{ .width = sizingFixed(box_w), .height = sizingFixed(40) } },
+                });
+                closeElement();
+                closeElement();
+                const cmds = ctx.endLayout();
+                const data = ctx.getElementData(id("probe"));
+                if (cmds.length < 0 or !data.found or @abs(data.boundingBox.width - box_w) > 0.5) {
+                    failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var failed = std.atomic.Value(bool).init(false);
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |i| {
+        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ i, &failed });
+    }
+    for (threads) |t| t.join();
+    try std.testing.expect(!failed.load(.acquire));
 }
