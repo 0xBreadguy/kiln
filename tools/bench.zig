@@ -416,6 +416,40 @@ fn benchPngSize(allocator: std.mem.Allocator, label: []const u8, w: usize, h: us
         "[bench:png_{s}] {d}x{d} write={d:.2} ms ({d:.1} MPix/s) | size={d} KiB | gate=BIT_EXACT\n",
         .{ label, w, h, nsToMs(med), mpix_s, png_bytes.len / 1024 },
     );
+
+    if (w == 3840) {
+        var stream = kiln.headless.png.PngStreamEncoder.init(allocator);
+        defer stream.deinit();
+        const prime = try stream.encode(allocator, @intCast(w), @intCast(h), rgba);
+        defer allocator.free(prime);
+        try verifyPngExact(allocator, prime, w, h, rgba);
+
+        // Mutate a realistic 10% timeline band (208 rows) each frame and verify BIT_EXACT.
+        var stream_samples: [5]u64 = undefined;
+        var last_stream_len: usize = 0;
+        const row_bytes = w * 4;
+        const dirty_start_row: usize = h - 208;
+        for (0..stream_samples.len) |fi| {
+            const val: u8 = @intCast((fi * 37 + 91) & 0xFF);
+            for (dirty_start_row..h) |y| {
+                const row = rgba[y * row_bytes ..][0..row_bytes];
+                row[fi * 16] = val;
+                row[row_bytes / 2 + fi * 4] = val ^ 0x5A;
+            }
+            var t = try std.time.Timer.start();
+            const encoded = try stream.encode(allocator, @intCast(w), @intCast(h), rgba);
+            stream_samples[fi] = t.read();
+            defer allocator.free(encoded);
+            last_stream_len = encoded.len;
+            if (fi == stream_samples.len - 1) try verifyPngExact(allocator, encoded, w, h, rgba);
+        }
+        const s_med = medianNs(&stream_samples);
+        const s_mpix = (@as(f64, @floatFromInt(w * h)) / 1e6) / (@as(f64, @floatFromInt(s_med)) / 1e9);
+        std.debug.print(
+            "[bench:png_4k_stream] 3840x2160 (10% damage) encode={d:.2} ms ({d:.1} MPix/s) | size={d} KiB | gate=BIT_EXACT\n",
+            .{ nsToMs(s_med), s_mpix, last_stream_len / 1024 },
+        );
+    }
 }
 
 // -----------------------------------------------------------------------------

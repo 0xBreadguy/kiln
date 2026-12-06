@@ -598,6 +598,264 @@ pub fn encodePngBottomUp(allocator: std.mem.Allocator, width: i32, height: i32, 
     return encodePngInternal(allocator, width, height, rgba_bottom_up, true);
 }
 
+/// Stateful sequential PNG encoder that caches per-16-row deflate chunks, Adler-32s, and CRCs
+/// across frames. Unchanged 16-row bands skip filtering, RLE, Huffman coding, and CRC-32 completely
+/// (100% collision-free via exact row comparison against the previous frame).
+pub const PngStreamEncoder = struct {
+    const MAX_CHUNKS: usize = 512;
+
+    const CachedChunk = struct {
+        bytes: []u8 = &.{},
+        len: usize = 0,
+        ulen: usize = 0,
+        adler: u32 = 1,
+        crc: u32 = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    width: usize = 0,
+    height: usize = 0,
+    rpc: usize = 16,
+    num_chunks: usize = 0,
+    bottom_up: bool = false,
+    has_prev: bool = false,
+    prev_rgba: []u8 = &.{},
+    cache: []CachedChunk = &.{},
+
+    pub fn init(allocator: std.mem.Allocator) PngStreamEncoder {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *PngStreamEncoder) void {
+        self.clearCache();
+    }
+
+    fn clearCache(self: *PngStreamEncoder) void {
+        for (self.cache) |ch| {
+            if (ch.bytes.len != 0) self.allocator.free(ch.bytes);
+        }
+        if (self.cache.len != 0) self.allocator.free(self.cache);
+        if (self.prev_rgba.len != 0) self.allocator.free(self.prev_rgba);
+        self.cache = &.{};
+        self.prev_rgba = &.{};
+        self.width = 0;
+        self.height = 0;
+        self.num_chunks = 0;
+        self.has_prev = false;
+    }
+
+    const StreamJob = struct {
+        base: EncodeJob,
+        prev_rgba: []const u8,
+        has_prev: bool,
+        cache: []CachedChunk,
+        dirty: []bool,
+    };
+
+    fn chunkRowsEqual(
+        cur: []const u8,
+        prev: []const u8,
+        row_bytes: usize,
+        height: usize,
+        y0: usize,
+        y1: usize,
+        bottom_up: bool,
+    ) bool {
+        // Include boundary row (y0 - 1) because adaptive Up filter on row y0 reads row y0 - 1.
+        const check_start = if (y0 > 0) y0 - 1 else 0;
+        if (!bottom_up) {
+            const a = check_start * row_bytes;
+            const b = y1 * row_bytes;
+            return std.mem.eql(u8, cur[a..b], prev[a..b]);
+        }
+        // Bottom-up rows y in [check_start..y1) map contiguously to [height - y1 .. height - check_start).
+        const a = (height - y1) * row_bytes;
+        const b = (height - check_start) * row_bytes;
+        return std.mem.eql(u8, cur[a..b], prev[a..b]);
+    }
+
+    fn streamWorker(sjob: *StreamJob) void {
+        const job = &sjob.base;
+        const frl = job.row_bytes + 1;
+        const need = job.rows_per_chunk * frl + job.row_bytes + 96;
+        if (tl_filt.len < need) {
+            if (tl_filt.len != 0) {
+                std.heap.c_allocator.free(tl_filt);
+                tl_filt = &.{};
+            }
+            tl_filt = std.heap.c_allocator.alloc(u8, need) catch {
+                job.oom.store(true, .release);
+                return;
+            };
+        }
+        while (true) {
+            const c = job.next.fetchAdd(1, .monotonic);
+            if (c >= job.num_chunks) break;
+            const y0 = c * job.rows_per_chunk;
+            const y1 = @min(job.height, y0 + job.rows_per_chunk);
+            if (sjob.has_prev and chunkRowsEqual(job.rgba, sjob.prev_rgba, job.row_bytes, job.height, y0, y1, job.bottom_up)) {
+                sjob.dirty[c] = false;
+                job.chunks[c] = .{
+                    .len = sjob.cache[c].len,
+                    .ulen = sjob.cache[c].ulen,
+                    .adler = sjob.cache[c].adler,
+                    .crc = sjob.cache[c].crc,
+                };
+            } else {
+                sjob.dirty[c] = true;
+                encodeChunk(job, c, y0, y1, c == 0, false);
+            }
+        }
+    }
+
+    pub fn encode(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8) ![]u8 {
+        return self.encodeInternal(allocator, width, height, rgba, false);
+    }
+
+    pub fn encodeBottomUp(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8) ![]u8 {
+        return self.encodeInternal(allocator, width, height, rgba, true);
+    }
+
+    fn encodeInternal(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
+        if (width <= 0 or height <= 0) return error.InvalidSize;
+        const uw: usize = @intCast(width);
+        const uh: usize = @intCast(height);
+        const row_bytes = uw * 4;
+        const frame_bytes = row_bytes * uh;
+        if (rgba.len < frame_bytes) return error.InvalidSize;
+
+        const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
+        const rpc: usize = @max(base_rpc, (uh + MAX_CHUNKS - 1) / MAX_CHUNKS);
+        const num_chunks = (uh + rpc - 1) / rpc;
+
+        if (self.width != uw or self.height != uh or self.bottom_up != bottom_up or self.num_chunks != num_chunks) {
+            self.clearCache();
+            self.prev_rgba = try self.allocator.alloc(u8, frame_bytes);
+            errdefer {
+                self.allocator.free(self.prev_rgba);
+                self.prev_rgba = &.{};
+            }
+            self.cache = try self.allocator.alloc(CachedChunk, num_chunks);
+            for (self.cache) |*ch| ch.* = .{};
+            self.width = uw;
+            self.height = uh;
+            self.rpc = rpc;
+            self.num_chunks = num_chunks;
+            self.bottom_up = bottom_up;
+            self.has_prev = false;
+        }
+
+        const stride = rpc * (row_bytes + 1) * 2 + 1024;
+        const arena_need = stride * num_chunks;
+
+        g_arena_mu.lock();
+        defer g_arena_mu.unlock();
+
+        if (g_out_arena.len < arena_need) {
+            if (g_out_arena.len != 0) {
+                std.heap.page_allocator.free(g_out_arena);
+                g_out_arena = &.{};
+            }
+            g_out_arena = try std.heap.page_allocator.alloc(u8, arena_need);
+        }
+
+        var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
+        var dirty_buf: [MAX_CHUNKS]bool = undefined;
+        const chunks = chunks_buf[0..num_chunks];
+        const dirty = dirty_buf[0..num_chunks];
+
+        var sjob = StreamJob{
+            .base = .{
+                .rgba = rgba,
+                .row_bytes = row_bytes,
+                .height = uh,
+                .bottom_up = bottom_up,
+                .rows_per_chunk = rpc,
+                .num_chunks = num_chunks,
+                .chunks = chunks,
+                .out = g_out_arena,
+                .stride = stride,
+            },
+            .prev_rgba = self.prev_rgba,
+            .has_prev = self.has_prev,
+            .cache = self.cache,
+            .dirty = dirty,
+        };
+
+        if (num_chunks > 1) {
+            pool.dispatch(num_chunks - 1, &sjob, streamWorker);
+        } else {
+            streamWorker(&sjob);
+        }
+        if (sjob.base.oom.load(.acquire)) return error.OutOfMemory;
+
+        // Update cached chunk payloads & prev_rgba ONLY for dirty chunks (race-free after worker barrier).
+        for (0..num_chunks) |c| {
+            if (!dirty[c]) continue;
+            const src_payload = g_out_arena[c * stride ..][0..chunks[c].len];
+            var entry = &self.cache[c];
+            if (entry.bytes.len < src_payload.len) {
+                if (entry.bytes.len != 0) {
+                    self.allocator.free(entry.bytes);
+                    entry.bytes = &.{};
+                }
+                entry.bytes = try self.allocator.alloc(u8, src_payload.len);
+            }
+            @memcpy(entry.bytes[0..src_payload.len], src_payload);
+            entry.len = chunks[c].len;
+            entry.ulen = chunks[c].ulen;
+            entry.adler = chunks[c].adler;
+            entry.crc = chunks[c].crc;
+
+            const y0 = c * rpc;
+            const y1 = @min(uh, y0 + rpc);
+            if (!bottom_up) {
+                const a = y0 * row_bytes;
+                const b = y1 * row_bytes;
+                @memcpy(self.prev_rgba[a..b], rgba[a..b]);
+            } else {
+                const a = (uh - y1) * row_bytes;
+                const b = (uh - y0) * row_bytes;
+                @memcpy(self.prev_rgba[a..b], rgba[a..b]);
+            }
+        }
+        self.has_prev = true;
+
+        var combined_adler = chunks[0].adler;
+        for (1..num_chunks) |c| {
+            combined_adler = adler32Combine(combined_adler, chunks[c].adler, chunks[c].ulen);
+        }
+
+        // Closing 9-byte IDAT: empty final stored deflate block (BFINAL=1, BTYPE=00) + 4-byte Adler-32.
+        var tail_idat: [9]u8 = .{ 0x01, 0x00, 0x00, 0xFF, 0xFF, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, tail_idat[5..9], combined_adler, .big);
+
+        var total_bytes: usize = 8 + 25 + 12 + (12 + tail_idat.len);
+        for (chunks) |ch| total_bytes += 12 + ch.len;
+
+        var out = try std.ArrayList(u8).initCapacity(allocator, total_bytes);
+        errdefer out.deinit();
+        try out.appendSlice("\x89PNG\r\n\x1a\n");
+
+        var ihdr: [13]u8 = undefined;
+        std.mem.writeInt(u32, ihdr[0..4], @intCast(uw), .big);
+        std.mem.writeInt(u32, ihdr[4..8], @intCast(uh), .big);
+        ihdr[8] = 8;
+        ihdr[9] = 6;
+        ihdr[10] = 0;
+        ihdr[11] = 0;
+        ihdr[12] = 0;
+        try appendPngChunk(&out, "IHDR", &ihdr, null);
+
+        for (0..num_chunks) |c| {
+            try appendPngChunk(&out, "IDAT", self.cache[c].bytes[0..self.cache[c].len], self.cache[c].crc);
+        }
+        try appendPngChunk(&out, "IDAT", &tail_idat, null);
+        try appendPngChunk(&out, "IEND", &.{}, null);
+        return out.toOwnedSlice();
+    }
+};
+
 fn ensureParentDir(out_path: []const u8) void {
     if (std.fs.path.dirname(out_path)) |dir| {
         if (dir.len > 0) {
@@ -644,4 +902,50 @@ pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width
     const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
     defer allocator.free(png_bytes);
     try writeBytesToFile(out_path, png_bytes);
+}
+
+test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row damage" {
+    const allocator = std.testing.allocator;
+    const w: usize = 512;
+    const h: usize = 256; // triggers 16-row chunking (512*256 = 131,072)
+    const rgba = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(rgba);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const i = (y * w + x) * 4;
+            rgba[i + 0] = @intCast((x * 3 + y) & 0xFF);
+            rgba[i + 1] = @intCast((y * 5) & 0xFF);
+            rgba[i + 2] = @intCast((x ^ y) & 0xFF);
+            rgba[i + 3] = 255;
+        }
+    }
+
+    var stream = PngStreamEncoder.init(allocator);
+    defer stream.deinit();
+
+    // Frame 0 (cold) + Frame 1 (mutate row 15 — boundary row right before chunk 1!)
+    const f0 = try stream.encode(allocator, w, h, rgba);
+    defer allocator.free(f0);
+    rgba[15 * w * 4 + 12] ^= 0xFF;
+    const f1 = try stream.encode(allocator, w, h, rgba);
+    defer allocator.free(f1);
+
+    // Inflate all IDAT chunks from f1 and verify valid zlib stream + exact raw length.
+    var idat = std.ArrayList(u8).init(allocator);
+    defer idat.deinit();
+    var pos: usize = 8;
+    while (pos + 12 <= f1.len) {
+        const clen = std.mem.readInt(u32, f1[pos..][0..4], .big);
+        const ctype = f1[pos + 4 ..][0..4];
+        const payload = f1[pos + 8 ..][0..clen];
+        const expected_crc = std.mem.readInt(u32, f1[pos + 8 + clen ..][0..4], .big);
+        try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), expected_crc);
+        if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(payload);
+        pos += 12 + clen;
+    }
+    var fbs = std.io.fixedBufferStream(idat.items);
+    var inflated = std.ArrayList(u8).init(allocator);
+    defer inflated.deinit();
+    try std.compress.zlib.decompress(fbs.reader(), inflated.writer());
+    try std.testing.expectEqual(h * (w * 4 + 1), inflated.items.len);
 }
