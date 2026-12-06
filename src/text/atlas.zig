@@ -9,8 +9,8 @@
 //! - Signed quarter-pixel tracking encoded in Clay's `fontId` (bits 0..5 base font, bit 6 flag, bits 8..15 i8).
 const std = @import("std");
 const builtin = @import("builtin");
-const lz4 = @import("lz4.zig");
-const eac_r11 = @import("eac_r11.zig");
+const lz4 = @import("kiln-core").text.lz4;
+const eac_r11 = @import("eac_r11.zig"); // native superset of kiln-core codec
 const gl_mod = @import("../gfx/gl.zig");
 const clay = @import("../layout/clay.zig").c;
 

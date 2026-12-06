@@ -2,14 +2,14 @@
 //! contract over both a direct Zig API and NDJSON stdin/stdout.
 const std = @import("std");
 const egl_mod = @import("egl.zig");
-const clock_mod = @import("clock.zig");
+const clock_mod = @import("kiln-core").headless.clock;
 const png_mod = @import("png.zig");
 const renderer_mod = @import("../gfx/renderer.zig");
 const clay_mod = @import("../layout/clay.zig");
 const semantics_mod = @import("../layout/semantics.zig");
-const cursor_mod = @import("../json/cursor.zig");
+const cursor_mod = @import("kiln-core").json.cursor;
 const host_mod = @import("../host/host.zig");
-const loop_mod = @import("../loop.zig");
+const loop_mod = @import("kiln-core").loop;
 
 pub const MAX_VIEWPORT_DIM: i32 = 8192;
 pub const MAX_VIEWPORT_PIXELS: u64 = 8192 * 4320; // 8K UHD budget

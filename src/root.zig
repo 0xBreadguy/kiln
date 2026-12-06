@@ -1,8 +1,13 @@
 //! Kiln: Standalone Zig + Clay v0.14 + Instanced GLES3/OpenGL micro-engine.
+const std = @import("std");
+
+/// Libc-free pure-Zig subset (also consumable on its own as the `kiln-core` module).
+pub const core = @import("kiln-core");
+
 pub const layout = struct {
     pub const clay = @import("layout/clay.zig");
     pub const custom = @import("layout/custom.zig");
-    pub const format = @import("layout/format.zig");
+    pub const format = core.layout.format;
     pub const semantics = @import("layout/semantics.zig");
 };
 
@@ -15,16 +20,14 @@ pub const gfx = struct {
 };
 
 pub const text = struct {
-    pub const lz4 = @import("text/lz4.zig");
+    pub const lz4 = core.text.lz4;
+    /// Strict superset of `core.text.eac_r11` plus native parallel encode/compress.
     pub const eac_r11 = @import("text/eac_r11.zig");
     pub const atlas = @import("text/atlas.zig");
     pub const wrap = @import("text/wrap.zig");
 };
 
-pub const json = struct {
-    pub const cursor = @import("json/cursor.zig");
-    pub const scan = @import("json/scan.zig");
-};
+pub const json = core.json;
 
 pub const host = struct {
     pub const types = @import("host/host.zig");
@@ -32,33 +35,53 @@ pub const host = struct {
 };
 
 pub const headless = struct {
-    pub const clock = @import("headless/clock.zig");
+    pub const clock = core.headless.clock;
     pub const egl = @import("headless/egl.zig");
     pub const readback = @import("headless/readback.zig");
     pub const png = @import("headless/png.zig");
     pub const driver = @import("headless/driver.zig");
 };
 
-pub const motion = @import("motion.zig");
-pub const loop = @import("loop.zig");
+pub const motion = core.motion;
+pub const loop = core.loop;
 pub const pool = @import("pool.zig");
 
+/// Number of `test` declarations `zig build test` must collect from this (native) module.
+/// Together with `core.min_test_count` and the 2 baked-atlas tests this keeps the host
+/// suite at >= 30 tests (the v0.3.1 count) after the `kiln-core` split.
+const min_test_count: usize = 22;
+
 test {
-    _ = json.scan;
-    _ = json.cursor;
-    _ = motion;
-    _ = loop;
-    _ = layout.format;
+    // Core-owned tests run in the dedicated `kiln-core` test artifact (`src/core.zig`).
     _ = layout.clay;
     _ = layout.semantics;
-    _ = text.lz4;
     _ = text.eac_r11;
     _ = text.atlas;
     _ = text.wrap;
     _ = gfx.shaders;
     _ = gfx.textures;
     _ = gfx.viewport;
-    _ = headless.clock;
     _ = headless.png;
     _ = headless.driver;
+    _ = pool;
+}
+
+test "kiln re-exports kiln-core declarations with identical types" {
+    try std.testing.expect(motion.Spring == core.motion.Spring);
+    try std.testing.expect(loop.FramePacer == core.loop.FramePacer);
+    try std.testing.expect(json.cursor.Cursor == core.json.cursor.Cursor);
+    try std.testing.expect(headless.clock.VirtualClock == core.headless.clock.VirtualClock);
+    try std.testing.expect(text.eac_r11.QualityStats == core.text.eac_r11.QualityStats);
+    try std.testing.expect(text.eac_r11.decodeBlock == core.text.eac_r11.decodeBlock);
+    try std.testing.expect(@TypeOf(text.lz4.decompress) == @TypeOf(core.text.lz4.decompress));
+    // Native superset still owns the threaded encoders.
+    try std.testing.expect(@hasDecl(text.eac_r11, "encodeImage"));
+    try std.testing.expect(@hasDecl(text.eac_r11, "compressStream"));
+    try std.testing.expect(!@hasDecl(core.text.eac_r11, "encodeImage"));
+}
+
+test "kiln host suite collects its native unit tests" {
+    const builtin = @import("builtin");
+    try std.testing.expect(builtin.test_functions.len >= min_test_count);
+    try std.testing.expect(min_test_count + core.min_test_count + 2 >= 30);
 }
