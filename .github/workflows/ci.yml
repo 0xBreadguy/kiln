@@ -40,6 +40,12 @@ jobs:
           EGL_PLATFORM: surfaceless
         run: zig build -Doptimize=ReleaseFast test-headless
 
+      - name: Auto-Research benchmark & correctness gates (ReleaseFast, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build bench
+
   macos:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15
@@ -68,3 +74,6 @@ jobs:
 
       - name: Build interactive SDL3 demo (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast build-demo
+
+      - name: Auto-Research benchmark & correctness gates (ReleaseFast, CGL)
+        run: zig build bench
