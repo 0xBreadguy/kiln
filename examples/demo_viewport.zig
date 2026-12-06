@@ -87,17 +87,34 @@ const TONEMAP_BLOOM_FRAG =
 
 /// Custom multi-pass HDR + Bloom GPU viewport.
 const HdrStageViewport = struct {
-    gl_generation: u32 = 0,
-    width: i32 = 0,
-    height: i32 = 0,
-    empty_vao: gl.GLuint = 0,
-    prog_scene: gl.GLuint = 0,
-    prog_tonemap: gl.GLuint = 0,
-    hdr_fbo: gl.GLuint = 0,
-    hdr_tex: gl.GLuint = 0,
-    out_fbo: gl.GLuint = 0,
-    out_tex: gl.GLuint = 0,
+    const ColorTarget = struct {
+        fbo: gl.GLuint = 0,
+        tex: gl.GLuint = 0,
 
+        fn delete(self: *ColorTarget) void {
+            if (self.fbo != 0) gl.glDeleteFramebuffers(1, &self.fbo);
+            if (self.tex != 0) gl.glDeleteTextures(1, &self.tex);
+            self.* = .{};
+        }
+    };
+
+    const GlRes = struct {
+        generation: u32 = 0,
+        width: i32 = 0,
+        height: i32 = 0,
+        empty_vao: gl.GLuint = 0,
+        prog_scene: gl.GLuint = 0,
+        prog_tonemap: gl.GLuint = 0,
+        loc_focus_uv: gl.GLint = -1,
+        loc_time: gl.GLint = -1,
+        loc_boost: gl.GLint = -1,
+        loc_hdr_tex: gl.GLint = -1,
+        loc_texel_size: gl.GLint = -1,
+        hdr: ColorTarget = .{},
+        out: ColorTarget = .{},
+    };
+
+    gl: GlRes = .{},
     focus_x: motion.Spring = motion.Spring.init(0.5),
     focus_y: motion.Spring = motion.Spring.init(0.5),
     boost: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.25),
@@ -113,92 +130,78 @@ const HdrStageViewport = struct {
     }
 
     pub fn hooks(self: *HdrStageViewport) viewport_mod.ViewportHooks {
-        return .{
-            .ctx = self,
-            .prepare = prepareCb,
-            .describe = describeCb,
-            .on_input = onInputCb,
-            .teardown = teardownCb,
-        };
+        return .{ .ctx = self, .prepare = prepareCb, .describe = describeCb, .on_input = onInputCb, .teardown = teardownCb };
     }
 
     fn ensureGl(self: *HdrStageViewport, vp: viewport_mod.ViewportContext) bool {
-        if (self.gl_generation != vp.gl_generation) {
+        if (self.gl.generation != vp.gl_generation) {
             self.releaseGl(false);
-            self.gl_generation = vp.gl_generation;
+            self.gl.generation = vp.gl_generation;
         }
-        if (self.empty_vao == 0) gl.glGenVertexArrays(1, &self.empty_vao);
-        if (self.prog_scene == 0) {
-            self.prog_scene = vp.program_cache.link(FULLSCREEN_VERT, HDR_SCENE_FRAG) catch return false;
+        if (self.gl.empty_vao == 0) gl.glGenVertexArrays(1, &self.gl.empty_vao);
+        if (self.gl.prog_scene == 0) {
+            self.gl.prog_scene = vp.program_cache.link(FULLSCREEN_VERT, HDR_SCENE_FRAG) catch return false;
+            self.gl.loc_focus_uv = gl.glGetUniformLocation(self.gl.prog_scene, "uFocusUv");
+            self.gl.loc_time = gl.glGetUniformLocation(self.gl.prog_scene, "uTime");
+            self.gl.loc_boost = gl.glGetUniformLocation(self.gl.prog_scene, "uBoost");
         }
-        if (self.prog_tonemap == 0) {
-            self.prog_tonemap = vp.program_cache.link(FULLSCREEN_VERT, TONEMAP_BLOOM_FRAG) catch return false;
+        if (self.gl.prog_tonemap == 0) {
+            self.gl.prog_tonemap = vp.program_cache.link(FULLSCREEN_VERT, TONEMAP_BLOOM_FRAG) catch return false;
+            self.gl.loc_hdr_tex = gl.glGetUniformLocation(self.gl.prog_tonemap, "uHdrTex");
+            self.gl.loc_texel_size = gl.glGetUniformLocation(self.gl.prog_tonemap, "uTexelSize");
         }
         const w = @max(vp.physical.w, 1);
         const h = @max(vp.physical.h, 1);
-        if (self.width != w or self.height != h or self.hdr_fbo == 0 or self.out_fbo == 0) {
+        if (self.gl.width != w or self.gl.height != h or self.gl.hdr.fbo == 0 or self.gl.out.fbo == 0) {
             self.rebuildTargets(w, h, vp.caps.ext_color_buffer_float) catch return false;
         }
         return true;
     }
 
-    fn rebuildTargets(self: *HdrStageViewport, w: i32, h: i32, use_f16: bool) !void {
-        if (self.hdr_fbo != 0) gl.glDeleteFramebuffers(1, &self.hdr_fbo);
-        if (self.hdr_tex != 0) gl.glDeleteTextures(1, &self.hdr_tex);
-        if (self.out_fbo != 0) gl.glDeleteFramebuffers(1, &self.out_fbo);
-        if (self.out_tex != 0) gl.glDeleteTextures(1, &self.out_tex);
-
-        gl.glGenTextures(1, &self.hdr_tex);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.hdr_tex);
+    fn createColorTarget(w: i32, h: i32, use_f16: bool) !ColorTarget {
+        var tex: gl.GLuint = 0;
+        var fbo: gl.GLuint = 0;
+        gl.glGenTextures(1, &tex);
+        errdefer gl.glDeleteTextures(1, &tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
         if (use_f16) {
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, @intCast(gl_mod.GL_RGBA16F), w, h, 0, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, null);
         } else {
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
         }
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-        gl.glGenFramebuffers(1, &self.hdr_fbo);
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.hdr_fbo);
-        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.hdr_tex, 0);
-        if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) return error.HdrFboIncomplete;
+        inline for (.{
+            .{ gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR },    .{ gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR },
+            .{ gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE }, .{ gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE },
+        }) |p| gl.glTexParameteri(gl.GL_TEXTURE_2D, p[0], @intCast(p[1]));
+        gl.glGenFramebuffers(1, &fbo);
+        errdefer gl.glDeleteFramebuffers(1, &fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex, 0);
+        if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) return error.FboIncomplete;
+        return .{ .fbo = fbo, .tex = tex };
+    }
 
-        gl.glGenTextures(1, &self.out_tex);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.out_tex);
-        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-        gl.glGenFramebuffers(1, &self.out_fbo);
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.out_fbo);
-        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.out_tex, 0);
-        if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) return error.OutFboIncomplete;
-
-        self.width = w;
-        self.height = h;
+    fn rebuildTargets(self: *HdrStageViewport, w: i32, h: i32, use_f16: bool) !void {
+        self.gl.hdr.delete();
+        self.gl.out.delete();
+        self.gl.hdr = createColorTarget(w, h, use_f16) catch return error.HdrFboIncomplete;
+        self.gl.out = createColorTarget(w, h, false) catch {
+            self.gl.hdr.delete();
+            return error.OutFboIncomplete;
+        };
+        self.gl.width = w;
+        self.gl.height = h;
     }
 
     fn releaseGl(self: *HdrStageViewport, gl_valid: bool) void {
         if (gl_valid) {
-            if (self.hdr_fbo != 0) gl.glDeleteFramebuffers(1, &self.hdr_fbo);
-            if (self.hdr_tex != 0) gl.glDeleteTextures(1, &self.hdr_tex);
-            if (self.out_fbo != 0) gl.glDeleteFramebuffers(1, &self.out_fbo);
-            if (self.out_tex != 0) gl.glDeleteTextures(1, &self.out_tex);
-            if (self.prog_scene != 0) gl.glDeleteProgram(self.prog_scene);
-            if (self.prog_tonemap != 0) gl.glDeleteProgram(self.prog_tonemap);
-            if (self.empty_vao != 0) gl.glDeleteVertexArrays(1, &self.empty_vao);
+            self.gl.hdr.delete();
+            self.gl.out.delete();
+            if (self.gl.prog_scene != 0) gl.glDeleteProgram(self.gl.prog_scene);
+            if (self.gl.prog_tonemap != 0) gl.glDeleteProgram(self.gl.prog_tonemap);
+            if (self.gl.empty_vao != 0) gl.glDeleteVertexArrays(1, &self.gl.empty_vao);
         }
-        self.hdr_fbo = 0;
-        self.hdr_tex = 0;
-        self.out_fbo = 0;
-        self.out_tex = 0;
-        self.prog_scene = 0;
-        self.prog_tonemap = 0;
-        self.empty_vao = 0;
-        self.width = 0;
-        self.height = 0;
+        self.gl = .{};
     }
 
     fn prepareCb(raw: *anyopaque, vp: viewport_mod.ViewportContext) viewport_mod.CompositeResult {
@@ -208,36 +211,27 @@ const HdrStageViewport = struct {
 
         gl.glDisable(gl.GL_BLEND);
         gl.glDisable(gl.GL_SCISSOR_TEST);
-        gl.glBindVertexArray(self.empty_vao);
-        gl.glViewport(0, 0, self.width, self.height);
+        gl.glBindVertexArray(self.gl.empty_vao);
+        gl.glViewport(0, 0, self.gl.width, self.gl.height);
 
         // Pass 1: HDR RGBA16F scene + depth-in-alpha
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.hdr_fbo);
-        gl.glUseProgram(self.prog_scene);
-        gl.glUniform2f(gl.glGetUniformLocation(self.prog_scene, "uFocusUv"), self.focus_x.value, self.focus_y.value);
-        gl.glUniform1f(gl.glGetUniformLocation(self.prog_scene, "uTime"), @floatCast(vp.time_secs));
-        gl.glUniform1f(gl.glGetUniformLocation(self.prog_scene, "uBoost"), self.boost.value);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.gl.hdr.fbo);
+        gl.glUseProgram(self.gl.prog_scene);
+        gl.glUniform2f(self.gl.loc_focus_uv, self.focus_x.value, self.focus_y.value);
+        gl.glUniform1f(self.gl.loc_time, @floatCast(vp.time_secs));
+        gl.glUniform1f(self.gl.loc_boost, self.boost.value);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
         // Pass 2: Bloom + filmic tonemap -> RGBA8 resolved texture
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.out_fbo);
-        gl.glUseProgram(self.prog_tonemap);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.gl.out.fbo);
+        gl.glUseProgram(self.gl.prog_tonemap);
         gl.glActiveTexture(gl.GL_TEXTURE0);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, self.hdr_tex);
-        gl.glUniform1i(gl.glGetUniformLocation(self.prog_tonemap, "uHdrTex"), 0);
-        gl.glUniform2f(
-            gl.glGetUniformLocation(self.prog_tonemap, "uTexelSize"),
-            1.0 / @as(f32, @floatFromInt(self.width)),
-            1.0 / @as(f32, @floatFromInt(self.height)),
-        );
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.gl.hdr.tex);
+        gl.glUniform1i(self.gl.loc_hdr_tex, 0);
+        gl.glUniform2f(self.gl.loc_texel_size, 1.0 / @as(f32, @floatFromInt(self.gl.width)), 1.0 / @as(f32, @floatFromInt(self.gl.height)));
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
-        return .{ .texture = .{
-            .tex_id = self.out_tex,
-            .uv_flip_y = true,
-            .corner_radius = .{ 16, 16, 16, 16 },
-            .opacity = 1.0,
-        } };
+        return .{ .texture = .{ .tex_id = self.gl.out.tex, .uv_flip_y = true, .corner_radius = .{ 16, 16, 16, 16 }, .opacity = 1.0 } };
     }
 
     fn describeCb(raw: *anyopaque, vp: viewport_mod.ViewportContext, out: *semantics_mod.SemanticWriter) void {
@@ -305,96 +299,51 @@ const DemoApp = struct {
 
     fn layoutCb(raw: *anyopaque, layout: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
         const self: *DemoApp = @ptrCast(@alignCast(raw));
-        const boost_btn_id = clay_mod.id("controls.boost");
-        const vp_id = clay_mod.id("stage.viewport");
+        const cl = clay_mod;
+        const boost_btn_id = cl.id("controls.boost");
+        const vp_id = cl.id("stage.viewport");
 
-        clay_mod.openElement(.{
-            .id = clay_mod.id("root"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() },
-                .padding = clay_mod.paddingAll(24),
-                .childGap = 20,
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            },
-            .backgroundColor = clay_mod.rgba(12, 11, 14, 255),
+        cl.openElement(.{
+            .id = cl.id("root"),
+            .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(24), .childGap = 20, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
+            .backgroundColor = cl.rgba(12, 11, 14, 255),
         });
 
         // Left inspector sidebar
-        clay_mod.openElement(.{
-            .id = clay_mod.id("sidebar"),
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingGrow() },
-                .padding = clay_mod.paddingAll(20),
-                .childGap = 16,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            },
-            .backgroundColor = clay_mod.rgba(22, 20, 26, 255),
-            .cornerRadius = clay_mod.cornerRadius(16),
+        cl.openElement(.{
+            .id = cl.id("sidebar"),
+            .layout = .{ .sizing = .{ .width = cl.sizingFixed(300), .height = cl.sizingGrow() }, .padding = cl.paddingAll(20), .childGap = 16, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM },
+            .backgroundColor = cl.rgba(22, 20, 26, 255),
+            .cornerRadius = cl.cornerRadius(16),
         });
 
-        clay_mod.text("KILN STUDIO", .{
-            .textColor = clay_mod.rgba(242, 239, 234, 255),
-            .fontId = kiln.text.atlas.trackedEm(1, 20, 0.10),
-            .fontSize = 20,
-        });
+        cl.text("KILN STUDIO", .{ .textColor = cl.rgba(242, 239, 234, 255), .fontId = kiln.text.atlas.trackedEm(1, 20, 0.10), .fontSize = 20 });
 
         const focus_lbl = layout.fmt("Focus UV: {d:.2}, {d:.2}", .{ self.stage.focus_x.value, self.stage.focus_y.value });
-        clay_mod.text(focus_lbl, .{
-            .textColor = clay_mod.rgba(184, 177, 167, 255),
-            .fontId = 2,
-            .fontSize = 14,
-        });
+        cl.text(focus_lbl, .{ .textColor = cl.rgba(184, 177, 167, 255), .fontId = 2, .fontSize = 14 });
 
         // Interactive boost toggle button
-        const btn_bg = if (self.boost_on) clay_mod.rgba(230, 165, 74, 255) else clay_mod.rgba(44, 40, 52, 255);
-        const btn_fg = if (self.boost_on) clay_mod.rgba(16, 14, 18, 255) else clay_mod.rgba(242, 239, 234, 255);
-        clay_mod.openElement(.{
+        const btn_bg = if (self.boost_on) cl.rgba(230, 165, 74, 255) else cl.rgba(44, 40, 52, 255);
+        const btn_fg = if (self.boost_on) cl.rgba(16, 14, 18, 255) else cl.rgba(242, 239, 234, 255);
+        cl.openElement(.{
             .id = boost_btn_id,
-            .layout = .{
-                .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(44) },
-                .padding = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 },
-                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
-            },
+            .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(44) }, .padding = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER } },
             .backgroundColor = btn_bg,
-            .cornerRadius = clay_mod.cornerRadius(10),
+            .cornerRadius = cl.cornerRadius(10),
         });
-        clay_mod.text(if (self.boost_on) "HDR Bloom: HIGH" else "HDR Bloom: NORMAL", .{
-            .textColor = btn_fg,
-            .fontId = 1,
-            .fontSize = 16,
-        });
-        sem.annotate(boost_btn_id, .{
-            .id = "controls.boost",
-            .role = .toggle,
-            .label = "HDR Bloom Boost",
-            .value = if (self.boost_on) "high" else "normal",
-            .focused = true,
-            .actions = .{ .click = true },
-        });
-        clay_mod.closeElement();
+        cl.text(if (self.boost_on) "HDR Bloom: HIGH" else "HDR Bloom: NORMAL", .{ .textColor = btn_fg, .fontId = 1, .fontSize = 16 });
+        sem.annotate(boost_btn_id, .{ .id = "controls.boost", .role = .toggle, .label = "HDR Bloom Boost", .value = if (self.boost_on) "high" else "normal", .focused = true, .actions = .{ .click = true } });
+        cl.closeElement();
 
-        clay_mod.closeElement(); // sidebar
+        cl.closeElement(); // sidebar
 
         // Main custom multi-pass GPU viewport region
-        const vp_elem = layout.allocCustom(custom.CustomElement.gpuViewport(.{
-            .id = 1,
-            .hooks = self.stage.hooks(),
-            .retention = .dynamic,
-        }));
-        clay_mod.openElement(.{
-            .id = vp_id,
-            .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } },
-            .custom = .{ .customData = vp_elem },
-        });
-        sem.annotate(vp_id, .{
-            .id = "stage.viewport",
-            .role = .viewport,
-            .label = "HDR Multi-Pass Stage",
-            .actions = .{ .click = true, .drag = true },
-        });
-        clay_mod.closeElement();
+        const vp_elem = layout.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 1, .hooks = self.stage.hooks(), .retention = .dynamic }));
+        cl.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .custom = .{ .customData = vp_elem } });
+        sem.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .label = "HDR Multi-Pass Stage", .actions = .{ .click = true, .drag = true } });
+        cl.closeElement();
 
-        clay_mod.closeElement(); // root
+        cl.closeElement(); // root
 
         // Cache last known button bounds for interactive hit-test
         const bd = layout.getElementData(boost_btn_id);
@@ -404,22 +353,22 @@ const DemoApp = struct {
     }
 
     fn callbacks(self: *DemoApp) kiln.headless.driver.AppCallbacks {
-        return .{
-            .ctx = self,
-            .update = updateCb,
-            .layout = layoutCb,
-            .on_event = onEventCb,
-        };
+        return .{ .ctx = self, .update = updateCb, .layout = layoutCb, .on_event = onEventCb };
     }
 };
 
-fn verifyHeadless(allocator: std.mem.Allocator) !void {
+fn runDriverCmd(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writer.Allocating, cmd_json: []const u8, needle: ?[]const u8, err: anytype) ![]const u8 {
+    resp.clearRetainingCapacity();
+    try driver.handleCommandJson(cmd_json, &resp.writer);
+    const out = resp.written();
+    if (needle) |n| if (std.mem.find(u8, out, n) == null) return err;
+    return out;
+}
+
+fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
     var app = DemoApp{};
-    var gl_major: c_int = 0;
-    var gl_minor: c_int = 0;
-    var ext_color_buffer_float = false;
-    var has_r11_eac = false;
+    var caps: gl_mod.GlCaps = .{};
 
     {
         // Start at 640x480 for the ~35-frame spring settle (~5.3x fewer HDR+bloom pixels on software GL),
@@ -431,45 +380,35 @@ fn verifyHeadless(allocator: std.mem.Allocator) !void {
         }, DEMO_ATLAS, app.callbacks());
         defer driver.deinit();
 
-        var resp = std.ArrayList(u8).init(allocator);
+        var resp: std.Io.Writer.Allocating = .init(allocator);
         defer resp.deinit();
 
         // 1. Semantic click on viewport at [0.75, 0.25] -> normalized UV click-to-focus + spring settle
-        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.75,0.25]}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ViewportClickFailed;
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.75,0.25]}", "\"ok\":true", error.ViewportClickFailed);
 
-        resp.clearRetainingCapacity();
-        try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":180}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"settled\":true") == null) return error.DidNotSettle;
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"seek\",\"settle\":true,\"max_frames\":180}", "\"settled\":true", error.DidNotSettle);
         if (@abs(app.stage.focus_x.value - 0.75) > 0.01 or @abs(app.stage.focus_y.value - 0.25) > 0.01) return error.FocusUvMismatch;
 
         // 2. Semantic click on sidebar toggle button
-        resp.clearRetainingCapacity();
-        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"controls.boost\"}", resp.writer());
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"controls.boost\"}", null, error.ToggleClickDidNotFire);
         if (!app.boost_on) return error.ToggleClickDidNotFire;
 
         // 3. Resize to 1280x720 (exercises `resize` op + FBO reallocation + semantic layout refresh)
-        resp.clearRetainingCapacity();
-        try driver.handleCommandJson("{\"op\":\"resize\",\"width\":1280,\"height\":720,\"dpr\":1.0}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ResizeFailed;
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"resize\",\"width\":1280,\"height\":720,\"dpr\":1.0}", "\"ok\":true", error.ResizeFailed);
         if (driver.egl.width != 1280 or driver.egl.height != 720) return error.ResizeDidNotApply;
 
         // 4. 720p snapshot + PNG capture + semantic tree check + beacon pixel probe at settled focus target
-        resp.clearRetainingCapacity();
-        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[60,60]]}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.SnapshotFailed;
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
-        if (std.mem.indexOf(u8, resp.items, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
+        const snap = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[60,60]]}", "\"ok\":true", error.SnapshotFailed);
+        if (std.mem.find(u8, snap, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
+        if (std.mem.find(u8, snap, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
         const target_node = driver.semantics.find("stage.focus_target") orelse return error.Missing3DSemanticNode;
-        const bx: i32 = @intFromFloat(target_node.bounds.x + target_node.bounds.w * 0.5);
-        const by: i32 = @intFromFloat(target_node.bounds.y + target_node.bounds.h * 0.5);
+        const bx: i32 = @trunc(target_node.bounds.x + target_node.bounds.w * 0.5);
+        const by: i32 = @trunc(target_node.bounds.y + target_node.bounds.h * 0.5);
         const beacon_px = driver.probePixel(bx, by);
         if (beacon_px[0] < 80) return error.ViewportBeaconNotRendered;
 
         // 5. Deterministic 4K export_frame (3840x2160) without disturbing interactive size
-        resp.clearRetainingCapacity();
-        try driver.handleCommandJson("{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"zig-out/verify_4k.png\"}", resp.writer());
-        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.Export4kFailed;
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"zig-out/verify_4k.png\"}", "\"ok\":true", error.Export4kFailed);
         if (driver.egl.width != 1280 or driver.egl.height != 720) return error.Export4kDidNotRestoreSize;
 
         // 6. Async PBO ReadbackRing (3 pipelined frames)
@@ -486,30 +425,19 @@ fn verifyHeadless(allocator: std.mem.Allocator) !void {
         if (try ring.flushLast()) |_| received_frames += 1;
         if (received_frames != 3) return error.PboFrameCountMismatch;
 
-        try @import("gpu_checks_tex_banding.zig").verifyTextureSubRectAndBanding(allocator, driver.renderer);
-
-        gl_major = driver.renderer.caps.gl_major;
-        gl_minor = driver.renderer.caps.gl_minor;
-        ext_color_buffer_float = driver.renderer.caps.ext_color_buffer_float;
-        has_r11_eac = driver.renderer.caps.has_r11_eac;
+        try @import("gpu_checks_tex_banding.zig").verifyTextureSubRectAndBanding(allocator, io, driver.renderer);
+        caps = driver.renderer.caps;
     }
 
     if (!app.stage.teardown_called) return error.ViewportTeardownNotCalled;
 
     std.debug.print(
         "[kiln-verify] PASS: GLES {d}.{d} (RGBA16F={}, R11_EAC={}), prepares={d}, clicks={d}, resize + 4K export + 3-frame PBO ring + teardown OK\n",
-        .{
-            gl_major,
-            gl_minor,
-            ext_color_buffer_float,
-            has_r11_eac,
-            app.stage.prepare_calls,
-            app.stage.clicks,
-        },
+        .{ caps.gl_major, caps.gl_minor, caps.ext_color_buffer_float, caps.has_r11_eac, app.stage.prepare_calls, app.stage.clicks },
     );
 }
 
-fn runInteractive(allocator: std.mem.Allocator) !void {
+fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
     var win = try kiln.host.sdl3.DesktopWindow.init(.{
         .title = "Kiln Studio — Multi-Pass HDR Viewport Demo",
         .width = 1280,
@@ -539,7 +467,7 @@ fn runInteractive(allocator: std.mem.Allocator) !void {
     var pacer = kiln.loop.FramePacer{};
 
     var running = true;
-    var timer = try std.time.Timer.start();
+    var last_ts = std.Io.Clock.awake.now(io);
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
 
@@ -558,27 +486,26 @@ fn runInteractive(allocator: std.mem.Allocator) !void {
                     },
                     .pointer_down => |p| {
                         layout.setPointerState(p.x, p.y, true);
-                        if (!renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods))) {
-                            DemoApp.onEventCb(&app, cur);
-                        }
+                        if (!renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @backingInt(p.mods))) DemoApp.onEventCb(&app, cur);
                     },
                     .pointer_up => |p| {
                         layout.setPointerState(p.x, p.y, false);
-                        _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @intFromEnum(p.button), @bitCast(p.mods));
+                        _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @backingInt(p.mods));
                     },
-                    .wheel => |w| {
-                        _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @bitCast(w.mods));
-                    },
-                    .key_down => |k| {
-                        if (k.key == .escape) running = false else DemoApp.onEventCb(&app, cur);
-                    },
+                    .wheel => |w| _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @backingInt(w.mods)),
+                    .key_down => |k| if (k.key == .escape) {
+                        running = false;
+                    } else DemoApp.onEventCb(&app, cur),
                     .key_up => {},
                 }
             }
         }
         if (!running) break;
 
-        const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(timer.lap())) / 1_000_000_000.0);
+        const now_ts = std.Io.Clock.awake.now(io);
+        const dt_ns = last_ts.durationTo(now_ts).toNanoseconds();
+        last_ts = now_ts;
+        const raw_dt: f32 = @floatCast(@as(f64, @floatFromInt(@max(0, dt_ns))) / 1_000_000_000.0);
         const dt = pacer.motionDt(raw_dt);
         elapsed += raw_dt;
 
@@ -607,17 +534,14 @@ fn runInteractive(allocator: std.mem.Allocator) !void {
     }
 }
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+pub fn main(init: std.process.Init) !void {
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     for (args[1..]) |a| {
         if (std.mem.eql(u8, a, "--verify-headless")) {
-            try verifyHeadless(allocator);
+            try verifyHeadless(allocator, io);
             return;
         }
         if (std.mem.eql(u8, a, "--ndjson")) {
@@ -629,8 +553,8 @@ pub fn main() !void {
         }
     }
     if (comptime build_options.enable_sdl3) {
-        try runInteractive(allocator);
+        try runInteractive(allocator, io);
     } else {
-        try verifyHeadless(allocator);
+        try verifyHeadless(allocator, io);
     }
 }

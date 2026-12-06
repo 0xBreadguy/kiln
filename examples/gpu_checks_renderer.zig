@@ -19,6 +19,32 @@ const W: i32 = 640;
 const H: i32 = 480;
 const BG = [4]u8{ 12, 14, 18, 255 };
 const CLEAR = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
+const PARAMS = kiln.gfx.renderer.RenderFrameParams{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true };
+
+const CheckEnv = struct {
+    allocator: std.mem.Allocator,
+    fbo: gl.GLuint,
+    r: *Renderer,
+    layout: *cl.LayoutContext,
+};
+
+fn openRoot(id_str: []const u8, pad: u16, gap: u16, custom_data: ?*anyopaque) void {
+    cl.openElement(.{
+        .id = cl.id(id_str),
+        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .padding = cl.paddingAll(pad), .childGap = gap },
+        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
+        .custom = .{ .customData = custom_data },
+    });
+}
+
+fn elemRect(layout: *cl.LayoutContext, id_val: clay.Clay_ElementId) LogicalRect {
+    const bb = layout.getElementData(id_val).boundingBox;
+    return .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height };
+}
+
+fn clampAxis(v: f32, limit: i32) usize {
+    return @intCast(std.math.clamp(@as(i32, @ceil(v)), 0, limit));
+}
 
 fn fail(comptime fmt: []const u8, args: anytype) error{RendererExtensionCheckFailed} {
     std.debug.print("[kiln-verify:renderer-ext] FAIL: " ++ fmt ++ "\n", args);
@@ -43,6 +69,22 @@ const Shot = struct {
         const i: usize = @intCast((y * W + x) * 4);
         return self.px[i..][0..4].*;
     }
+
+    fn expectSame(self: Shot, env: CheckEnv, comptime msg: []const u8) !void {
+        const again = try take(env.allocator, env.fbo);
+        defer again.deinit(env.allocator);
+        if (!std.mem.eql(u8, self.px, again.px)) return fail(msg, .{});
+    }
+
+    fn maxRed(self: Shot, x0: i32, y0: i32, x1: i32, y1: i32) u8 {
+        var brightest: u8 = 0;
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            var x = x0;
+            while (x < x1) : (x += 1) brightest = @max(brightest, self.at(x, y)[0]);
+        }
+        return brightest;
+    }
 };
 
 fn near(a: [4]u8, b: [4]u8, tol: i32) bool {
@@ -54,10 +96,10 @@ fn near(a: [4]u8, b: [4]u8, tol: i32) bool {
 
 /// Every pixel of `r` inset by `inset` must be within `tol` of `want`.
 fn expectRegion(shot: Shot, comptime what: []const u8, r: LogicalRect, inset: f32, want: [4]u8, tol: i32) !void {
-    const x0: i32 = @intFromFloat(@ceil(r.x + inset));
-    const y0: i32 = @intFromFloat(@ceil(r.y + inset));
-    const x1: i32 = @intFromFloat(@floor(r.x + r.w - inset));
-    const y1: i32 = @intFromFloat(@floor(r.y + r.h - inset));
+    const x0: i32 = @ceil(r.x + inset);
+    const y0: i32 = @ceil(r.y + inset);
+    const x1: i32 = @floor(r.x + r.w - inset);
+    const y1: i32 = @floor(r.y + r.h - inset);
     var y = y0;
     while (y < y1) : (y += 1) {
         var x = x0;
@@ -168,15 +210,9 @@ const QuadPass = struct {
     }
 
     fn quad(self: *const QuadPass, r: *Renderer, rect: LogicalRect, rgba: [4]u8) void {
-        const inst = QuadInstance{
-            .rect = .{ rect.x, rect.y, rect.w, rect.h },
-            .color = .{
-                @as(f32, @floatFromInt(rgba[0])) / 255.0,
-                @as(f32, @floatFromInt(rgba[1])) / 255.0,
-                @as(f32, @floatFromInt(rgba[2])) / 255.0,
-                @as(f32, @floatFromInt(rgba[3])) / 255.0,
-            },
-        };
+        var col: [4]f32 = undefined;
+        for (&col, rgba) |*dst, c| dst.* = @as(f32, @floatFromInt(c)) / 255.0;
+        const inst = QuadInstance{ .rect = .{ rect.x, rect.y, rect.w, rect.h }, .color = col };
         r.queuePassInstance(&self.pass, rect, std.mem.asBytes(&inst));
     }
 
@@ -269,16 +305,7 @@ const ImageRow = struct {
 
 fn buildImageScene(layout: *cl.LayoutContext, row: *ImageRow) clay.Clay_RenderCommandArray {
     layout.beginLayout();
-    cl.openElement(.{
-        .id = cl.id("img-root"),
-        .layout = .{
-            .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() },
-            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            .padding = cl.paddingAll(20),
-            .childGap = 10,
-        },
-        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
-    });
+    openRoot("img-root", 20, 10, null);
     cl.openElement(.{
         .id = cl.id("img-row"),
         .layout = .{ .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 10 },
@@ -304,14 +331,15 @@ fn buildImageScene(layout: *cl.LayoutContext, row: *ImageRow) clay.Clay_RenderCo
     return layout.endLayout();
 }
 
-fn checkImages(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout: *cl.LayoutContext) !void {
+fn checkImages(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
     var key_buf: [16]u8 = undefined;
     for (0..IMAGE_COUNT) |i| try uploadSolid(r, imageKey(&key_buf, i), imageColor(i));
 
     var row = ImageRow{};
     row.init();
-    const params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true };
-    r.render(buildImageScene(layout, &row), params);
+    r.render(buildImageScene(layout, &row), PARAMS);
     try expectNoGlError("image frame");
     try expectUnit0Active("image frame");
 
@@ -322,24 +350,21 @@ fn checkImages(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layou
     if (r.hasDynamicContent()) return fail("static image frame reports dynamic content", .{});
 
     var boxes: [IMAGE_COUNT]LogicalRect = row.boxes;
-    for (0..8) |i| {
-        const bb = layout.getElementData(cl.idIndexed("img", @intCast(i))).boundingBox;
-        boxes[i] = .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height };
-    }
+    for (0..8) |i| boxes[i] = elemRect(layout, cl.idIndexed("img", @intCast(i)));
 
-    const shot = try Shot.take(allocator, fbo);
-    defer shot.deinit(allocator);
+    const shot = try Shot.take(env.allocator, env.fbo);
+    defer shot.deinit(env.allocator);
     for (0..14) |i| {
         // Opaque, untinted, nearest-sampled textures must read back bit-exact.
         const want: [4]u8 = if (i == 7) .{ 255, 128, 0, 255 } else imageColor(i);
         try expectRegion(shot, "image texel", boxes[i], if (i == 6) 12 else 0, want, 0);
     }
     // Rounded image: the corner is masked back to the background.
-    const corner = shot.at(@intFromFloat(boxes[6].x + 1), @intFromFloat(boxes[6].y + 1));
+    const corner = shot.at(@trunc(boxes[6].x + 1), @trunc(boxes[6].y + 1));
     if (!near(corner, BG, 2)) return fail("rounded image corner not masked: ({d},{d},{d})", .{ corner[0], corner[1], corner[2] });
     // Straight-alpha and premultiplied textures of the same colour composite identically.
-    const straight = shot.at(@intFromFloat(boxes[14].x + 20), @intFromFloat(boxes[14].y + 20));
-    const premul = shot.at(@intFromFloat(boxes[15].x + 20), @intFromFloat(boxes[15].y + 20));
+    const straight = shot.at(@trunc(boxes[14].x + 20), @trunc(boxes[14].y + 20));
+    const premul = shot.at(@trunc(boxes[15].x + 20), @trunc(boxes[15].y + 20));
     if (!near(straight, premul, 1)) return fail("straight vs premultiplied mismatch: ({d},{d},{d}) vs ({d},{d},{d})", .{ straight[0], straight[1], straight[2], premul[0], premul[1], premul[2] });
     if (!near(straight, .{ 106, 57, 34, 255 }, 2)) return fail("half-alpha image blended to ({d},{d},{d}), want ~(106,57,34)", .{ straight[0], straight[1], straight[2] });
     // Unknown key drew nothing.
@@ -349,11 +374,7 @@ fn checkImages(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layou
     r.replayStable(CLEAR);
     try expectUnit0Active("image replay");
     if (r.image_draws != 2) return fail("valid replay issued {d} image draws, want 2", .{r.image_draws});
-    {
-        const again = try Shot.take(allocator, fbo);
-        defer again.deinit(allocator);
-        if (!std.mem.eql(u8, shot.px, again.px)) return fail("replayStable() of the image frame is not pixel-identical", .{});
-    }
+    try shot.expectSame(env, "replayStable() of the image frame is not pixel-identical");
 
     // Check 3: removing a texture invalidates the retained frame, and a stale replay skips the
     // image draws instead of binding a deleted (possibly recycled) GL texture name.
@@ -366,18 +387,18 @@ fn checkImages(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layou
     try expectNoGlError("stale replayPatched");
     if (r.image_draws != 0) return fail("stale replayPatched issued {d} image draws, want 0", .{r.image_draws});
     {
-        const stale = try Shot.take(allocator, fbo);
-        defer stale.deinit(allocator);
+        const stale = try Shot.take(env.allocator, env.fbo);
+        defer stale.deinit(env.allocator);
         for (0..IMAGE_COUNT) |i| try expectRegion(stale, "stale replay image area", boxes[i], 0, BG, 2);
     }
 
     // A fresh render() recovers: 15 images draw, the removed key is skipped cleanly.
-    r.render(buildImageScene(layout, &row), params);
+    r.render(buildImageScene(layout, &row), PARAMS);
     try expectNoGlError("image frame after removal");
     if (!r.retainedFrameValid()) return fail("re-rendered image frame reports retainedFrameValid() == false", .{});
     {
-        const fresh = try Shot.take(allocator, fbo);
-        defer fresh.deinit(allocator);
+        const fresh = try Shot.take(env.allocator, env.fbo);
+        defer fresh.deinit(env.allocator);
         try expectRegion(fresh, "removed image area", boxes[3], 0, BG, 2);
         try expectRegion(fresh, "surviving image", boxes[4], 0, imageColor(4), 0);
         try expectRegion(fresh, "surviving queued image", boxes[9], 0, imageColor(9), 0);
@@ -394,16 +415,7 @@ const CARD_COUNT = 40;
 
 fn buildCardScene(layout: *cl.LayoutContext, qp: *QuadPass, labels: *const [CARD_COUNT][]const u8) clay.Clay_RenderCommandArray {
     layout.beginLayout();
-    cl.openElement(.{
-        .id = cl.id("card-root"),
-        .layout = .{
-            .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() },
-            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            .padding = cl.paddingAll(20),
-            .childGap = 8,
-        },
-        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
-    });
+    openRoot("card-root", 20, 8, null);
     for (0..5) |row_i| {
         cl.openElement(.{
             .id = cl.idIndexed("card-row", @intCast(row_i)),
@@ -424,11 +436,6 @@ fn buildCardScene(layout: *cl.LayoutContext, qp: *QuadPass, labels: *const [CARD
     return layout.endLayout();
 }
 
-fn cardBox(layout: *cl.LayoutContext, i: usize) LogicalRect {
-    const bb = layout.getElementData(cl.idIndexed("card", @intCast(i))).boundingBox;
-    return .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height };
-}
-
 /// Left gutter of a card: SDF rect only (no quad, no text).
 fn cardGutter(box: LogicalRect) LogicalRect {
     return .{ .x = box.x + 2, .y = box.y + 12, .w = 5, .h = 40 };
@@ -439,7 +446,9 @@ fn cardQuadArea(box: LogicalRect) LogicalRect {
     return .{ .x = box.x + 16, .y = box.y + 38, .w = 32, .h = 12 };
 }
 
-fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout: *cl.LayoutContext) !void {
+fn checkCards(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
     var label_bufs: [CARD_COUNT][8]u8 = undefined;
     var labels: [CARD_COUNT][]const u8 = undefined;
     for (0..CARD_COUNT) |i| labels[i] = std.fmt.bufPrint(&label_bufs[i], "C{d}", .{i}) catch unreachable;
@@ -447,7 +456,6 @@ fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout
     var qp: QuadPass = undefined;
     qp.init();
     defer qp.deinit();
-    const params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true };
 
     // queue* calls outside a frame are ignored (Debug logs a warning) instead of corrupting state.
     const before = [_]usize{ r.text_instances.items.len, r.rect_instances.items.len, r.image_instances.items.len, r.pass_bytes.items.len, r.draw_list.items.len };
@@ -461,14 +469,14 @@ fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout
 
     // A `.dynamic` pass marks the frame as not replayable.
     qp.pass.retention = .dynamic;
-    r.render(buildCardScene(layout, &qp, &labels), params);
+    r.render(buildCardScene(layout, &qp, &labels), PARAMS);
     if (!r.hasDynamicContent() or r.retainedFrameValid()) return fail("dynamic pass did not report dynamic content", .{});
     qp.pass.retention = .retained;
 
     // The frame under test; the first emit also tries to re-enter render()/replay*().
     qp.resetCounters();
     qp.probe_reentry = true;
-    r.render(buildCardScene(layout, &qp, &labels), params);
+    r.render(buildCardScene(layout, &qp, &labels), PARAMS);
     try expectNoGlError("card frame");
 
     if (qp.emit_calls != CARD_COUNT) return fail("emit ran {d} times, want {d}", .{ qp.emit_calls, CARD_COUNT });
@@ -479,19 +487,14 @@ fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout
     if (r.draws != 3 or r.text_draws != 1) return fail("card frame took {d} draws ({d} text), want 3 (1 text)", .{ r.draws, r.text_draws });
     if (r.hasDynamicContent() or !r.retainedFrameValid()) return fail("retained card frame reports invalid/dynamic", .{});
 
-    const base = try Shot.take(allocator, fbo);
-    defer base.deinit(allocator);
+    const base = try Shot.take(env.allocator, env.fbo);
+    defer base.deinit(env.allocator);
     for ([_]usize{ 0, 7, 19, 39 }) |i| {
-        const box = cardBox(layout, i);
+        const box = elemRect(layout, cl.idIndexed("card", @intCast(i)));
         try expectRegion(base, "card SDF rect", cardGutter(box), 0, QuadPass.CARD_FILL, 2);
         try expectRegion(base, "card pass quad", cardQuadArea(box), 0, QuadPass.QUAD_RGBA, 0);
         // The label is drawn after (on top of) the quad.
-        var brightest: u8 = 0;
-        var y: i32 = @intFromFloat(box.y + 14);
-        while (y < @as(i32, @intFromFloat(box.y + 34))) : (y += 1) {
-            var x: i32 = @intFromFloat(box.x + 14);
-            while (x < @as(i32, @intFromFloat(box.x + 50))) : (x += 1) brightest = @max(brightest, base.at(x, y)[0]);
-        }
+        const brightest = base.maxRed(@trunc(box.x + 14), @trunc(box.y + 14), @trunc(box.x + 50), @trunc(box.y + 34));
         if (brightest < 200) return fail("card {d} label missing over the pass quad (max red {d})", .{ i, brightest });
     }
 
@@ -503,11 +506,7 @@ fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout
     if (qp.emit_calls != CARD_COUNT) return fail("replayStable() reran emit", .{});
     if (qp.draw_calls != 2 or !qp.last_replay) return fail("replayStable(): draw_calls={d} replay={}, want 2/true", .{ qp.draw_calls, qp.last_replay });
     if (!qp.same_run_as_before or qp.last_count != CARD_COUNT) return fail("replayStable() changed the PassRun", .{});
-    {
-        const replayed = try Shot.take(allocator, fbo);
-        defer replayed.deinit(allocator);
-        if (!std.mem.eql(u8, base.px, replayed.px)) return fail("replayStable() of the card frame is not pixel-identical to render()", .{});
-    }
+    try base.expectSame(env, "replayStable() of the card frame is not pixel-identical to render()");
 
     // Patch one queueSdfRect slot by its Clay element id and replay.
     const patched_card: usize = 13;
@@ -519,21 +518,32 @@ fn checkCards(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout
     if (qp.draw_calls != 3 or !qp.last_replay or !qp.same_run_as_before) return fail("replayPatched(): draw_calls={d} replay={}", .{ qp.draw_calls, qp.last_replay });
     if (qp.emit_calls != CARD_COUNT) return fail("replayPatched() reran emit", .{});
     {
-        const patched = try Shot.take(allocator, fbo);
-        defer patched.deinit(allocator);
-        const pbox = cardBox(layout, patched_card);
+        const patched = try Shot.take(env.allocator, env.fbo);
+        defer patched.deinit(env.allocator);
+        const pbox = elemRect(layout, cl.idIndexed("card", @intCast(patched_card)));
         try expectRegion(patched, "patched card rect", cardGutter(pbox), 0, green, 2);
         try expectRegion(patched, "patched card quad", cardQuadArea(pbox), 0, QuadPass.QUAD_RGBA, 0);
         // Every pixel outside the patched card is untouched.
-        var y: i32 = 0;
-        while (y < H) : (y += 1) {
-            var x: i32 = 0;
-            while (x < W) : (x += 1) {
-                const fx: f32 = @floatFromInt(x);
-                const fy: f32 = @floatFromInt(y);
-                if (fx >= pbox.x - 2 and fx < pbox.x + pbox.w + 2 and fy >= pbox.y - 2 and fy < pbox.y + pbox.h + 2) continue;
-                if (!std.mem.eql(u8, &base.at(x, y), &patched.at(x, y))) return fail("replayPatched() changed pixel ({d},{d}) outside the patched card", .{ x, y });
-            }
+        const ex_x0 = clampAxis(pbox.x - 2, W);
+        const ex_x1 = clampAxis(pbox.x + pbox.w + 2, W);
+        const ex_y0 = clampAxis(pbox.y - 2, H);
+        const ex_y1 = clampAxis(pbox.y + pbox.h + 2, H);
+        const row_bytes: usize = @intCast(W * 4);
+        for (0..@intCast(H)) |y| {
+            const row_off = y * row_bytes;
+            const brow = base.px[row_off..][0..row_bytes];
+            const prow = patched.px[row_off..][0..row_bytes];
+            const in_excl_y = ex_x0 < ex_x1 and y >= ex_y0 and y < ex_y1;
+            const row_ok = if (!in_excl_y)
+                std.mem.eql(u8, brow, prow)
+            else
+                std.mem.eql(u8, brow[0 .. ex_x0 * 4], prow[0 .. ex_x0 * 4]) and
+                    std.mem.eql(u8, brow[ex_x1 * 4 ..], prow[ex_x1 * 4 ..]);
+            if (!row_ok) for (0..@intCast(W)) |x| {
+                if (!(in_excl_y and x >= ex_x0 and x < ex_x1) and !std.mem.eql(u8, brow[x * 4 ..][0..4], prow[x * 4 ..][0..4])) {
+                    return fail("replayPatched() changed pixel ({d},{d}) outside the patched card", .{ x, y });
+                }
+            };
         }
     }
 }
@@ -563,23 +573,23 @@ const OrderScene = struct {
         const self: *OrderScene = @ptrCast(@alignCast(raw));
         const none = [4]f32{ 0, 0, 0, 0 };
         const red = custom.Image{ .key = "chk/order/red" };
-        // Each cell queues an earlier-lane primitive on top of a later-lane one, which must
-        // split the batch so the later-queued primitive still lands on top.
+        const green_s = custom.SdfRect{ .fill_top = GREEN_F, .fill_bottom = GREEN_F };
+        // Each cell queues an earlier-lane primitive on top of a later-lane one, splitting the batch.
         text(r, cell(0)); // text, then image over it
         r.queueImage(cell(0), red, WHITE, none);
         self.quads.quad(r, cell(1), BLUE); // pass, then rect over it
-        r.queueSdfRect(cell(1), 0, .{ .fill_top = GREEN_F, .fill_bottom = GREEN_F });
+        r.queueSdfRect(cell(1), 0, green_s);
         r.queueImage(cell(2), red, WHITE, none); // image, then rect over it
-        r.queueSdfRect(cell(2), 0, .{ .fill_top = GREEN_F, .fill_bottom = GREEN_F });
+        r.queueSdfRect(cell(2), 0, green_s);
         self.quads.quad(r, cell(3), BLUE); // pass, then image over it
         r.queueImage(cell(3), red, WHITE, none);
         text(r, cell(4)); // text, then pass over it
         self.quads.quad(r, cell(4), BLUE);
         text(r, cell(5)); // text, then rect over it (the pre-existing rule)
-        r.queueSdfRect(cell(5), 0, .{ .fill_top = GREEN_F, .fill_bottom = GREEN_F });
+        r.queueSdfRect(cell(5), 0, green_s);
         // Natural lane order stacks without help: rect < image < pass.
         const c6 = cell(6);
-        r.queueSdfRect(c6, 0, .{ .fill_top = GREEN_F, .fill_bottom = GREEN_F });
+        r.queueSdfRect(c6, 0, green_s);
         r.queueImage(.{ .x = c6.x + 20, .y = c6.y, .w = 40, .h = 60 }, red, WHITE, none);
         self.quads.quad(r, .{ .x = c6.x + 40, .y = c6.y, .w = 20, .h = 60 }, BLUE);
         // Fully clipped instances are culled before they reach the pass.
@@ -587,7 +597,9 @@ const OrderScene = struct {
     }
 };
 
-fn checkPaintOrder(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout: *cl.LayoutContext) !void {
+fn checkPaintOrder(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
     try uploadSolid(r, "chk/order/red", OrderScene.RED);
     var qp: QuadPass = undefined;
     qp.init();
@@ -596,28 +608,25 @@ fn checkPaintOrder(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, l
     scene.pass = .{ .ctx = &scene, .emit = OrderScene.emit };
 
     layout.beginLayout();
-    cl.openElement(.{
-        .id = cl.id("order-root"),
-        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
-        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
-        .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&scene.pass, null)) },
-    });
+    openRoot("order-root", 0, 0, layout.allocCustom(custom.CustomElement.customPass(&scene.pass, null)));
     cl.closeElement();
-    r.render(layout.endLayout(), .{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true });
+    r.render(layout.endLayout(), PARAMS);
     try expectNoGlError("paint-order frame");
 
-    const shot = try Shot.take(allocator, fbo);
-    defer shot.deinit(allocator);
-    try expectRegion(shot, "image over text", OrderScene.cell(0), 0, OrderScene.RED, 0);
-    try expectRegion(shot, "rect over pass", OrderScene.cell(1), 2, OrderScene.GREEN, 2);
-    try expectRegion(shot, "rect over image", OrderScene.cell(2), 2, OrderScene.GREEN, 2);
-    try expectRegion(shot, "image over pass", OrderScene.cell(3), 0, OrderScene.RED, 0);
-    try expectRegion(shot, "pass over text", OrderScene.cell(4), 8, OrderScene.BLUE, 0);
-    try expectRegion(shot, "rect over text", OrderScene.cell(5), 2, OrderScene.GREEN, 2);
+    const shot = try Shot.take(env.allocator, env.fbo);
+    defer shot.deinit(env.allocator);
     const c6 = OrderScene.cell(6);
-    try expectRegion(shot, "rect under image", .{ .x = c6.x, .y = c6.y, .w = 20, .h = 60 }, 2, OrderScene.GREEN, 2);
-    try expectRegion(shot, "image over rect", .{ .x = c6.x + 20, .y = c6.y, .w = 20, .h = 60 }, 0, OrderScene.RED, 0);
-    try expectRegion(shot, "pass over image", .{ .x = c6.x + 40, .y = c6.y, .w = 20, .h = 60 }, 8, OrderScene.BLUE, 0);
+    inline for (.{
+        .{ "image over text", OrderScene.cell(0), 0, OrderScene.RED, 0 },
+        .{ "rect over pass", OrderScene.cell(1), 2, OrderScene.GREEN, 2 },
+        .{ "rect over image", OrderScene.cell(2), 2, OrderScene.GREEN, 2 },
+        .{ "image over pass", OrderScene.cell(3), 0, OrderScene.RED, 0 },
+        .{ "pass over text", OrderScene.cell(4), 8, OrderScene.BLUE, 0 },
+        .{ "rect over text", OrderScene.cell(5), 2, OrderScene.GREEN, 2 },
+        .{ "rect under image", LogicalRect{ .x = c6.x, .y = c6.y, .w = 20, .h = 60 }, 2, OrderScene.GREEN, 2 },
+        .{ "image over rect", LogicalRect{ .x = c6.x + 20, .y = c6.y, .w = 20, .h = 60 }, 0, OrderScene.RED, 0 },
+        .{ "pass over image", LogicalRect{ .x = c6.x + 40, .y = c6.y, .w = 20, .h = 60 }, 8, OrderScene.BLUE, 0 },
+    }) |chk| try expectRegion(shot, chk[0], chk[1], chk[2], chk[3], chk[4]);
 
     // 4 visible quads reached the pass; the off-screen one was culled.
     var total: usize = 0;
@@ -629,9 +638,7 @@ fn checkPaintOrder(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, l
 
     // The whole ordered frame replays identically.
     r.replayStable(CLEAR);
-    const again = try Shot.take(allocator, fbo);
-    defer again.deinit(allocator);
-    if (!std.mem.eql(u8, shot.px, again.px)) return fail("replayStable() of the paint-order frame is not pixel-identical", .{});
+    try shot.expectSame(env, "replayStable() of the paint-order frame is not pixel-identical");
 }
 
 // -----------------------------------------------------------------------------
@@ -657,7 +664,9 @@ const ClipScene = struct {
     }
 };
 
-fn checkClip(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout: *cl.LayoutContext) !void {
+fn checkClip(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
     var qp: QuadPass = undefined;
     qp.init();
     defer qp.deinit();
@@ -665,11 +674,7 @@ fn checkClip(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout:
     scene.pass = .{ .ctx = &scene, .emit = ClipScene.emit };
 
     layout.beginLayout();
-    cl.openElement(.{
-        .id = cl.id("clip-root"),
-        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(40) },
-        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
-    });
+    openRoot("clip-root", 40, 0, null);
     cl.openElement(.{
         .id = cl.id("clip-box"),
         .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(60) } },
@@ -683,7 +688,7 @@ fn checkClip(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout:
     cl.closeElement();
     cl.closeElement();
     cl.closeElement();
-    r.render(layout.endLayout(), .{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true });
+    r.render(layout.endLayout(), PARAMS);
     try expectNoGlError("clip frame");
 
     // GL pixel rect (bottom-left origin) of the 120x60 clip box at logical (40, 40).
@@ -692,59 +697,41 @@ fn checkClip(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout:
     if (!std.meta.eql(got, want_clip)) return fail("emit frame.clip = ({d},{d},{d},{d}), want (40,{d},120,60)", .{ got.x, got.y, got.w, got.h, H - 100 });
     if (qp.draw_calls != 1 or r.image_draws != 0) return fail("clip frame: pass.draw={d} image_draws={d}, want 1 / 0", .{ qp.draw_calls, r.image_draws });
 
-    const shot = try Shot.take(allocator, fbo);
-    defer shot.deinit(allocator);
+    const shot = try Shot.take(env.allocator, env.fbo);
+    defer shot.deinit(env.allocator);
     try expectRegion(shot, "pass quad inside clip", .{ .x = 40, .y = 40, .w = 120, .h = 28 }, 8, OrderScene.BLUE, 0);
     try expectRegion(shot, "pass quad and text beyond clip", .{ .x = 160, .y = 40, .w = 120, .h = 60 }, 0, BG, 2);
-    var text_inside = false;
-    var ty: i32 = 72;
-    while (ty < 100) : (ty += 1) {
-        var tx: i32 = 44;
-        while (tx < 156) : (tx += 1) text_inside = text_inside or shot.at(tx, ty)[0] > 200;
-    }
-    if (!text_inside) return fail("clip frame: text queued after the pass is missing inside the clip", .{});
+    if (shot.maxRed(44, 72, 156, 100) <= 200) return fail("clip frame: text queued after the pass is missing inside the clip", .{});
 
     // The scissor is re-applied around the pass on replay as well.
     r.replayStable(CLEAR);
-    const again = try Shot.take(allocator, fbo);
-    defer again.deinit(allocator);
-    if (!std.mem.eql(u8, shot.px, again.px)) return fail("replayStable() of the clip frame is not pixel-identical", .{});
+    try shot.expectSame(env, "replayStable() of the clip frame is not pixel-identical");
 }
 
 // -----------------------------------------------------------------------------
 // Retained replay after the consumer touched texture unit 0 between frames
 // -----------------------------------------------------------------------------
-fn checkReplayAfterUpload(allocator: std.mem.Allocator, fbo: gl.GLuint, r: *Renderer, layout: *cl.LayoutContext) !void {
+fn checkReplayAfterUpload(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
     layout.beginLayout();
-    cl.openElement(.{
-        .id = cl.id("text-root"),
-        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(40) },
-        .backgroundColor = cl.rgba(BG[0], BG[1], BG[2], 255),
-    });
+    openRoot("text-root", 40, 0, null);
     cl.text("Retained text survives uploads", .{ .fontId = 1, .fontSize = 28, .textColor = cl.rgba(240, 244, 250, 255) });
     cl.closeElement();
-    r.render(layout.endLayout(), .{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .headless = true });
+    r.render(layout.endLayout(), PARAMS);
     if (r.text_draws != 1) return fail("text frame took {d} text draws, want 1", .{r.text_draws});
-    const base = try Shot.take(allocator, fbo);
-    defer base.deinit(allocator);
+    const base = try Shot.take(env.allocator, env.fbo);
+    defer base.deinit(env.allocator);
 
     // No pass / viewport runs in this frame, so nothing but replay itself can notice that the
     // upload left a different texture bound on unit 0 than the binding cache remembers.
     try uploadSolid(r, "chk/unit0-clobber", .{ 255, 255, 255, 255 });
     if (!r.retainedFrameValid()) return fail("a texture upload invalidated a frame that draws no images", .{});
     r.replayStable(CLEAR);
-    {
-        const replayed = try Shot.take(allocator, fbo);
-        defer replayed.deinit(allocator);
-        if (!std.mem.eql(u8, base.px, replayed.px)) return fail("replayStable() after a texture upload sampled the wrong texture for text", .{});
-    }
+    try base.expectSame(env, "replayStable() after a texture upload sampled the wrong texture for text");
     try uploadSolid(r, "chk/unit0-clobber-2", .{ 255, 255, 255, 255 });
     r.replayPatched(CLEAR);
-    {
-        const replayed = try Shot.take(allocator, fbo);
-        defer replayed.deinit(allocator);
-        if (!std.mem.eql(u8, base.px, replayed.px)) return fail("replayPatched() after a texture upload sampled the wrong texture for text", .{});
-    }
+    try base.expectSame(env, "replayPatched() after a texture upload sampled the wrong texture for text");
 }
 
 /// Runs every renderer-extension GPU check on its own headless context.
@@ -762,14 +749,15 @@ pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []cons
     defer layout.deinit();
 
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
-    if (builtin.mode == .Debug) {
+    if (builtin.optimize == .debug) {
         std.debug.print("[kiln-verify:renderer-ext] note: 7 `kiln.gfx.renderer: ... ignored` warnings below are expected (misuse guards under test)\n", .{});
     }
-    try checkCards(allocator, egl.fbo, r, layout);
-    try checkReplayAfterUpload(allocator, egl.fbo, r, layout);
-    try checkPaintOrder(allocator, egl.fbo, r, layout);
-    try checkClip(allocator, egl.fbo, r, layout);
-    try checkImages(allocator, egl.fbo, r, layout);
+    const env = CheckEnv{ .allocator = allocator, .fbo = egl.fbo, .r = r, .layout = layout };
+    try checkCards(env);
+    try checkReplayAfterUpload(env);
+    try checkPaintOrder(env);
+    try checkClip(env);
+    try checkImages(env);
     try expectNoGlError("renderer extension checks");
 
     std.debug.print(

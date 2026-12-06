@@ -98,8 +98,8 @@ pub const SemanticWriter = struct {
 
 pub const SemanticTree = struct {
     arena: std.heap.ArenaAllocator,
-    pending: std.ArrayListUnmanaged(PendingEntry) = .{},
-    nodes: std.ArrayListUnmanaged(ResolvedNode) = .{},
+    pending: std.ArrayList(PendingEntry) = .empty,
+    nodes: std.ArrayList(ResolvedNode) = .empty,
     focus_id: ?[]const u8 = null,
 
     pub fn init(allocator: std.mem.Allocator) SemanticTree {
@@ -112,8 +112,8 @@ pub const SemanticTree = struct {
 
     pub fn reset(self: *SemanticTree) void {
         _ = self.arena.reset(.retain_capacity);
-        self.pending = .{};
-        self.nodes = .{};
+        self.pending = .empty;
+        self.nodes = .empty;
         self.focus_id = null;
     }
 
@@ -181,7 +181,7 @@ pub const SemanticTree = struct {
         return null;
     }
 
-    pub fn writeNodesJson(self: *const SemanticTree, writer: anytype, include_hidden: bool) !void {
+    pub fn writeNodesJson(self: *const SemanticTree, writer: *std.Io.Writer, include_hidden: bool) !void {
         try writer.writeByte('[');
         var first = true;
         for (self.nodes.items) |n| {
@@ -189,11 +189,11 @@ pub const SemanticTree = struct {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.writeAll("{\"id\":");
-            try std.json.encodeJsonString(n.id, .{}, writer);
+            try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
             try writer.print(",\"role\":\"{s}\",\"label\":", .{@tagName(n.role)});
-            try std.json.encodeJsonString(n.label, .{}, writer);
+            try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
             try writer.writeAll(",\"value\":");
-            try std.json.encodeJsonString(n.value, .{}, writer);
+            try std.json.Stringify.encodeJsonString(n.value, .{}, writer);
             try writer.print(
                 ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible\":{},\"clipped\":{},\"focused\":{},\"disabled\":{},\"actions\":[",
                 .{ n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h, n.visible, n.clipped, n.focused, n.disabled },
@@ -203,7 +203,7 @@ pub const SemanticTree = struct {
                 if (@field(n.actions, act)) {
                     if (!afirst) try writer.writeByte(',');
                     afirst = false;
-                    try writer.print("\"{s}\"", .{act});
+                    try writer.writeAll("\"" ++ act ++ "\"");
                 }
             }
             try writer.writeByte(']');
@@ -268,9 +268,9 @@ test "SemanticTree resolves Clay bounds and emits clean JSON" {
     try std.testing.expectApproxEqAbs(@as(f32, 24.0), node.bounds.x, 0.5);
     try std.testing.expectEqualStrings("export.render_4k", tree.focus_id.?);
 
-    var json_buf = std.ArrayList(u8).init(std.testing.allocator);
+    var json_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer json_buf.deinit();
-    try tree.writeNodesJson(json_buf.writer(), false);
-    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"id\":\"export.render_4k\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"actions\":[\"click\"]") != null);
+    try tree.writeNodesJson(&json_buf.writer, false);
+    try std.testing.expect(std.mem.find(u8, json_buf.written(), "\"id\":\"export.render_4k\"") != null);
+    try std.testing.expect(std.mem.find(u8, json_buf.written(), "\"actions\":[\"click\"]") != null);
 }

@@ -6,9 +6,182 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("host.zig");
 
-pub const sdl = @cImport({
-    @cInclude("SDL3/SDL.h");
-});
+pub const sdl = struct {
+    pub const SDL_Window = opaque {};
+    pub const SDL_GLContextState = opaque {};
+    pub const SDL_GLContext = ?*SDL_GLContextState;
+    pub const SDL_InitFlags = u32;
+    pub const SDL_WindowFlags = u64;
+    pub const SDL_WindowID = u32;
+    pub const SDL_KeyboardID = u32;
+    pub const SDL_MouseID = u32;
+    pub const SDL_MouseButtonFlags = u32;
+    pub const SDL_Scancode = u32;
+    pub const SDL_Keycode = u32;
+    pub const SDL_Keymod = u16;
+    pub const SDL_GLAttr = u32;
+    pub const SDL_GLProfile = u32;
+    pub const SDL_EventType = u32;
+    pub const SDL_MouseWheelDirection = u32;
+    pub const SDL_INIT_VIDEO: SDL_InitFlags = 0x00000020;
+    pub const SDL_GL_RED_SIZE: SDL_GLAttr = 0;
+    pub const SDL_GL_GREEN_SIZE: SDL_GLAttr = 1;
+    pub const SDL_GL_BLUE_SIZE: SDL_GLAttr = 2;
+    pub const SDL_GL_ALPHA_SIZE: SDL_GLAttr = 3;
+    pub const SDL_GL_BUFFER_SIZE: SDL_GLAttr = 4;
+    pub const SDL_GL_DOUBLEBUFFER: SDL_GLAttr = 5;
+    pub const SDL_GL_DEPTH_SIZE: SDL_GLAttr = 6;
+    pub const SDL_GL_STENCIL_SIZE: SDL_GLAttr = 7;
+    pub const SDL_GL_CONTEXT_MAJOR_VERSION: SDL_GLAttr = 17;
+    pub const SDL_GL_CONTEXT_MINOR_VERSION: SDL_GLAttr = 18;
+    pub const SDL_GL_CONTEXT_FLAGS: SDL_GLAttr = 19;
+    pub const SDL_GL_CONTEXT_PROFILE_MASK: SDL_GLAttr = 20;
+    pub const SDL_GL_CONTEXT_PROFILE_CORE: c_int = 0x0001;
+    pub const SDL_GL_CONTEXT_PROFILE_COMPATIBILITY: c_int = 0x0002;
+    pub const SDL_GL_CONTEXT_PROFILE_ES: c_int = 0x0004;
+    pub const SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG: c_int = 0x0002;
+    pub const SDL_WINDOW_FULLSCREEN: SDL_WindowFlags = 0x0000000000000001;
+    pub const SDL_WINDOW_OPENGL: SDL_WindowFlags = 0x0000000000000002;
+    pub const SDL_WINDOW_HIDDEN: SDL_WindowFlags = 0x0000000000000008;
+    pub const SDL_WINDOW_BORDERLESS: SDL_WindowFlags = 0x0000000000000010;
+    pub const SDL_WINDOW_RESIZABLE: SDL_WindowFlags = 0x0000000000000020;
+    pub const SDL_WINDOW_HIGH_PIXEL_DENSITY: SDL_WindowFlags = 0x0000000000002000;
+    pub const SDL_WINDOW_TRANSPARENT: SDL_WindowFlags = 0x0000000040000000;
+    pub const SDL_EVENT_QUIT: SDL_EventType = 0x100;
+    pub const SDL_EVENT_WINDOW_RESIZED: SDL_EventType = 0x206;
+    pub const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: SDL_EventType = 0x207;
+    pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: SDL_EventType = 0x210;
+    pub const SDL_EVENT_KEY_DOWN: SDL_EventType = 0x300;
+    pub const SDL_EVENT_KEY_UP: SDL_EventType = 0x301;
+    pub const SDL_EVENT_MOUSE_MOTION: SDL_EventType = 0x400;
+    pub const SDL_EVENT_MOUSE_BUTTON_DOWN: SDL_EventType = 0x401;
+    pub const SDL_EVENT_MOUSE_BUTTON_UP: SDL_EventType = 0x402;
+    pub const SDL_EVENT_MOUSE_WHEEL: SDL_EventType = 0x403;
+    pub const SDL_BUTTON_LEFT: u8 = 1;
+    pub const SDL_BUTTON_MIDDLE: u8 = 2;
+    pub const SDL_BUTTON_RIGHT: u8 = 3;
+    pub const SDL_KMOD_NONE: SDL_Keymod = 0x0000;
+    pub const SDL_KMOD_LSHIFT: SDL_Keymod = 0x0001;
+    pub const SDL_KMOD_RSHIFT: SDL_Keymod = 0x0002;
+    pub const SDL_KMOD_LCTRL: SDL_Keymod = 0x0040;
+    pub const SDL_KMOD_RCTRL: SDL_Keymod = 0x0080;
+    pub const SDL_KMOD_LALT: SDL_Keymod = 0x0100;
+    pub const SDL_KMOD_RALT: SDL_Keymod = 0x0200;
+    pub const SDL_KMOD_LGUI: SDL_Keymod = 0x0400;
+    pub const SDL_KMOD_RGUI: SDL_Keymod = 0x0800;
+    pub const SDL_KMOD_SHIFT: SDL_Keymod = SDL_KMOD_LSHIFT | SDL_KMOD_RSHIFT;
+    pub const SDL_KMOD_CTRL: SDL_Keymod = SDL_KMOD_LCTRL | SDL_KMOD_RCTRL;
+    pub const SDL_KMOD_ALT: SDL_Keymod = SDL_KMOD_LALT | SDL_KMOD_RALT;
+    pub const SDL_KMOD_GUI: SDL_Keymod = SDL_KMOD_LGUI | SDL_KMOD_RGUI;
+    pub const SDLK_RETURN: SDL_Keycode = 0x0000000d;
+    pub const SDLK_ESCAPE: SDL_Keycode = 0x0000001b;
+    pub const SDLK_BACKSPACE: SDL_Keycode = 0x00000008;
+    pub const SDLK_TAB: SDL_Keycode = 0x00000009;
+    pub const SDLK_SPACE: SDL_Keycode = 0x00000020;
+    pub const SDLK_DELETE: SDL_Keycode = 0x0000007f;
+    pub const SDLK_HOME: SDL_Keycode = 0x4000004a;
+    pub const SDLK_PAGEUP: SDL_Keycode = 0x4000004b;
+    pub const SDLK_END: SDL_Keycode = 0x4000004d;
+    pub const SDLK_PAGEDOWN: SDL_Keycode = 0x4000004e;
+    pub const SDLK_RIGHT: SDL_Keycode = 0x4000004f;
+    pub const SDLK_LEFT: SDL_Keycode = 0x40000050;
+    pub const SDLK_DOWN: SDL_Keycode = 0x40000051;
+    pub const SDLK_UP: SDL_Keycode = 0x40000052;
+    pub const SDLK_KP_ENTER: SDL_Keycode = 0x40000058;
+    pub const SDL_CommonEvent = extern struct { type: u32, reserved: u32, timestamp: u64 };
+    pub const SDL_WindowEvent = extern struct { type: SDL_EventType, reserved: u32, timestamp: u64, windowID: SDL_WindowID, data1: i32, data2: i32 };
+    pub const SDL_KeyboardEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        which: SDL_KeyboardID,
+        scancode: SDL_Scancode,
+        key: SDL_Keycode,
+        mod: SDL_Keymod,
+        raw: u16,
+        down: bool,
+        repeat: bool,
+    };
+    pub const SDL_MouseMotionEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        which: SDL_MouseID,
+        state: SDL_MouseButtonFlags,
+        x: f32,
+        y: f32,
+        xrel: f32,
+        yrel: f32,
+    };
+    pub const SDL_MouseButtonEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        which: SDL_MouseID,
+        button: u8,
+        down: bool,
+        clicks: u8,
+        padding: u8,
+        x: f32,
+        y: f32,
+    };
+    pub const SDL_MouseWheelEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        which: SDL_MouseID,
+        x: f32,
+        y: f32,
+        direction: SDL_MouseWheelDirection,
+        mouse_x: f32,
+        mouse_y: f32,
+        integer_x: i32,
+        integer_y: i32,
+    };
+    pub const SDL_QuitEvent = extern struct { type: SDL_EventType, reserved: u32, timestamp: u64 };
+    pub const SDL_Event = extern union {
+        type: u32,
+        common: SDL_CommonEvent,
+        window: SDL_WindowEvent,
+        key: SDL_KeyboardEvent,
+        motion: SDL_MouseMotionEvent,
+        button: SDL_MouseButtonEvent,
+        wheel: SDL_MouseWheelEvent,
+        quit: SDL_QuitEvent,
+        padding: [128]u8,
+    };
+    pub extern "c" fn SDL_Init(flags: SDL_InitFlags) bool;
+    pub extern "c" fn SDL_Quit() void;
+    pub extern "c" fn SDL_GetError() [*:0]const u8;
+    pub extern "c" fn SDL_GL_SetAttribute(attr: SDL_GLAttr, value: c_int) bool;
+    pub extern "c" fn SDL_CreateWindow(title: [*:0]const u8, w: c_int, h: c_int, flags: SDL_WindowFlags) ?*SDL_Window;
+    pub extern "c" fn SDL_DestroyWindow(window: ?*SDL_Window) void;
+    pub extern "c" fn SDL_GL_CreateContext(window: ?*SDL_Window) SDL_GLContext;
+    pub extern "c" fn SDL_GL_DestroyContext(context: SDL_GLContext) bool;
+    pub extern "c" fn SDL_GL_MakeCurrent(window: ?*SDL_Window, context: SDL_GLContext) bool;
+    pub extern "c" fn SDL_GL_SetSwapInterval(interval: c_int) bool;
+    pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
+    pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
+    pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
+    pub extern "c" fn SDL_PollEvent(event: ?*SDL_Event) bool;
+    pub extern "c" fn SDL_WaitEvent(event: ?*SDL_Event) bool;
+    pub extern "c" fn SDL_WaitEventTimeout(event: ?*SDL_Event, timeoutMS: i32) bool;
+    pub extern "c" fn SDL_GetModState() SDL_Keymod;
+};
+
+comptime {
+    if (@sizeOf(sdl.SDL_Event) != 128) @compileError("SDL_Event ABI size mismatch");
+    if (@offsetOf(sdl.SDL_KeyboardEvent, "key") != 28) @compileError("SDL_KeyboardEvent.key offset mismatch");
+    if (@offsetOf(sdl.SDL_KeyboardEvent, "mod") != 32) @compileError("SDL_KeyboardEvent.mod offset mismatch");
+    if (@offsetOf(sdl.SDL_KeyboardEvent, "repeat") != 37) @compileError("SDL_KeyboardEvent.repeat offset mismatch");
+    if (@offsetOf(sdl.SDL_MouseMotionEvent, "x") != 28) @compileError("SDL_MouseMotionEvent.x offset mismatch");
+    if (@offsetOf(sdl.SDL_MouseButtonEvent, "button") != 24) @compileError("SDL_MouseButtonEvent.button offset mismatch");
+    if (@offsetOf(sdl.SDL_MouseWheelEvent, "x") != 24) @compileError("SDL_MouseWheelEvent.x offset mismatch");
+}
 
 pub const DesktopWindow = struct {
     window: *sdl.SDL_Window,
@@ -28,22 +201,20 @@ pub const DesktopWindow = struct {
         }
         errdefer sdl.SDL_Quit();
 
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_RED_SIZE, 8);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_GREEN_SIZE, 8);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_BLUE_SIZE, 8);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_ALPHA_SIZE, 8);
-        _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_DOUBLEBUFFER, 1);
-
-        if (comptime builtin.os.tag == .macos) {
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_CORE);
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 4);
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 1);
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_FLAGS, sdl.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
-        } else {
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_ES);
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-            _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 2);
-        }
+        inline for (.{
+            .{ sdl.SDL_GL_RED_SIZE, 8 }, .{ sdl.SDL_GL_GREEN_SIZE, 8 }, .{ sdl.SDL_GL_BLUE_SIZE, 8 }, .{ sdl.SDL_GL_ALPHA_SIZE, 8 }, .{ sdl.SDL_GL_DOUBLEBUFFER, 1 },
+        }) |kv| _ = sdl.SDL_GL_SetAttribute(kv[0], kv[1]);
+        const gl_attrs = if (comptime builtin.target.os.tag == .macos) .{
+            .{ sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_CORE },
+            .{ sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 4 },
+            .{ sdl.SDL_GL_CONTEXT_MINOR_VERSION, 1 },
+            .{ sdl.SDL_GL_CONTEXT_FLAGS, sdl.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG },
+        } else .{
+            .{ sdl.SDL_GL_CONTEXT_PROFILE_MASK, sdl.SDL_GL_CONTEXT_PROFILE_ES },
+            .{ sdl.SDL_GL_CONTEXT_MAJOR_VERSION, 3 },
+            .{ sdl.SDL_GL_CONTEXT_MINOR_VERSION, 2 },
+        };
+        inline for (gl_attrs) |kv| _ = sdl.SDL_GL_SetAttribute(kv[0], kv[1]);
 
         var flags: sdl.SDL_WindowFlags = sdl.SDL_WINDOW_OPENGL;
         if (cfg.resizable) flags |= sdl.SDL_WINDOW_RESIZABLE;
@@ -57,7 +228,7 @@ pub const DesktopWindow = struct {
         errdefer sdl.SDL_DestroyWindow(window);
 
         var gl_ctx = sdl.SDL_GL_CreateContext(window);
-        if (gl_ctx == null and comptime builtin.os.tag != .macos) {
+        if (gl_ctx == null and comptime builtin.target.os.tag != .macos) {
             // Fall back to GLES 3.0 if 3.2 isn't offered by the driver.
             _ = sdl.SDL_GL_SetAttribute(sdl.SDL_GL_CONTEXT_MINOR_VERSION, 0);
             gl_ctx = sdl.SDL_GL_CreateContext(window);
@@ -111,14 +282,8 @@ pub const DesktopWindow = struct {
     /// Waits up to `timeout_ms` (`0` = non-blocking poll, `< 0` = block until event, `250` = 4 Hz idle).
     pub fn nextEvent(self: *DesktopWindow, timeout_ms: i32) ?host.Event {
         var raw: sdl.SDL_Event = undefined;
-        const got = if (timeout_ms == 0)
-            sdl.SDL_PollEvent(&raw)
-        else if (timeout_ms < 0)
-            sdl.SDL_WaitEvent(&raw)
-        else
-            sdl.SDL_WaitEventTimeout(&raw, timeout_ms);
-        if (!got) return null;
-        return self.translate(&raw);
+        const got = if (timeout_ms == 0) sdl.SDL_PollEvent(&raw) else if (timeout_ms < 0) sdl.SDL_WaitEvent(&raw) else sdl.SDL_WaitEventTimeout(&raw, timeout_ms);
+        return if (got) self.translate(&raw) else null;
     }
 
     pub fn pollEvent(self: *DesktopWindow) ?host.Event {
@@ -130,52 +295,18 @@ pub const DesktopWindow = struct {
             sdl.SDL_EVENT_QUIT, sdl.SDL_EVENT_WINDOW_CLOSE_REQUESTED => .quit,
             sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => blk: {
                 self.refreshSizes();
-                break :blk .{ .resize = .{
-                    .logical_w = self.logical_w,
-                    .logical_h = self.logical_h,
-                    .fb_w = self.fb_w,
-                    .fb_h = self.fb_h,
-                    .dpr = self.dpr,
-                } };
+                break :blk .{ .resize = .{ .logical_w = self.logical_w, .logical_h = self.logical_h, .fb_w = self.fb_w, .fb_h = self.fb_h, .dpr = self.dpr } };
             },
             sdl.SDL_EVENT_MOUSE_MOTION => blk: {
                 self.last_mouse_x = ev.motion.x;
                 self.last_mouse_y = ev.motion.y;
-                break :blk .{ .pointer_move = .{
-                    .x = ev.motion.x,
-                    .y = ev.motion.y,
-                    .dx = ev.motion.xrel,
-                    .dy = ev.motion.yrel,
-                } };
+                break :blk .{ .pointer_move = .{ .x = ev.motion.x, .y = ev.motion.y, .dx = ev.motion.xrel, .dy = ev.motion.yrel } };
             },
-            sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => .{ .pointer_down = .{
-                .x = ev.button.x,
-                .y = ev.button.y,
-                .button = mapButton(ev.button.button),
-                .mods = mapMods(sdl.SDL_GetModState()),
-            } },
-            sdl.SDL_EVENT_MOUSE_BUTTON_UP => .{ .pointer_up = .{
-                .x = ev.button.x,
-                .y = ev.button.y,
-                .button = mapButton(ev.button.button),
-                .mods = mapMods(sdl.SDL_GetModState()),
-            } },
-            sdl.SDL_EVENT_MOUSE_WHEEL => .{ .wheel = .{
-                .x = self.last_mouse_x,
-                .y = self.last_mouse_y,
-                .dx = ev.wheel.x,
-                .dy = ev.wheel.y,
-                .mods = mapMods(sdl.SDL_GetModState()),
-            } },
-            sdl.SDL_EVENT_KEY_DOWN => .{ .key_down = .{
-                .key = mapKey(ev.key.key),
-                .repeat = ev.key.repeat,
-                .mods = mapMods(ev.key.mod),
-            } },
-            sdl.SDL_EVENT_KEY_UP => .{ .key_up = .{
-                .key = mapKey(ev.key.key),
-                .mods = mapMods(ev.key.mod),
-            } },
+            sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => .{ .pointer_down = .{ .x = ev.button.x, .y = ev.button.y, .button = mapButton(ev.button.button), .mods = mapMods(sdl.SDL_GetModState()) } },
+            sdl.SDL_EVENT_MOUSE_BUTTON_UP => .{ .pointer_up = .{ .x = ev.button.x, .y = ev.button.y, .button = mapButton(ev.button.button), .mods = mapMods(sdl.SDL_GetModState()) } },
+            sdl.SDL_EVENT_MOUSE_WHEEL => .{ .wheel = .{ .x = self.last_mouse_x, .y = self.last_mouse_y, .dx = ev.wheel.x, .dy = ev.wheel.y, .mods = mapMods(sdl.SDL_GetModState()) } },
+            sdl.SDL_EVENT_KEY_DOWN => .{ .key_down = .{ .key = mapKey(ev.key.key), .repeat = ev.key.repeat, .mods = mapMods(ev.key.mod) } },
+            sdl.SDL_EVENT_KEY_UP => .{ .key_up = .{ .key = mapKey(ev.key.key), .mods = mapMods(ev.key.mod) } },
             else => null,
         };
     }
@@ -215,8 +346,8 @@ fn mapKey(k: sdl.SDL_Keycode) host.Key {
         sdl.SDLK_END => .end,
         sdl.SDLK_PAGEUP => .page_up,
         sdl.SDLK_PAGEDOWN => .page_down,
-        'a'...'z' => @enumFromInt(@intFromEnum(host.Key.a) + @as(u16, @intCast(k - 'a'))),
-        '0'...'9' => @enumFromInt(@intFromEnum(host.Key.num0) + @as(u16, @intCast(k - '0'))),
+        'a'...'z' => @fromBackingInt(@backingInt(host.Key.a) + @as(u16, @intCast(k - 'a'))),
+        '0'...'9' => @fromBackingInt(@backingInt(host.Key.num0) + @as(u16, @intCast(k - '0'))),
         else => .unknown,
     };
 }

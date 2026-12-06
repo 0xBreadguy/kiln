@@ -26,8 +26,8 @@ pub const decompressStream = codec.decompressStream;
 
 comptime {
     // `kiln.text.eac_r11` must stay a strict superset of `kiln.core.text.eac_r11`.
-    for (@typeInfo(codec).@"struct".decls) |d| {
-        if (!@hasDecl(@This(), d.name)) @compileError("kiln.text.eac_r11 is missing core codec symbol: " ++ d.name);
+    for (@typeInfo(codec).@"struct".decl_names) |name| {
+        if (!@hasDecl(@This(), name)) @compileError("kiln.text.eac_r11 is missing core codec symbol: " ++ name);
     }
 }
 
@@ -75,7 +75,7 @@ pub fn encodeImage(allocator: std.mem.Allocator, r8: []const u8, width: usize, h
 }
 
 const StreamChunkRes = struct {
-    packed_bytes: std.ArrayList(u8),
+    packed_bytes: std.ArrayList(u8) = .empty,
     raw_len: usize = 0,
     err: ?anyerror = null,
 };
@@ -106,18 +106,18 @@ fn compressChunkWorker(job: *StreamCompressJob) void {
 
 pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (raw.len == 0) {
-        var stream = std.ArrayList(u8).init(allocator);
-        errdefer stream.deinit();
-        const hash = std.hash.Wyhash.hash(0, stream.items);
-        try stream.writer().writeInt(u64, hash, .little);
-        return stream.toOwnedSlice();
+        const out = try allocator.alloc(u8, 8);
+        errdefer allocator.free(out);
+        var w: std.Io.Writer = .fixed(out);
+        try w.writeInt(u64, std.hash.Wyhash.hash(0, &.{}), .little);
+        return out;
     }
 
     const num_chunks = try std.math.divCeil(usize, raw.len, CHUNK_CAPACITY);
     const results = try allocator.alloc(StreamChunkRes, num_chunks);
     defer allocator.free(results);
-    for (results) |*r| r.* = .{ .packed_bytes = std.ArrayList(u8).init(std.heap.c_allocator) };
-    defer for (results) |*r| r.packed_bytes.deinit();
+    @memset(results, .{});
+    defer for (results) |*r| r.packed_bytes.deinit(std.heap.c_allocator);
 
     var job = StreamCompressJob{
         .raw = raw,
@@ -138,18 +138,18 @@ pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         total_size = std.math.add(usize, total_size, chunk_wire) catch return error.OutOfMemory;
     }
 
-    var stream = try std.ArrayList(u8).initCapacity(allocator, total_size);
-    errdefer stream.deinit();
-    const out = stream.writer();
+    const out = try allocator.alloc(u8, total_size);
+    errdefer allocator.free(out);
+    var w: std.Io.Writer = .fixed(out);
     for (results) |*r| {
-        try out.writeInt(u32, @intCast(r.packed_bytes.items.len), .little);
-        try out.writeInt(u32, @intCast(r.raw_len), .little);
-        try out.writeAll(r.packed_bytes.items);
+        try w.writeInt(u32, @intCast(r.packed_bytes.items.len), .little);
+        try w.writeInt(u32, @intCast(r.raw_len), .little);
+        try w.writeAll(r.packed_bytes.items);
     }
-
-    const hash = std.hash.Wyhash.hash(0, stream.items);
-    try out.writeInt(u64, hash, .little);
-    return stream.toOwnedSlice();
+    const hash = std.hash.Wyhash.hash(0, w.buffered());
+    try w.writeInt(u64, hash, .little);
+    std.debug.assert(w.end == total_size);
+    return out;
 }
 
 test "EAC R11 native parallel encodeImage/compressStream round-trip through the core codec" {

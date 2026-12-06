@@ -8,10 +8,10 @@ const textures = kiln.gfx.textures;
 const clay = kiln.layout.clay.c;
 const CustomElement = kiln.layout.custom.CustomElement;
 
-pub fn verifyTextureSubRectAndBanding(allocator: std.mem.Allocator, renderer: *Renderer) !void {
+pub fn verifyTextureSubRectAndBanding(allocator: std.mem.Allocator, io: std.Io, renderer: *Renderer) !void {
     defer renderer.invalidateGlState();
     try verifySubRect(allocator, renderer);
-    try verifyDarkGradientQuantization(allocator, renderer);
+    try verifyDarkGradientQuantization(allocator, io, renderer);
 }
 
 fn readTexture(tex: textures.TexRef, pixels: []u8) !void {
@@ -31,17 +31,15 @@ fn verifySubRect(allocator: std.mem.Allocator, renderer: *Renderer) !void {
     defer gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, renderer.main_fbo);
 
     var source: [3][4][4]u8 = undefined;
-    for (&source, 0..) |*row, y| {
-        for (row, 0..) |*pixel, x| pixel.* = .{ @intCast(40 * x), @intCast(60 * y), 128, 255 };
-    }
+    for (&source, 0..) |*row, y| for (row, 0..) |*pixel, x| {
+        pixel.* = .{ @intCast(40 * x), @intCast(60 * y), 128, 255 };
+    };
     const opts = textures.UploadOptions{ .nearest = true, .mipmaps = false };
     const crop = try cache.uploadRgbaSubRect("check", 4, 3, .{ .x = 1, .y = 1, .w = 2, .h = 2 }, std.mem.asBytes(&source), opts);
     if (crop.width != 2 or crop.height != 2 or cache.total_vram_bytes != 16) return error.WrongCropSize;
     var cropped: [2][2][4]u8 = undefined;
     try readTexture(crop, std.mem.asBytes(&cropped));
-    for (cropped, 1..) |row, y| {
-        if (!std.mem.eql([4]u8, &row, source[y][1..3])) return error.WrongCropPixels;
-    }
+    for (cropped, 1..) |row, y| if (!std.mem.eql([4]u8, &row, source[y][1..3])) return error.WrongCropPixels;
     for ([_]gl.GLenum{ gl_mod.GL_UNPACK_ROW_LENGTH, gl_mod.GL_UNPACK_SKIP_PIXELS, gl_mod.GL_UNPACK_SKIP_ROWS, gl.GL_UNPACK_ALIGNMENT }, [_]gl.GLint{ 0, 0, 0, 4 }) |param, expected| {
         var value: gl.GLint = -1;
         gl.glGetIntegerv(param, &value);
@@ -80,7 +78,7 @@ fn color(rgb: [3]u8) [4]f32 {
 
 fn drawProduction(renderer: *Renderer) void {
     var elements: [ramps.len]CustomElement = undefined;
-    var commands = [_]clay.Clay_RenderCommand{std.mem.zeroes(clay.Clay_RenderCommand)} ** ramps.len;
+    var commands = std.mem.zeroes([ramps.len]clay.Clay_RenderCommand);
     for (ramps, &elements, &commands, 0..) |ramp, *elem, *cmd, i| {
         elem.* = CustomElement.sdfRect(.{ .fill_top = color(ramp.top), .fill_bottom = color(ramp.bottom) });
         cmd.commandType = clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM;
@@ -116,7 +114,7 @@ const reference_frag = "#version 300 es\nprecision highp float;\n" ++ kiln.gfx.s
 
 const Pixel = [4]u8;
 
-fn verifyDarkGradientQuantization(allocator: std.mem.Allocator, renderer: *Renderer) !void {
+fn verifyDarkGradientQuantization(allocator: std.mem.Allocator, io: std.Io, renderer: *Renderer) !void {
     // The driver supplies a 1280x720 RGBA8 FBO. Draw all paths at identical physical pixels.
     if (renderer.fb_w < width or renderer.fb_h < height) return error.FramebufferTooSmall;
     const hw_dither = gl.glIsEnabled(gl.GL_DITHER) == gl.GL_TRUE;
@@ -153,43 +151,51 @@ fn verifyDarkGradientQuantization(allocator: std.mem.Allocator, renderer: *Rende
         }
         gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, frame.ptr);
     }
-    const out = std.io.getStdOut().writer();
+    var out_buf: [4096]u8 = undefined;
+    var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const out = &out_w.interface;
     try out.print("[kiln-banding] {s} | {s}\n", .{ gl_mod.getString(gl.GL_RENDERER), gl_mod.getString(gl.GL_VERSION) });
     try out.writeAll("ramp channel | max/mean abs(A-B) LSB | staircase RMS A/B/C (LSB) | longest plateau A/B/C (rows) | steps A/B/C\n");
     var passed = true;
     for (ramps, 0..) |ramp, strip| {
-        for (0..3) |ch| {
-            var max_delta: u8 = 0;
-            var delta_sum: u32 = 0;
-            var rows: [3][height - 2 * inset]f64 = undefined;
-            for (inset..height - inset) |y| {
-                var sums = [_]u32{ 0, 0, 0 };
-                for (inset..strip_width - inset) |x| {
-                    const i = y * width + strip * strip_width + x;
+        var max_delta = [_]u8{ 0, 0, 0 };
+        var delta_sum = [_]u32{ 0, 0, 0 };
+        var rows: [3][3][height - 2 * inset]f64 = undefined;
+        for (inset..height - inset) |y| {
+            const row_base = y * width + strip * strip_width;
+            var sums: [3][3]u32 = .{ .{ 0, 0, 0 }, .{ 0, 0, 0 }, .{ 0, 0, 0 } };
+            for (inset..strip_width - inset) |x| {
+                const i = row_base + x;
+                inline for (.{ a[i], b[i], c[i] }, 0..) |px, f| inline for (0..3) |ch| {
+                    sums[f][ch] += px[ch];
+                };
+                inline for (0..3) |ch| {
                     const delta = @max(a[i][ch], b[i][ch]) - @min(a[i][ch], b[i][ch]);
-                    max_delta = @max(delta, max_delta);
-                    delta_sum += delta;
-                    sums[0] += a[i][ch];
-                    sums[1] += b[i][ch];
-                    sums[2] += c[i][ch];
+                    max_delta[ch] = @max(delta, max_delta[ch]);
+                    delta_sum[ch] += delta;
                 }
-                for (sums, &rows) |sum, *row| row[y - inset] = @as(f64, @floatFromInt(sum)) / (strip_width - 2 * inset);
             }
-            const sa = staircase(&rows[0]);
-            const sb = staircase(&rows[1]);
-            const sc = staircase(&rows[2]);
-            const mean = @as(f64, @floatFromInt(delta_sum)) / ((height - 2 * inset) * (strip_width - 2 * inset));
+            for (0..3) |f| inline for (0..3) |ch| {
+                rows[ch][f][y - inset] = @as(f64, @floatFromInt(sums[f][ch])) / (strip_width - 2 * inset);
+            };
+        }
+        for (0..3) |ch| {
+            const sa = staircase(&rows[ch][0]);
+            const sb = staircase(&rows[ch][1]);
+            const sc = staircase(&rows[ch][2]);
+            const mean = @as(f64, @floatFromInt(delta_sum[ch])) / ((height - 2 * inset) * (strip_width - 2 * inset));
             try out.print("{s} {c} | {d}/{d:.4} | {d:.4}/{d:.4}/{d:.4} | {d}/{d}/{d} | {d}/{d}/{d}\n", .{
-                ramp.name, "RGB"[ch], max_delta, mean, sa.rms, sb.rms, sc.rms, sa.longest, sb.longest, sc.longest, sa.steps, sb.steps, sc.steps,
+                ramp.name, "RGB"[ch], max_delta[ch], mean, sa.rms, sb.rms, sc.rms, sa.longest, sb.longest, sc.longest, sa.steps, sb.steps, sc.steps,
             });
             // Readback rows increase from the bottom. Check endpoints too, so an empty or wrong ramp fails.
-            for (&rows) |*row| {
+            for (&rows[ch]) |*row| {
                 if (@abs(row[0] - @as(f64, @floatFromInt(ramp.bottom[ch]))) > 1 or
                     @abs(row[row.len - 1] - @as(f64, @floatFromInt(ramp.top[ch]))) > 1) passed = false;
             }
-            if (max_delta > 1 or sa.rms > sb.rms + 0.05 or sc.rms < 0.15) passed = false;
+            if (max_delta[ch] > 1 or sa.rms > sb.rms + 0.05 or sc.rms < 0.15) passed = false;
         }
     }
+    try out.flush();
     if (!passed) return error.DarkGradientQuantizationMismatch;
 }
 

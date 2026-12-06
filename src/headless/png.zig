@@ -5,21 +5,26 @@ const std = @import("std");
 const gl = @import("../gfx/gl.zig").c;
 const pool = @import("../pool.zig");
 
-/// Reads the full `width x height` RGBA8 framebuffer flipped to top-row-first order.
-pub fn readFramebufferRgba(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
+fn readFramebufferRaw(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
     if (width <= 0 or height <= 0) return error.InvalidSize;
     const uw: usize = @intCast(width);
     const uh: usize = @intCast(height);
-    const total = uw * uh * 4;
-    const raw = try allocator.alloc(u8, total);
-    defer allocator.free(raw);
-    const flipped = try allocator.alloc(u8, total);
-    errdefer allocator.free(flipped);
-
+    const px_count = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
+    const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
+    const raw = try allocator.alloc(u8, byte_count);
     gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
     gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
     gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
+    return raw;
+}
 
+/// Reads the full `width x height` RGBA8 framebuffer flipped to top-row-first order.
+pub fn readFramebufferRgba(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
+    const raw = try readFramebufferRaw(allocator, fbo, width, height);
+    defer allocator.free(raw);
+    const flipped = try allocator.alloc(u8, raw.len);
+    const uw: usize = @intCast(width);
+    const uh: usize = @intCast(height);
     const row_bytes = uw * 4;
     for (0..uh) |y| {
         const sy = uh - 1 - y;
@@ -56,26 +61,28 @@ fn adler32Fast(init: u32, data: []const u8) u32 {
     var a: u32 = init & 0xFFFF;
     var b: u32 = init >> 16;
     var i: usize = 0;
-    const V = @Vector(32, u16);
-    const weights: V = blk: {
-        var w: [32]u16 = undefined;
+    const VU16 = @Vector(32, u16);
+    const VU32 = @Vector(32, u32);
+    const weights: VU32 = blk: {
+        var w: [32]u32 = undefined;
         for (0..32) |k| w[k] = @intCast(32 - k);
         break :blk w;
     };
     while (i + 32 <= data.len) {
         const chunks = @min((data.len - i) / 32, 173);
-        var va: u32 = 0;
-        var vb: u32 = 0;
-        var vs: u32 = 0;
+        var va_vec: VU16 = @splat(0);
+        var vs_vec: VU32 = @splat(0);
         for (0..chunks) |_| {
-            const v: @Vector(32, u8) = data[i..][0..32].*;
-            const w: V = @intCast(v);
-            vs += va;
-            va += @reduce(.Add, w);
-            vb += @reduce(.Add, @as(@Vector(32, u32), w * weights));
+            const v: VU16 = @intCast(@as(V32, data[i..][0..32].*));
+            vs_vec += va_vec;
+            va_vec += v;
             i += 32;
         }
-        b = @intCast((@as(u64, b) + @as(u64, chunks) * 32 * @as(u64, a) + 32 * @as(u64, vs) + vb) % ADLER_BASE);
+        const va_u32: VU32 = va_vec;
+        const va: u64 = @reduce(.Add, va_u32);
+        const vs: u64 = @reduce(.Add, vs_vec);
+        const vb: u64 = @reduce(.Add, va_u32 * weights);
+        b = @intCast((@as(u64, b) + @as(u64, chunks) * 32 * @as(u64, a) + 32 * vs + vb) % ADLER_BASE);
         a = @intCast((@as(u64, a) + va) % ADLER_BASE);
     }
     while (i < data.len) : (i += 1) {
@@ -145,17 +152,11 @@ const BitWriter = struct {
     }
 
     fn alignByte(self: *BitWriter) void {
-        while (self.nbits >= 8) {
+        while (self.nbits > 0) {
             self.buf[self.pos] = @truncate(self.bits);
             self.pos += 1;
             self.bits >>= 8;
-            self.nbits -= 8;
-        }
-        if (self.nbits > 0) {
-            self.buf[self.pos] = @truncate(self.bits);
-            self.pos += 1;
-            self.bits = 0;
-            self.nbits = 0;
+            self.nbits -|= 8;
         }
     }
 };
@@ -215,15 +216,10 @@ fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
         while (next < 2 * m - 1) : (next += 1) {
             var w: u64 = 0;
             inline for (0..2) |_| {
-                if (leaf < m and (inode >= next or weight[leaf] <= weight[inode])) {
-                    w += weight[leaf];
-                    parent[leaf] = @intCast(next);
-                    leaf += 1;
-                } else {
-                    w += weight[inode];
-                    parent[inode] = @intCast(next);
-                    inode += 1;
-                }
+                const idx = if (leaf < m and (inode >= next or weight[leaf] <= weight[inode])) &leaf else &inode;
+                w += weight[idx.*];
+                parent[idx.*] = @intCast(next);
+                idx.* += 1;
             }
             weight[next] = w;
         }
@@ -247,10 +243,10 @@ fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
 }
 
 fn canonical(lens: []const u8, codes: []u16) void {
-    var bl_count = [_]u16{0} ** 16;
+    var bl_count: [16]u16 = @splat(0);
     for (lens) |l| bl_count[l] += 1;
     bl_count[0] = 0;
-    var next_code = [_]u16{0} ** 16;
+    var next_code: [16]u16 = @splat(0);
     var code: u16 = 0;
     for (1..16) |b| {
         code = (code + bl_count[b - 1]) << 1;
@@ -317,11 +313,51 @@ inline fn runLen(buf: []const u8, start: usize, end: usize) usize {
     return i - start;
 }
 
+const MAX_CHUNKS: usize = 512;
+
 const Chunk = struct {
     len: usize = 0,
     adler: u32 = 1,
     ulen: usize = 0,
     crc: u32 = 0,
+};
+
+const PngLayout = struct {
+    width: usize,
+    height: usize,
+    row_bytes: usize,
+    frame_bytes: usize,
+    rpc: usize,
+    num_chunks: usize,
+    stride: usize,
+    arena_bytes: usize,
+
+    fn init(width: i32, height: i32, rgba_len: usize) !PngLayout {
+        if (width <= 0 or height <= 0) return error.InvalidSize;
+        const uw: usize = @intCast(width);
+        const uh: usize = @intCast(height);
+        const row_bytes = std.math.mul(usize, uw, 4) catch return error.InvalidSize;
+        const frame_bytes = std.math.mul(usize, row_bytes, uh) catch return error.InvalidSize;
+        if (rgba_len < frame_bytes) return error.InvalidSize;
+        const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
+        const rpc: usize = @max(base_rpc, (uh + MAX_CHUNKS - 1) / MAX_CHUNKS);
+        const num_chunks = (uh + rpc - 1) / rpc;
+        const frl = std.math.add(usize, row_bytes, 1) catch return error.InvalidSize;
+        const rpc_bytes = std.math.mul(usize, rpc, frl) catch return error.InvalidSize;
+        const twice = std.math.mul(usize, rpc_bytes, 2) catch return error.InvalidSize;
+        const stride = std.math.add(usize, twice, 1024) catch return error.InvalidSize;
+        const arena_bytes = std.math.mul(usize, stride, num_chunks) catch return error.InvalidSize;
+        return .{
+            .width = uw,
+            .height = uh,
+            .row_bytes = row_bytes,
+            .frame_bytes = frame_bytes,
+            .rpc = rpc,
+            .num_chunks = num_chunks,
+            .stride = stride,
+            .arena_bytes = arena_bytes,
+        };
+    }
 };
 
 const EncodeJob = struct {
@@ -336,29 +372,84 @@ const EncodeJob = struct {
     out: []u8,
     stride: usize,
     oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn init(layout: PngLayout, rgba: []const u8, bottom_up: bool, chunks: []Chunk, out: []u8) EncodeJob {
+        return .{
+            .rgba = rgba,
+            .row_bytes = layout.row_bytes,
+            .height = layout.height,
+            .bottom_up = bottom_up,
+            .rows_per_chunk = layout.rpc,
+            .num_chunks = layout.num_chunks,
+            .chunks = chunks,
+            .out = out,
+            .stride = layout.stride,
+        };
+    }
 };
+
+fn ensureScratch(alloc: std.mem.Allocator, buf: *[]u8, need: usize) ![]u8 {
+    if (buf.len < need) {
+        if (buf.len != 0) {
+            alloc.free(buf.*);
+            buf.* = &.{};
+        }
+        buf.* = try alloc.alloc(u8, need);
+    }
+    return buf.*;
+}
 
 threadlocal var tl_filt: []u8 = &.{};
 
-fn chunkWorker(job: *EncodeJob) void {
-    const frl = job.row_bytes + 1;
-    const need = job.rows_per_chunk * frl + job.row_bytes + 96;
-    if (tl_filt.len < need) {
-        if (tl_filt.len != 0) {
-            std.heap.c_allocator.free(tl_filt);
-            tl_filt = &.{};
-        }
-        tl_filt = std.heap.c_allocator.alloc(u8, need) catch {
-            job.oom.store(true, .release);
-            return;
-        };
+fn ensureTlFilt(job: *EncodeJob) bool {
+    const need = job.rows_per_chunk * (job.row_bytes + 1) + job.row_bytes + 96;
+    _ = ensureScratch(std.heap.c_allocator, &tl_filt, need) catch {
+        job.oom.store(true, .release);
+        return false;
+    };
+    return true;
+}
+
+fn runChunks(num_chunks: usize, ctx: anytype, oom: *std.atomic.Value(bool), comptime worker: fn (@TypeOf(ctx)) void) !void {
+    if (num_chunks > 1) {
+        pool.dispatch(num_chunks - 1, ctx, worker);
+    } else {
+        worker(ctx);
     }
+    if (oom.load(.acquire)) return error.OutOfMemory;
+}
+
+fn chunkWorker(job: *EncodeJob) void {
+    if (!ensureTlFilt(job)) return;
     while (true) {
         const c = job.next.fetchAdd(1, .monotonic);
         if (c >= job.num_chunks) break;
         const y0 = c * job.rows_per_chunk;
         const y1 = @min(job.height, y0 + job.rows_per_chunk);
         encodeChunk(job, c, y0, y1, c == 0, c == job.num_chunks - 1);
+    }
+}
+
+inline fn visitRle(filt: []const u8, n: usize, visitor: anytype) void {
+    var i: usize = 0;
+    while (i < n) {
+        const b = filt[i];
+        visitor.lit(b, 1);
+        i += 1;
+        if (i < n and filt[i] == b) {
+            var run = runLen(filt, i, n);
+            if (run >= 3) {
+                i += run;
+                const full = run / 258;
+                if (full > 0) visitor.match(258, full);
+                run %= 258;
+                if (run >= 3) {
+                    visitor.match(run, 1);
+                } else if (run > 0) {
+                    visitor.lit(b, run);
+                }
+            }
+        }
     }
 }
 
@@ -394,27 +485,17 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
     ch.ulen = n;
     ch.adler = adler32Fast(1, filt[0..n]);
 
-    var lit_counts = [_]u32{0} ** 286;
-    {
-        var i: usize = 0;
-        while (i < n) {
-            lit_counts[filt[i]] += 1;
-            i += 1;
-            if (i < n and filt[i] == filt[i - 1]) {
-                var run = runLen(filt, i, n);
-                if (run >= 3) {
-                    i += run;
-                    lit_counts[285] += @intCast(run / 258);
-                    run %= 258;
-                    if (run >= 3) {
-                        lit_counts[257 + @as(usize, LEN_SYM[run])] += 1;
-                    } else if (run > 0) {
-                        lit_counts[filt[i - 1]] += @intCast(run);
-                    }
-                }
-            }
+    var lit_counts: [286]u32 = @splat(0);
+    const Counter = struct {
+        c: *[286]u32,
+        inline fn lit(s: @This(), b: u8, rep: usize) void {
+            s.c[b] += @intCast(rep);
         }
-    }
+        inline fn match(s: @This(), len: usize, rep: usize) void {
+            s.c[257 + @as(usize, LEN_SYM[len])] += @intCast(rep);
+        }
+    };
+    visitRle(filt, n, Counter{ .c = &lit_counts });
     lit_counts[256] = 1;
     var lens: [286]u8 = undefined;
     buildLengths(&lit_counts, &lens, 15);
@@ -440,40 +521,33 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
     for (lens) |l| bw.put(bitrev(l, 4), 4);
     bw.put(bitrev(1, 4), 4); // single distance code length = 1
 
-    var lit_code: [256]u32 = undefined;
-    var lit_len: [256]u6 = undefined;
+    const EmitCtx = struct {
+        bw: *BitWriter,
+        lit_code: [256]u32 = undefined,
+        lit_len: [256]u6 = undefined,
+        m_code: [259]u32 = undefined,
+        m_len: [259]u6 = undefined,
+        inline fn lit(s: *@This(), b: u8, rep: usize) void {
+            for (0..rep) |_| s.bw.put(s.lit_code[b], s.lit_len[b]);
+        }
+        inline fn match(s: *@This(), len: usize, rep: usize) void {
+            for (0..rep) |_| s.bw.put(s.m_code[len], s.m_len[len]);
+        }
+    };
+    var emit = EmitCtx{ .bw = &bw };
     for (0..256) |sy| {
-        lit_code[sy] = codes[sy];
-        lit_len[sy] = @intCast(lens[sy]);
+        emit.lit_code[sy] = codes[sy];
+        emit.lit_len[sy] = @intCast(lens[sy]);
     }
-    var m_code: [259]u32 = undefined;
-    var m_len: [259]u6 = undefined;
     for (3..259) |l| {
         const sy = LEN_SYM[l];
         const sym = 257 + @as(usize, sy);
         const extra: u32 = @intCast(l - LEN_BASE[sy]);
-        m_code[l] = @as(u32, codes[sym]) | (extra << @intCast(lens[sym]));
-        m_len[l] = @intCast(@as(u32, lens[sym]) + LEN_EXTRA[sy] + 1);
+        emit.m_code[l] = @as(u32, codes[sym]) | (extra << @intCast(lens[sym]));
+        emit.m_len[l] = @intCast(@as(u32, lens[sym]) + LEN_EXTRA[sy] + 1);
     }
 
-    var i: usize = 0;
-    while (i < n) {
-        const b = filt[i];
-        bw.put(lit_code[b], lit_len[b]);
-        i += 1;
-        if (i < n and filt[i] == b) {
-            var run = runLen(filt, i, n);
-            if (run >= 3) {
-                i += run;
-                while (run >= 258) : (run -= 258) bw.put(m_code[258], m_len[258]);
-                if (run >= 3) {
-                    bw.put(m_code[run], m_len[run]);
-                } else {
-                    for (0..run) |_| bw.put(lit_code[b], lit_len[b]);
-                }
-            }
-        }
-    }
+    visitRle(filt, n, &emit);
     bw.put(codes[256], @intCast(lens[256]));
     if (!is_last) {
         // Sync flush: empty stored block for byte-aligned chunk concatenation
@@ -490,102 +564,76 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
     }
 }
 
-fn appendPngChunk(out: *std.ArrayList(u8), chunk_type: *const [4]u8, payload: []const u8, precomputed_crc: ?u32) !void {
+fn appendPngChunk(out: *std.ArrayList(u8), chunk_type: *const [4]u8, payload: []const u8, precomputed_crc: ?u32) void {
     var len_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &len_be, @intCast(payload.len), .big);
-    try out.appendSlice(&len_be);
-    try out.appendSlice(chunk_type);
-    try out.appendSlice(payload);
+    out.appendSliceAssumeCapacity(&len_be);
+    out.appendSliceAssumeCapacity(chunk_type);
+    out.appendSliceAssumeCapacity(payload);
     const crc_val = precomputed_crc orelse crc32Slice8(crc32Slice8(0, chunk_type), payload);
     var crc_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_be, crc_val, .big);
-    try out.appendSlice(&crc_be);
+    out.appendSliceAssumeCapacity(&crc_be);
 }
 
-var g_arena_mu: std.Thread.Mutex = .{};
+var g_arena_mu: std.Io.Mutex = .init;
 var g_out_arena: []u8 = &.{};
 
+fn combineChunkAdlers(chunks: []const Chunk) u32 {
+    var combined = chunks[0].adler;
+    for (chunks[1..]) |ch| {
+        combined = adler32Combine(combined, ch.adler, ch.ulen);
+    }
+    return combined;
+}
+
+fn finishPng(
+    allocator: std.mem.Allocator,
+    layout: PngLayout,
+    chunks: []const Chunk,
+    arena: ?[]const u8,
+    cache: ?[]const PngStreamEncoder.CachedChunk,
+    tail_idat: ?[]const u8,
+) ![]u8 {
+    var total_bytes: usize = 8 + 25 + 12 + if (tail_idat) |t| 12 + t.len else 0;
+    for (chunks) |ch| total_bytes += 12 + ch.len;
+
+    var out: std.ArrayList(u8) = try .initCapacity(allocator, total_bytes);
+    out.appendSliceAssumeCapacity("\x89PNG\r\n\x1a\n");
+    var ihdr: [13]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0 };
+    std.mem.writeInt(u32, ihdr[0..4], @intCast(layout.width), .big);
+    std.mem.writeInt(u32, ihdr[4..8], @intCast(layout.height), .big);
+    appendPngChunk(&out, "IHDR", &ihdr, null);
+    for (chunks, 0..) |ch, c| {
+        const payload = if (arena) |a| a[c * layout.stride ..][0..ch.len] else cache.?[c].bytes[0..cache.?[c].meta.len];
+        appendPngChunk(&out, "IDAT", payload, ch.crc);
+    }
+    if (tail_idat) |t| appendPngChunk(&out, "IDAT", t, null);
+    appendPngChunk(&out, "IEND", &.{}, null);
+    std.debug.assert(out.items.len == total_bytes);
+    return out.toOwnedSliceAssert();
+}
+
 fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
-    if (width <= 0 or height <= 0) return error.InvalidSize;
-    const uw: usize = @intCast(width);
-    const uh: usize = @intCast(height);
-    const row_bytes = uw * 4;
-    if (rgba.len < row_bytes * uh) return error.InvalidSize;
+    const layout = try PngLayout.init(width, height, rgba.len);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    g_arena_mu.lockUncancelable(io);
+    defer g_arena_mu.unlock(io);
 
-    const max_chunks: usize = 512;
-    const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
-    const rpc: usize = @max(base_rpc, (uh + max_chunks - 1) / max_chunks);
-    const num_chunks = (uh + rpc - 1) / rpc;
-    const stride = rpc * (row_bytes + 1) * 2 + 1024;
-    const arena_need = stride * num_chunks;
-
-    g_arena_mu.lock();
-    defer g_arena_mu.unlock();
-
-    if (g_out_arena.len < arena_need) {
-        if (g_out_arena.len != 0) {
-            std.heap.page_allocator.free(g_out_arena);
-            g_out_arena = &.{};
-        }
-        g_out_arena = try std.heap.page_allocator.alloc(u8, arena_need);
-    }
-
-    var chunks_buf: [max_chunks]Chunk = undefined;
-    const chunks = chunks_buf[0..num_chunks];
-    var job = EncodeJob{
-        .rgba = rgba,
-        .row_bytes = row_bytes,
-        .height = uh,
-        .bottom_up = bottom_up,
-        .rows_per_chunk = rpc,
-        .num_chunks = num_chunks,
-        .chunks = chunks,
-        .out = g_out_arena,
-        .stride = stride,
-    };
-
-    if (num_chunks > 1) {
-        pool.dispatch(num_chunks - 1, &job, chunkWorker);
-    } else {
-        chunkWorker(&job);
-    }
-    if (job.oom.load(.acquire)) return error.OutOfMemory;
-
-    var combined_adler = chunks[0].adler;
-    for (1..num_chunks) |c| {
-        combined_adler = adler32Combine(combined_adler, chunks[c].adler, chunks[c].ulen);
-    }
+    const arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
+    var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
+    const chunks = chunks_buf[0..layout.num_chunks];
+    var job = EncodeJob.init(layout, rgba, bottom_up, chunks, arena);
+    try runChunks(layout.num_chunks, &job, &job.oom, chunkWorker);
 
     // Append 4-byte combined Adler-32 footer to the final chunk's IDAT payload
-    const last = &chunks[num_chunks - 1];
-    const last_buf = g_out_arena[(num_chunks - 1) * stride ..];
-    std.mem.writeInt(u32, last_buf[last.len..][0..4], combined_adler, .big);
+    const last = &chunks[layout.num_chunks - 1];
+    const last_buf = arena[(layout.num_chunks - 1) * layout.stride ..];
+    std.mem.writeInt(u32, last_buf[last.len..][0..4], combineChunkAdlers(chunks), .big);
     last.len += 4;
     last.crc = crc32Slice8(crc32Slice8(0, "IDAT"), last_buf[0..last.len]);
 
-    var total_bytes: usize = 8 + 25 + 12;
-    for (chunks) |ch| total_bytes += 12 + ch.len;
-
-    var out = try std.ArrayList(u8).initCapacity(allocator, total_bytes);
-    errdefer out.deinit();
-    try out.appendSlice("\x89PNG\r\n\x1a\n");
-
-    var ihdr: [13]u8 = undefined;
-    std.mem.writeInt(u32, ihdr[0..4], @intCast(uw), .big);
-    std.mem.writeInt(u32, ihdr[4..8], @intCast(uh), .big);
-    ihdr[8] = 8; // 8-bit depth
-    ihdr[9] = 6; // RGBA
-    ihdr[10] = 0; // Deflate
-    ihdr[11] = 0; // Adaptive filtering
-    ihdr[12] = 0; // Non-interlaced
-    try appendPngChunk(&out, "IHDR", &ihdr, null);
-
-    for (0..num_chunks) |c| {
-        const payload = g_out_arena[c * stride ..][0..chunks[c].len];
-        try appendPngChunk(&out, "IDAT", payload, chunks[c].crc);
-    }
-    try appendPngChunk(&out, "IEND", &.{}, null);
-    return out.toOwnedSlice();
+    return finishPng(allocator, layout, chunks, arena, null, null);
 }
 
 /// Encodes top-down RGBA8 pixels into a standard PNG byte slice.
@@ -602,14 +650,9 @@ pub fn encodePngBottomUp(allocator: std.mem.Allocator, width: i32, height: i32, 
 /// across frames. Unchanged 16-row bands skip filtering, RLE, Huffman coding, and CRC-32 completely
 /// (100% collision-free via exact row comparison against the previous frame).
 pub const PngStreamEncoder = struct {
-    const MAX_CHUNKS: usize = 512;
-
     const CachedChunk = struct {
         bytes: []u8 = &.{},
-        len: usize = 0,
-        ulen: usize = 0,
-        adler: u32 = 1,
-        crc: u32 = 0,
+        meta: Chunk = .{},
     };
 
     allocator: std.mem.Allocator,
@@ -652,6 +695,12 @@ pub const PngStreamEncoder = struct {
         dirty: []bool,
     };
 
+    fn rowByteRange(y0: usize, y1: usize, row_bytes: usize, height: usize, bottom_up: bool) [2]usize {
+        const lo = if (bottom_up) height - y1 else y0;
+        const hi = if (bottom_up) height - y0 else y1;
+        return .{ lo * row_bytes, hi * row_bytes };
+    }
+
     fn chunkRowsEqual(
         cur: []const u8,
         prev: []const u8,
@@ -662,32 +711,13 @@ pub const PngStreamEncoder = struct {
         bottom_up: bool,
     ) bool {
         // Include boundary row (y0 - 1) because adaptive Up filter on row y0 reads row y0 - 1.
-        const check_start = if (y0 > 0) y0 - 1 else 0;
-        if (!bottom_up) {
-            const a = check_start * row_bytes;
-            const b = y1 * row_bytes;
-            return std.mem.eql(u8, cur[a..b], prev[a..b]);
-        }
-        // Bottom-up rows y in [check_start..y1) map contiguously to [height - y1 .. height - check_start).
-        const a = (height - y1) * row_bytes;
-        const b = (height - check_start) * row_bytes;
-        return std.mem.eql(u8, cur[a..b], prev[a..b]);
+        const r = rowByteRange(y0 -| 1, y1, row_bytes, height, bottom_up);
+        return std.mem.eql(u8, cur[r[0]..r[1]], prev[r[0]..r[1]]);
     }
 
     fn streamWorker(sjob: *StreamJob) void {
         const job = &sjob.base;
-        const frl = job.row_bytes + 1;
-        const need = job.rows_per_chunk * frl + job.row_bytes + 96;
-        if (tl_filt.len < need) {
-            if (tl_filt.len != 0) {
-                std.heap.c_allocator.free(tl_filt);
-                tl_filt = &.{};
-            }
-            tl_filt = std.heap.c_allocator.alloc(u8, need) catch {
-                job.oom.store(true, .release);
-                return;
-            };
-        }
+        if (!ensureTlFilt(job)) return;
         while (true) {
             const c = job.next.fetchAdd(1, .monotonic);
             if (c >= job.num_chunks) break;
@@ -695,12 +725,7 @@ pub const PngStreamEncoder = struct {
             const y1 = @min(job.height, y0 + job.rows_per_chunk);
             if (sjob.has_prev and chunkRowsEqual(job.rgba, sjob.prev_rgba, job.row_bytes, job.height, y0, y1, job.bottom_up)) {
                 sjob.dirty[c] = false;
-                job.chunks[c] = .{
-                    .len = sjob.cache[c].len,
-                    .ulen = sjob.cache[c].ulen,
-                    .adler = sjob.cache[c].adler,
-                    .crc = sjob.cache[c].crc,
-                };
+                job.chunks[c] = sjob.cache[c].meta;
             } else {
                 sjob.dirty[c] = true;
                 encodeChunk(job, c, y0, y1, c == 0, false);
@@ -717,84 +742,49 @@ pub const PngStreamEncoder = struct {
     }
 
     fn encodeInternal(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
-        if (width <= 0 or height <= 0) return error.InvalidSize;
-        const uw: usize = @intCast(width);
-        const uh: usize = @intCast(height);
-        const row_bytes = uw * 4;
-        const frame_bytes = row_bytes * uh;
-        if (rgba.len < frame_bytes) return error.InvalidSize;
-
-        const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
-        const rpc: usize = @max(base_rpc, (uh + MAX_CHUNKS - 1) / MAX_CHUNKS);
-        const num_chunks = (uh + rpc - 1) / rpc;
-
-        if (self.width != uw or self.height != uh or self.bottom_up != bottom_up or self.num_chunks != num_chunks) {
+        const layout = try PngLayout.init(width, height, rgba.len);
+        if (self.width != layout.width or self.height != layout.height or self.bottom_up != bottom_up or self.num_chunks != layout.num_chunks) {
             self.clearCache();
-            const new_prev = try self.allocator.alloc(u8, frame_bytes);
+            const new_prev = try self.allocator.alloc(u8, layout.frame_bytes);
             errdefer self.allocator.free(new_prev);
-            const new_cache = try self.allocator.alloc(CachedChunk, num_chunks);
-            for (new_cache) |*ch| ch.* = .{};
+            const new_cache = try self.allocator.alloc(CachedChunk, layout.num_chunks);
+            @memset(new_cache, .{});
             self.prev_rgba = new_prev;
             self.cache = new_cache;
-            self.width = uw;
-            self.height = uh;
-            self.rpc = rpc;
-            self.num_chunks = num_chunks;
+            self.width = layout.width;
+            self.height = layout.height;
+            self.rpc = layout.rpc;
+            self.num_chunks = layout.num_chunks;
             self.bottom_up = bottom_up;
             self.has_prev = false;
         }
 
-        const stride = rpc * (row_bytes + 1) * 2 + 1024;
-        const arena_need = stride * num_chunks;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        g_arena_mu.lockUncancelable(io);
+        defer g_arena_mu.unlock(io);
 
-        g_arena_mu.lock();
-        defer g_arena_mu.unlock();
-
-        if (g_out_arena.len < arena_need) {
-            if (g_out_arena.len != 0) {
-                std.heap.page_allocator.free(g_out_arena);
-                g_out_arena = &.{};
-            }
-            g_out_arena = try std.heap.page_allocator.alloc(u8, arena_need);
-        }
-
+        const arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
         var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
         var dirty_buf: [MAX_CHUNKS]bool = undefined;
-        const chunks = chunks_buf[0..num_chunks];
-        const dirty = dirty_buf[0..num_chunks];
+        const chunks = chunks_buf[0..layout.num_chunks];
+        const dirty = dirty_buf[0..layout.num_chunks];
 
         var sjob = StreamJob{
-            .base = .{
-                .rgba = rgba,
-                .row_bytes = row_bytes,
-                .height = uh,
-                .bottom_up = bottom_up,
-                .rows_per_chunk = rpc,
-                .num_chunks = num_chunks,
-                .chunks = chunks,
-                .out = g_out_arena,
-                .stride = stride,
-            },
+            .base = EncodeJob.init(layout, rgba, bottom_up, chunks, arena),
             .prev_rgba = self.prev_rgba,
             .has_prev = self.has_prev,
             .cache = self.cache,
             .dirty = dirty,
         };
-
-        if (num_chunks > 1) {
-            pool.dispatch(num_chunks - 1, &sjob, streamWorker);
-        } else {
-            streamWorker(&sjob);
-        }
-        if (sjob.base.oom.load(.acquire)) return error.OutOfMemory;
+        try runChunks(layout.num_chunks, &sjob, &sjob.base.oom, streamWorker);
 
         // Update cached chunk payloads & prev_rgba ONLY for dirty chunks (race-free after worker barrier).
         // Allocate replacement buffers before freeing old ones and invalidate `has_prev` on any OOM
         // so recoverable allocation failures can never leave stale metadata paired with an empty slice.
         errdefer self.has_prev = false;
-        for (0..num_chunks) |c| {
+        for (0..layout.num_chunks) |c| {
             if (!dirty[c]) continue;
-            const src_payload = g_out_arena[c * stride ..][0..chunks[c].len];
+            const src_payload = arena[c * layout.stride ..][0..chunks[c].len];
             var entry = &self.cache[c];
             if (entry.bytes.len < src_payload.len) {
                 const fresh = try self.allocator.alloc(u8, src_payload.len);
@@ -802,84 +792,43 @@ pub const PngStreamEncoder = struct {
                 entry.bytes = fresh;
             }
             @memcpy(entry.bytes[0..src_payload.len], src_payload);
-            entry.len = chunks[c].len;
-            entry.ulen = chunks[c].ulen;
-            entry.adler = chunks[c].adler;
-            entry.crc = chunks[c].crc;
+            entry.meta = chunks[c];
 
-            const y0 = c * rpc;
-            const y1 = @min(uh, y0 + rpc);
-            if (!bottom_up) {
-                const a = y0 * row_bytes;
-                const b = y1 * row_bytes;
-                @memcpy(self.prev_rgba[a..b], rgba[a..b]);
-            } else {
-                const a = (uh - y1) * row_bytes;
-                const b = (uh - y0) * row_bytes;
-                @memcpy(self.prev_rgba[a..b], rgba[a..b]);
-            }
+            const y0 = c * layout.rpc;
+            const y1 = @min(layout.height, y0 + layout.rpc);
+            const r = rowByteRange(y0, y1, layout.row_bytes, layout.height, bottom_up);
+            @memcpy(self.prev_rgba[r[0]..r[1]], rgba[r[0]..r[1]]);
         }
         self.has_prev = true;
 
-        var combined_adler = chunks[0].adler;
-        for (1..num_chunks) |c| {
-            combined_adler = adler32Combine(combined_adler, chunks[c].adler, chunks[c].ulen);
-        }
-
         // Closing 9-byte IDAT: empty final stored deflate block (BFINAL=1, BTYPE=00) + 4-byte Adler-32.
         var tail_idat: [9]u8 = .{ 0x01, 0x00, 0x00, 0xFF, 0xFF, 0, 0, 0, 0 };
-        std.mem.writeInt(u32, tail_idat[5..9], combined_adler, .big);
-
-        var total_bytes: usize = 8 + 25 + 12 + (12 + tail_idat.len);
-        for (chunks) |ch| total_bytes += 12 + ch.len;
-
-        var out = try std.ArrayList(u8).initCapacity(allocator, total_bytes);
-        errdefer out.deinit();
-        try out.appendSlice("\x89PNG\r\n\x1a\n");
-
-        var ihdr: [13]u8 = undefined;
-        std.mem.writeInt(u32, ihdr[0..4], @intCast(uw), .big);
-        std.mem.writeInt(u32, ihdr[4..8], @intCast(uh), .big);
-        ihdr[8] = 8;
-        ihdr[9] = 6;
-        ihdr[10] = 0;
-        ihdr[11] = 0;
-        ihdr[12] = 0;
-        try appendPngChunk(&out, "IHDR", &ihdr, null);
-
-        for (0..num_chunks) |c| {
-            try appendPngChunk(&out, "IDAT", self.cache[c].bytes[0..self.cache[c].len], self.cache[c].crc);
-        }
-        try appendPngChunk(&out, "IDAT", &tail_idat, null);
-        try appendPngChunk(&out, "IEND", &.{}, null);
-        return out.toOwnedSlice();
+        std.mem.writeInt(u32, tail_idat[5..9], combineChunkAdlers(chunks), .big);
+        return finishPng(allocator, layout, chunks, null, self.cache, &tail_idat);
     }
 };
 
-fn ensureParentDir(out_path: []const u8) void {
-    if (std.fs.path.dirname(out_path)) |dir| {
-        if (dir.len > 0) {
-            if (std.fs.path.isAbsolute(dir)) {
-                var root = std.fs.openDirAbsolute("/", .{}) catch null;
-                if (root) |*r| {
-                    defer r.close();
-                    r.makePath(std.mem.trimLeft(u8, dir, "/")) catch {};
-                }
-            } else {
-                std.fs.cwd().makePath(dir) catch {};
-            }
-        }
+fn ensureParentDir(io: std.Io, out_path: []const u8) void {
+    const dir = std.Io.Dir.path.dirname(out_path) orelse return;
+    if (dir.len == 0) return;
+    if (std.Io.Dir.path.isAbsolute(dir)) {
+        var root = std.Io.Dir.openDirAbsolute(io, "/", .{}) catch return;
+        defer root.close(io);
+        root.createDirPath(io, std.mem.trimStart(u8, dir, "/")) catch {};
+    } else {
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
 }
 
 fn writeBytesToFile(out_path: []const u8, bytes: []const u8) !void {
-    ensureParentDir(out_path);
-    const file = if (std.fs.path.isAbsolute(out_path))
-        try std.fs.createFileAbsolute(out_path, .{ .truncate = true })
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ensureParentDir(io, out_path);
+    const file = if (std.Io.Dir.path.isAbsolute(out_path))
+        try std.Io.Dir.createFileAbsolute(io, out_path, .{ .truncate = true })
     else
-        try std.fs.cwd().createFile(out_path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(bytes);
+        try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
 }
 
 pub fn writePng(allocator: std.mem.Allocator, out_path: []const u8, width: i32, height: i32, rgba_top_down: []const u8) !void {
@@ -905,30 +854,31 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
 }
 
 /// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.
-/// Walks every parent component one segment at a time with `no_follow = true` (`O_NOFOLLOW`),
+/// Walks every parent component one segment at a time with `follow_symlinks = false` (`O_NOFOLLOW`),
 /// then writes an exclusively created sibling temp file (`O_CREAT | O_EXCL`) and atomically renames it.
-pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: []const u8) !void {
+pub fn writeBytesAtomicInDir(base_dir: std.Io.Dir, rel_path: []const u8, bytes: []const u8) !void {
     try validateSafeRelativePath(rel_path);
-    const parent_rel = std.fs.path.dirname(rel_path);
-    const basename = std.fs.path.basename(rel_path);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const parent_rel = std.Io.Dir.path.dirname(rel_path);
+    const basename = std.Io.Dir.path.basename(rel_path);
 
-    var cur_dir: std.fs.Dir = base_dir;
+    var cur_dir: std.Io.Dir = base_dir;
     var owns_cur = false;
-    defer if (owns_cur) cur_dir.close();
+    defer if (owns_cur) cur_dir.close(io);
 
     if (parent_rel) |sub| {
         if (sub.len > 0) {
             var seg_it = std.mem.splitScalar(u8, sub, '/');
             while (seg_it.next()) |seg| {
-                cur_dir.makeDir(seg) catch |err| switch (err) {
+                cur_dir.createDir(io, seg, .default_dir) catch |err| switch (err) {
                     error.PathAlreadyExists => {},
                     else => return err,
                 };
-                const next_dir = cur_dir.openDir(seg, .{ .no_follow = true }) catch |err| switch (err) {
+                const next_dir = cur_dir.openDir(io, seg, .{ .follow_symlinks = false }) catch |err| switch (err) {
                     error.SymLinkLoop, error.NotDir => return error.UnsafeOutputPath,
                     else => return err,
                 };
-                if (owns_cur) cur_dir.close();
+                if (owns_cur) cur_dir.close(io);
                 cur_dir = next_dir;
                 owns_cur = true;
             }
@@ -937,32 +887,26 @@ pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: 
 
     var tmp_buf: [640]u8 = undefined;
     const tid = std.Thread.getCurrentId();
-    const ns: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
+    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds)));
     const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ basename, tid, ns }) catch return error.UnsafeOutputPath;
 
-    const file = try cur_dir.createFile(tmp_name, .{ .exclusive = true });
-    errdefer cur_dir.deleteFile(tmp_name) catch {};
+    const file = try cur_dir.createFile(io, tmp_name, .{ .exclusive = true });
+    errdefer cur_dir.deleteFile(io, tmp_name) catch {};
     {
-        defer file.close();
-        try file.writeAll(bytes);
+        defer file.close(io);
+        try file.writeStreamingAll(io, bytes);
     }
-    try cur_dir.rename(tmp_name, basename);
+    try cur_dir.rename(tmp_name, cur_dir, basename, io);
+}
+
+fn captureFramebufferPngBytes(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
+    const raw = try readFramebufferRaw(allocator, fbo, width, height);
+    defer allocator.free(raw);
+    return encodePngBottomUp(allocator, width, height, raw);
 }
 
 pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, out_path: []const u8) !void {
-    if (width <= 0 or height <= 0) return error.InvalidSize;
-    const uw: usize = @intCast(width);
-    const uh: usize = @intCast(height);
-    const px_count = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
-    const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
-    const raw = try allocator.alloc(u8, byte_count);
-    defer allocator.free(raw);
-
-    gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
-    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
-    gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
-
-    const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
+    const png_bytes = try captureFramebufferPngBytes(allocator, fbo, width, height);
     defer allocator.free(png_bytes);
     try writeBytesToFile(out_path, png_bytes);
 }
@@ -973,23 +917,11 @@ pub fn captureFramebufferPngInDir(
     fbo: gl.GLuint,
     width: i32,
     height: i32,
-    base_dir: std.fs.Dir,
+    base_dir: std.Io.Dir,
     rel_path: []const u8,
 ) !void {
     try validateSafeRelativePath(rel_path);
-    if (width <= 0 or height <= 0) return error.InvalidSize;
-    const uw: usize = @intCast(width);
-    const uh: usize = @intCast(height);
-    const px_count = std.math.mul(usize, uw, uh) catch return error.InvalidSize;
-    const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
-    const raw = try allocator.alloc(u8, byte_count);
-    defer allocator.free(raw);
-
-    gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
-    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
-    gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
-
-    const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
+    const png_bytes = try captureFramebufferPngBytes(allocator, fbo, width, height);
     defer allocator.free(png_bytes);
     try writeBytesAtomicInDir(base_dir, rel_path, png_bytes);
 }
@@ -1000,15 +932,10 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
     const h: usize = 256; // triggers 16-row chunking (512*256 = 131,072)
     const rgba = try allocator.alloc(u8, w * h * 4);
     defer allocator.free(rgba);
-    for (0..h) |y| {
-        for (0..w) |x| {
-            const i = (y * w + x) * 4;
-            rgba[i + 0] = @intCast((x * 3 + y) & 0xFF);
-            rgba[i + 1] = @intCast((y * 5) & 0xFF);
-            rgba[i + 2] = @intCast((x ^ y) & 0xFF);
-            rgba[i + 3] = 255;
-        }
-    }
+    for (0..h) |y| for (0..w) |x| {
+        const i = (y * w + x) * 4;
+        rgba[i..][0..4].* = .{ @intCast((x * 3 + y) & 0xFF), @intCast((y * 5) & 0xFF), @intCast((x ^ y) & 0xFF), 255 };
+    };
 
     var stream = PngStreamEncoder.init(allocator);
     defer stream.deinit();
@@ -1021,8 +948,8 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
     defer allocator.free(f1);
 
     // Inflate all IDAT chunks from f1 and verify valid zlib stream + exact raw length.
-    var idat = std.ArrayList(u8).init(allocator);
-    defer idat.deinit();
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(allocator);
     var pos: usize = 8;
     while (pos + 12 <= f1.len) {
         const clen = std.mem.readInt(u32, f1[pos..][0..4], .big);
@@ -1030,14 +957,15 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
         const payload = f1[pos + 8 ..][0..clen];
         const expected_crc = std.mem.readInt(u32, f1[pos + 8 + clen ..][0..4], .big);
         try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), expected_crc);
-        if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(payload);
+        if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(allocator, payload);
         pos += 12 + clen;
     }
-    var fbs = std.io.fixedBufferStream(idat.items);
-    var inflated = std.ArrayList(u8).init(allocator);
+    var in_r: std.Io.Reader = .fixed(idat.items);
+    var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
+    var inflated: std.Io.Writer.Allocating = .init(allocator);
     defer inflated.deinit();
-    try std.compress.zlib.decompress(fbs.reader(), inflated.writer());
-    try std.testing.expectEqual(h * (w * 4 + 1), inflated.items.len);
+    _ = try decomp.reader.streamRemaining(&inflated.writer);
+    try std.testing.expectEqual(h * (w * 4 + 1), inflated.written().len);
 }
 
 test "PngStreamEncoder recovers cleanly from mid-stream OOM without stale slice corruption" {
@@ -1087,18 +1015,19 @@ test "PngStreamEncoder recovers cleanly from mid-stream OOM without stale slice 
 }
 
 test "writeBytesAtomicInDir blocks intermediate symlink directory escapes" {
+    const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.makeDir("outside");
-    try tmp.dir.makeDir("jail");
-    var jail = try tmp.dir.openDir("jail", .{});
-    defer jail.close();
-    try jail.symLink("../outside", "sub", .{ .is_directory = true });
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.createDir(io, "jail", .default_dir);
+    var jail = try tmp.dir.openDir(io, "jail", .{});
+    defer jail.close(io);
+    try jail.symLink(io, "../outside", "sub", .{ .is_directory = true });
 
     try std.testing.expectError(error.UnsafeOutputPath, writeBytesAtomicInDir(jail, "sub/escaped.png", "PNG"));
     // Verify normal nested write inside jail succeeds.
     try writeBytesAtomicInDir(jail, "nested/ok.png", "PNG");
-    const got = try jail.readFileAlloc(std.testing.allocator, "nested/ok.png", 64);
+    const got = try jail.readFileAlloc(io, "nested/ok.png", std.testing.allocator, .limited(64));
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings("PNG", got);
 }
@@ -1106,11 +1035,7 @@ test "writeBytesAtomicInDir blocks intermediate symlink directory escapes" {
 test "validateSafeRelativePath rejects absolute, traversal, and backslash paths" {
     try validateSafeRelativePath("verify_720p.png");
     try validateSafeRelativePath("zig-out/verify_4k.png");
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath(""));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("/etc/passwd"));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("../escape.png"));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("sub/../escape.png"));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("sub\\file.png"));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("a//b.png"));
-    try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath("bad\x00.png"));
+    inline for (.{ "", "/etc/passwd", "../escape.png", "sub/../escape.png", "sub\\file.png", "a//b.png", "bad\x00.png" }) |bad| {
+        try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath(bad));
+    }
 }

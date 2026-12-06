@@ -21,7 +21,7 @@ pub const std_options: std.Options = .{ .logFn = androidLog };
 
 fn androidLog(
     comptime level: std.log.Level,
-    comptime scope: @Type(.enum_literal),
+    comptime scope: @EnumLiteral(),
     comptime format: []const u8,
     args: anytype,
 ) void {

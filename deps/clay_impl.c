@@ -75,3 +75,38 @@ int32_t kiln_clay_element_count(void) {
     Clay_Context *ctx = Clay_GetCurrentContext();
     return ctx ? ctx->layoutElements.length : 0;
 }
+
+typedef struct KilnClayAbiSizes {
+    size_t element_declaration;
+    size_t render_command;
+    size_t render_command_array;
+    size_t element_data;
+    size_t text_element_config;
+    size_t layout_config;
+    size_t render_data;
+    size_t error_data;
+    size_t arena;
+    size_t string;
+    size_t off_decl_user_data;
+    size_t off_cmd_type;
+    size_t off_string_chars;
+    size_t off_err_text;
+} KilnClayAbiSizes;
+
+// Read-only ABI layout export so Zig tests verify pure-Zig extern structs match clay.h.
+void kiln_clay_abi_sizes(KilnClayAbiSizes *out) {
+    out->element_declaration = sizeof(Clay_ElementDeclaration);
+    out->render_command = sizeof(Clay_RenderCommand);
+    out->render_command_array = sizeof(Clay_RenderCommandArray);
+    out->element_data = sizeof(Clay_ElementData);
+    out->text_element_config = sizeof(Clay_TextElementConfig);
+    out->layout_config = sizeof(Clay_LayoutConfig);
+    out->render_data = sizeof(Clay_RenderData);
+    out->error_data = sizeof(Clay_ErrorData);
+    out->arena = sizeof(Clay_Arena);
+    out->string = sizeof(Clay_String);
+    out->off_decl_user_data = offsetof(Clay_ElementDeclaration, userData);
+    out->off_cmd_type = offsetof(Clay_RenderCommand, commandType);
+    out->off_string_chars = offsetof(Clay_String, chars);
+    out->off_err_text = offsetof(Clay_ErrorData, errorText);
+}
