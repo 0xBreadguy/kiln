@@ -7,7 +7,7 @@ Repository instructions for AI coding agents working on **Kiln** (`v0.4.0`). `CL
 Kiln is a standalone **Zig `0.14.1` + patched Clay v0.14 + instanced GLES3 / OpenGL 4.1 Core UI micro-engine** with deterministic headless EGL/CGL verification and a freestanding, libc-free `kiln-core` sub-module.
 
 - Read [README.md](README.md) for quick start and consumer integration.
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer/`CustomPass`/`GpuViewport` contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer/`CustomPass`/`GpuViewport` contracts, `KLA1` font pipeline, headless NDJSON wire schema, and [Section 7 performance guidelines & trade-offs](ARCHITECTURE.md#7-performance-guidelines--design-trade-offs).
 
 ## Verification commands
 

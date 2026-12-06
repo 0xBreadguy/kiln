@@ -33,6 +33,8 @@ Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build
 
 **Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GLES3 renderer, headless EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **1.3 MB** in `ReleaseFast`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **83 KiB** (`simd128`) / **106 KiB** (`mvp`).
 
+See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-performance-guidelines--design-trade-offs) for practical tips on staying on Kiln's fast paths (`replayPatched`, `.keyed` viewports, `CustomPass`, font subsetting) and its intentional design trade-offs.
+
 ## What's inside
 
 | Module | What it does |
