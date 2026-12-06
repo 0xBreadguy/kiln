@@ -95,7 +95,8 @@ fn trimTrailingEllipsisPunct(s: []const u8) usize {
     return cut;
 }
 
-/// Shrinks `size` toward `min_size` (2 px steps) until `s` fits `max_w`, then ellipsizes on a UTF-8 boundary.
+/// Shrinks `size` toward `min_size` (2 px steps) until `s` fits `max_w`, then ellipsizes on a
+/// UTF-8 boundary in a single O(L) linear pass.
 pub fn fitText(
     allocator: std.mem.Allocator,
     atlas: *const TextAtlas,
@@ -114,26 +115,31 @@ pub fn fitText(
     if (width <= max_w) return .{ .text = s, .size = sz };
 
     const ellipsis = "\u{2026}";
-    const scratch = allocator.alloc(u8, s.len + ellipsis.len) catch return .{ .text = ellipsis, .size = sz };
-    @memcpy(scratch[0..s.len], s);
-    var lo: usize = 0;
-    var hi = s.len;
-    var best: usize = 0;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const end = utf8Floor(s, mid);
-        const cut = trimTrailingEllipsisPunct(s[0..end]);
-        @memcpy(scratch[cut..][0..ellipsis.len], ellipsis);
-        const fits = atlas.measureText(scratch[0 .. cut + ellipsis.len], font_id, sz, 0).width <= max_w;
-        const restore = @min(s.len - cut, ellipsis.len);
-        @memcpy(scratch[cut..][0..restore], s[cut..][0..restore]);
-        if (fits) {
-            best = cut;
-            lo = mid + 1;
-        } else hi = mid;
+    var ell_line = atlas.lineMeasure(font_id, sz, 0);
+    ell_line.extend(ellipsis);
+    const ell_adv = ell_line.advance;
+
+    // Single-pass linear scan: U+2026 resets kerning, so total advance is exact `line.advance + ell_adv`.
+    var line = atlas.lineMeasure(font_id, sz, 0);
+    var pos: usize = 0;
+    var best_end: usize = 0;
+    while (pos < s.len) {
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[pos]) catch 1;
+        const next_pos = @min(s.len, pos + seq_len);
+        line.extend(s[pos..next_pos]);
+        if (@ceil(@max(line.advance + ell_adv, 0.0)) <= max_w) {
+            best_end = next_pos;
+        } else {
+            break;
+        }
+        pos = next_pos;
     }
-    @memcpy(scratch[best..][0..ellipsis.len], ellipsis);
-    return .{ .text = scratch[0 .. best + ellipsis.len], .size = sz };
+
+    const best = trimTrailingEllipsisPunct(s[0..best_end]);
+    const out = allocator.alloc(u8, best + ellipsis.len) catch return .{ .text = ellipsis, .size = sz };
+    if (best > 0) @memcpy(out[0..best], s[0..best]);
+    @memcpy(out[best..][0..ellipsis.len], ellipsis);
+    return .{ .text = out, .size = sz };
 }
 
 test "utf8Floor never splits multi-byte UTF-8 codepoints" {

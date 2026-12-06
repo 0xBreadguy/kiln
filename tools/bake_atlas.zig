@@ -196,7 +196,12 @@ pub fn main() !void {
             const cp = atlas_mod.codepointForIndex(gi);
             var glyph_id = stb.stbtt_FindGlyphIndex(info, @intCast(cp));
             if (glyph_id == 0) {
-                if (cp != 0xA0 and cp != 0xAD) missing_glyphs += 1;
+                if (cp == 0xAD) {
+                    // Missing soft hyphen: emit an invisible zero-advance glyph instead of '?'.
+                    faces[face_idx].glyphs[gi] = .{};
+                    continue;
+                }
+                if (cp != 0xA0) missing_glyphs += 1;
                 glyph_id = stb.stbtt_FindGlyphIndex(info, if (cp == 0xA0) ' ' else '?');
             }
             var adv: c_int = 0;

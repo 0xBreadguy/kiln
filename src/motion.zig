@@ -51,7 +51,52 @@ pub const Spring = struct {
         }
     }
 
+    fn applySubsteps(self: *Spring, steps: u64, h: f64) void {
+        if (steps == 0) return;
+        const k: f64 = self.stiffness;
+        const c: f64 = self.damping;
+        // One semi-implicit Euler step on state [dx, v] where dx = value - target:
+        //   v'  = (-k*h)*dx + (1 - c*h)*v
+        //   dx' = (1 - k*h^2)*dx + (h - c*h^2)*v
+        var a00: f64 = 1.0 - k * h * h;
+        var a01: f64 = h - c * h * h;
+        var a10: f64 = -k * h;
+        var a11: f64 = 1.0 - c * h;
+
+        // 2x2 matrix binary exponentiation in O(log steps)
+        var r00: f64 = 1.0;
+        var r01: f64 = 0.0;
+        var r10: f64 = 0.0;
+        var r11: f64 = 1.0;
+        var n = steps;
+        while (n > 0) : (n >>= 1) {
+            if ((n & 1) != 0) {
+                const n00 = r00 * a00 + r01 * a10;
+                const n01 = r00 * a01 + r01 * a11;
+                const n10 = r10 * a00 + r11 * a10;
+                const n11 = r10 * a01 + r11 * a11;
+                r00 = n00;
+                r01 = n01;
+                r10 = n10;
+                r11 = n11;
+            }
+            const m00 = a00 * a00 + a01 * a10;
+            const m01 = a00 * a01 + a01 * a11;
+            const m10 = a10 * a00 + a11 * a10;
+            const m11 = a10 * a01 + a11 * a11;
+            a00 = m00;
+            a01 = m01;
+            a10 = m10;
+            a11 = m11;
+        }
+        const dx: f64 = @as(f64, self.value) - @as(f64, self.target);
+        const v: f64 = self.velocity;
+        self.value = @floatCast(@as(f64, self.target) + r00 * dx + r01 * v);
+        self.velocity = @floatCast(r10 * dx + r11 * v);
+    }
+
     /// Semi-implicit Euler sub-stepped to <= 1/120 s for rock-solid stability at any frame rate.
+    /// Uses O(log n) 2x2 matrix exponentiation for multi-substep intervals.
     pub fn step(self: *Spring, dt: f32, reduced_motion: bool) void {
         if (self.value == self.target and self.velocity == 0.0) return;
         if (reduced_motion) {
@@ -61,15 +106,31 @@ pub const Spring = struct {
         }
         const clamped_dt = std.math.clamp(dt, 0.0, 0.1);
         if (clamped_dt <= 0.0) return;
+        self.advance(@floatCast(clamped_dt), false);
+    }
 
-        var rem = clamped_dt;
-        while (rem > 0.0) {
-            const h = @min(rem, 1.0 / 120.0);
-            const force = (self.target - self.value) * self.stiffness - self.velocity * self.damping;
-            self.velocity += force * h;
-            self.value += self.velocity * h;
-            rem -= h;
+    /// Advances the spring by an arbitrary non-negative duration `dt` in O(log n) time
+    /// (exact match to 120 Hz semi-implicit Euler; ideal for headless `seek_ms` jumps).
+    pub fn advance(self: *Spring, dt: f64, reduced_motion: bool) void {
+        if (self.value == self.target and self.velocity == 0.0) return;
+        if (reduced_motion) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return;
         }
+        if (!std.math.isFinite(dt) or dt <= 0.0) return;
+
+        const fixed_h: f64 = 1.0 / 120.0;
+        const full_steps_f = @floor(dt / fixed_h);
+        if (full_steps_f >= 1e9) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return;
+        }
+        const full_steps: u64 = @intFromFloat(full_steps_f);
+        const rem: f64 = dt - @as(f64, @floatFromInt(full_steps)) * fixed_h;
+        if (full_steps > 0) self.applySubsteps(full_steps, fixed_h);
+        if (rem > 1e-9) self.applySubsteps(1, rem);
 
         if (@abs(self.target - self.value) < 0.0005 and @abs(self.velocity) < 0.001) {
             self.value = self.target;
@@ -311,6 +372,28 @@ test "Spring converges deterministically and snaps under reduced motion" {
     s.setTarget(25.0, true);
     try std.testing.expect(s.isSettled());
     try std.testing.expectEqual(@as(f32, 25.0), s.value);
+
+    // O(log n) matrix-squaring advance matches iterative 120 Hz semi-implicit Euler.
+    var fast = Spring.init(0.0);
+    fast.setTarget(100.0, false);
+    fast.advance(50.0 / 120.0, false);
+
+    var ref_val: f64 = 0.0;
+    var ref_vel: f64 = 0.0;
+    const h: f64 = 1.0 / 120.0;
+    for (0..50) |_| {
+        const force = (100.0 - ref_val) * 260.0 - ref_vel * 28.0;
+        ref_vel += force * h;
+        ref_val += ref_vel * h;
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_val)), fast.value, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_vel)), fast.velocity, 1e-3);
+
+    // Huge headless seek settles immediately without looping.
+    fast.setTarget(-42.0, false);
+    fast.advance(100.0, false);
+    try std.testing.expect(fast.isSettled());
+    try std.testing.expectEqual(@as(f32, -42.0), fast.value);
 }
 
 test "SmoothFloat, SmoothRgb, Fade, and Tween settle cleanly" {
