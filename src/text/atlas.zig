@@ -612,6 +612,13 @@ pub const TextAtlas = struct {
         return self.measureText(text, font_id, font_size, letter_spacing);
     }
 
+    pub const InkBounds = struct {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    };
+
     pub fn appendColoredQuads(
         self: *const TextAtlas,
         verts: *std.ArrayList(ColoredVertex),
@@ -624,6 +631,21 @@ pub const TextAtlas = struct {
         letter_spacing: u16,
         color: [4]f32,
     ) void {
+        _ = self.appendColoredQuadsBounded(verts, text, x, y, box_h, font_id, font_size, letter_spacing, color);
+    }
+
+    pub fn appendColoredQuadsBounded(
+        self: *const TextAtlas,
+        verts: *std.ArrayList(ColoredVertex),
+        text: []const u8,
+        x: f32,
+        y: f32,
+        box_h: f32,
+        font_id: u16,
+        font_size: u16,
+        letter_spacing: u16,
+        color: [4]f32,
+    ) ?InkBounds {
         var rgba: [4]u8 = undefined;
         for (&rgba, color) |*byte, channel| byte.* = @intFromFloat(@round(std.math.clamp(channel, 0.0, 1.0) * 255.0));
 
@@ -644,6 +666,12 @@ pub const TextAtlas = struct {
             break :blk true;
         } else |_| false;
 
+        var min_x: f32 = std.math.inf(f32);
+        var min_y: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        var max_y: f32 = -std.math.inf(f32);
+        var emitted = false;
+
         var i: usize = 0;
         while (i < text.len) {
             const gi = nextGlyph(text, &i);
@@ -658,14 +686,20 @@ pub const TextAtlas = struct {
                 const gy0 = baseline_y + @round(g.yoff * scale);
                 const gx1 = gx0 + g.w * scale;
                 const gy1 = gy0 + g.h * scale;
-                if (!reserved) verts.ensureUnusedCapacity(4) catch return;
+                if (!reserved) verts.ensureUnusedCapacity(4) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
                 verts.appendAssumeCapacity(.{ .pos = .{ gx0, gy0 }, .uv = .{ g.u0, g.v0 }, .color = rgba });
                 verts.appendAssumeCapacity(.{ .pos = .{ gx1, gy0 }, .uv = .{ g.u1, g.v0 }, .color = rgba });
                 verts.appendAssumeCapacity(.{ .pos = .{ gx1, gy1 }, .uv = .{ g.u1, g.v1 }, .color = rgba });
                 verts.appendAssumeCapacity(.{ .pos = .{ gx0, gy1 }, .uv = .{ g.u0, g.v1 }, .color = rgba });
+                min_x = @min(min_x, gx0);
+                min_y = @min(min_y, gy0);
+                max_x = @max(max_x, gx1);
+                max_y = @max(max_y, gy1);
+                emitted = true;
             }
             pen_x += g.xadvance * scale + ls;
         }
+        return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
     }
 };
 

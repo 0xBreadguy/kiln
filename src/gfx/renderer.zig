@@ -86,6 +86,22 @@ const PreparedViewport = struct {
     result: viewport_mod.CompositeResult,
 };
 
+const CachedViewport = struct {
+    id: u32,
+    key: u64,
+    hooks_ctx: *anyopaque,
+    physical: viewport_mod.PixelRect,
+    clip: ?viewport_mod.PixelRect,
+    gl_generation: u32,
+    result: viewport_mod.CompositeResult,
+};
+
+const TILE_NONE: u32 = std.math.maxInt(u32);
+const TileNode = struct {
+    bounds_idx: u32,
+    next: u32,
+};
+
 const DrawSpan = struct { first: usize, end: usize };
 
 const DrawOp = union(enum) {
@@ -169,11 +185,15 @@ pub const Renderer = struct {
     text_verts: std.ArrayList(text_mod.ColoredVertex),
     text_bounds: std.ArrayList(Bounds),
     text_extent: ?Bounds = null,
+    text_tile_mask: u64 = 0,
+    text_tile_heads: [64]u32 = .{TILE_NONE} ** 64,
+    text_tile_nodes: std.ArrayList(TileNode),
     text_batch_start: usize = 0,
     rect_instances: std.ArrayList(SdfInstance),
     rect_batch_start: usize = 0,
     draw_list: std.ArrayList(DrawOp),
     prepared_viewports: std.ArrayList(PreparedViewport),
+    cached_viewports: std.ArrayList(CachedViewport),
     active_teardowns: std.ArrayList(viewport_mod.ViewportHooks),
 
     pending_clip: ?[4]i32 = null,
@@ -232,9 +252,11 @@ pub const Renderer = struct {
             .logical_h = @max(cfg.logical_height, 1.0),
             .text_verts = std.ArrayList(text_mod.ColoredVertex).init(allocator),
             .text_bounds = std.ArrayList(Bounds).init(allocator),
+            .text_tile_nodes = std.ArrayList(TileNode).init(allocator),
             .rect_instances = std.ArrayList(SdfInstance).init(allocator),
             .draw_list = std.ArrayList(DrawOp).init(allocator),
             .prepared_viewports = std.ArrayList(PreparedViewport).init(allocator),
+            .cached_viewports = std.ArrayList(CachedViewport).init(allocator),
             .active_teardowns = std.ArrayList(viewport_mod.ViewportHooks).init(allocator),
             .text_atlas = atlas,
             .owns_atlas = false,
@@ -326,9 +348,11 @@ pub const Renderer = struct {
         }
         self.text_verts.deinit();
         self.text_bounds.deinit();
+        self.text_tile_nodes.deinit();
         self.rect_instances.deinit();
         self.draw_list.deinit();
         self.prepared_viewports.deinit();
+        self.cached_viewports.deinit();
         self.allocator.destroy(self);
     }
 
@@ -416,8 +440,7 @@ pub const Renderer = struct {
 
         self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
         self.text_verts.clearRetainingCapacity();
-        self.text_bounds.clearRetainingCapacity();
-        self.text_extent = null;
+        self.clearTextSpatial();
         self.rect_instances.clearRetainingCapacity();
         self.draw_list.clearRetainingCapacity();
         self.prepared_viewports.clearRetainingCapacity();
@@ -431,8 +454,8 @@ pub const Renderer = struct {
         const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
         const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
 
-        // Phase 1: Execute all custom GpuViewport offscreen passes before clearing main_fbo.
-        self.prepareViewports(list, params);
+        // Phase 1: Execute custom GpuViewport offscreen passes before clearing main_fbo.
+        _ = self.prepareViewports(list, params);
 
         // Phase 2: Clear main_fbo and accumulate paint-order commands.
         self.restoreBaselineGlState();
@@ -534,9 +557,26 @@ pub const Renderer = struct {
         self.setScissor(false);
     }
 
-    fn prepareViewports(self: *Renderer, list: []const clay.Clay_RenderCommand, params: RenderFrameParams) void {
+    fn lookupCachedViewport(self: *Renderer, id: u32) ?*CachedViewport {
+        for (self.cached_viewports.items) |*entry| {
+            if (entry.id == id) return entry;
+        }
+        return null;
+    }
+
+    fn invalidateCachedViewport(self: *Renderer, id: u32) void {
+        for (self.cached_viewports.items, 0..) |entry, idx| {
+            if (entry.id == id) {
+                _ = self.cached_viewports.swapRemove(idx);
+                return;
+            }
+        }
+    }
+
+    fn prepareViewports(self: *Renderer, list: []const clay.Clay_RenderCommand, params: RenderFrameParams) bool {
         var scissor_stack: [SCISSOR_STACK_MAX][4]f32 = undefined;
         var scissor_depth: usize = 0;
+        var any_prepared = false;
 
         for (list) |*cmd| {
             const bb = cmd.boundingBox;
@@ -587,8 +627,57 @@ pub const Renderer = struct {
                         .program_cache = &self.program_cache,
                     };
 
-                    const result = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
-                    self.restoreBaselineGlState();
+                    const result: viewport_mod.CompositeResult = switch (gv.retention) {
+                        .keyed => |key| blk: {
+                            if (self.lookupCachedViewport(gv.id)) |cached| {
+                                if (cached.key == key and
+                                    cached.hooks_ctx == gv.hooks.ctx and
+                                    cached.gl_generation == self.gl_generation and
+                                    std.meta.eql(cached.physical, phys) and
+                                    std.meta.eql(cached.clip, clip_px) and
+                                    cached.result == .texture)
+                                {
+                                    break :blk cached.result;
+                                }
+                            }
+                            const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
+                            self.restoreBaselineGlState();
+                            any_prepared = true;
+                            if (fresh == .texture) {
+                                if (self.lookupCachedViewport(gv.id)) |cached| {
+                                    cached.* = .{
+                                        .id = gv.id,
+                                        .key = key,
+                                        .hooks_ctx = gv.hooks.ctx,
+                                        .physical = phys,
+                                        .clip = clip_px,
+                                        .gl_generation = self.gl_generation,
+                                        .result = fresh,
+                                    };
+                                } else {
+                                    self.cached_viewports.append(.{
+                                        .id = gv.id,
+                                        .key = key,
+                                        .hooks_ctx = gv.hooks.ctx,
+                                        .physical = phys,
+                                        .clip = clip_px,
+                                        .gl_generation = self.gl_generation,
+                                        .result = fresh,
+                                    }) catch {};
+                                }
+                            } else {
+                                self.invalidateCachedViewport(gv.id);
+                            }
+                            break :blk fresh;
+                        },
+                        .dynamic => blk: {
+                            self.invalidateCachedViewport(gv.id);
+                            const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
+                            self.restoreBaselineGlState();
+                            any_prepared = true;
+                            break :blk fresh;
+                        },
+                    };
 
                     if (params.semantics) |sem| {
                         if (gv.hooks.describe) |desc_fn| {
@@ -610,6 +699,7 @@ pub const Renderer = struct {
                 else => {},
             }
         }
+        return any_prepared;
     }
 
     fn registerTeardown(self: *Renderer, hooks: viewport_mod.ViewportHooks) void {
@@ -699,7 +789,19 @@ pub const Renderer = struct {
         const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
-        if (self.overlapsText(bounds)) self.flushBatches();
+
+        const is_hollow_border = s.col_top[3] <= 0.001 and
+            s.col_bot[3] <= 0.001 and
+            s.glow_str <= 0.001 and
+            s.fill_frac <= 0.001 and
+            s.border_w > 0.0;
+
+        if (is_hollow_border) {
+            if (self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds)) self.flushBatches();
+        } else {
+            if (self.overlapsText(bounds)) self.flushBatches();
+        }
+
         self.rect_instances.append(.{
             .rect = rect,
             .geometry = .{ bb.width, bb.height, margin, s.border_w },
@@ -725,27 +827,69 @@ pub const Renderer = struct {
         color: [4]f32,
     ) void {
         const atlas = self.text_atlas orelse return;
+        const vis = self.visible_bounds;
+        if (vis.x0 >= vis.x1 or vis.y0 >= vis.y1) return;
+        // Fast conservative vertical cull before shaping glyphs
+        if (y + box_h + 16.0 < vis.y0 or y - 16.0 > vis.y1 or x > vis.x1 + 16.0) return;
+
         const first = self.text_verts.items.len;
-        atlas.appendColoredQuads(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing, color);
-        var bounds: ?Bounds = null;
-        const verts = self.text_verts.items;
-        var i = first;
-        while (i < verts.len) : (i += 4) {
-            const a = verts[i].pos;
-            const b = verts[i + 2].pos;
-            const quad: Bounds = .{ .x0 = a[0], .y0 = a[1], .x1 = b[0], .y1 = b[1] };
-            bounds = if (bounds) |old| old.merge(quad) else quad;
-        }
-        const ink = bounds orelse return;
+        const raw_ink = atlas.appendColoredQuadsBounded(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing, color) orelse return;
+        const ink = Bounds{ .x0 = raw_ink.x0, .y0 = raw_ink.y0, .x1 = raw_ink.x1, .y1 = raw_ink.y1 };
         if (self.isClipped(ink)) {
             self.text_verts.shrinkRetainingCapacity(first);
             return;
         }
+        const idx: u32 = @intCast(self.text_bounds.items.len);
         self.text_bounds.append(ink) catch {
             self.flushBatches();
             return;
         };
         self.text_extent = if (self.text_extent) |old| old.merge(ink) else ink;
+        self.insertTextSpatial(ink, idx);
+    }
+
+    fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
+        const inv_w = 8.0 / self.logical_w;
+        const inv_h = 8.0 / self.logical_h;
+        const x0: u3 = @intFromFloat(std.math.clamp(@floor(bounds.x0 * inv_w), 0.0, 7.0));
+        const x1: u3 = @intFromFloat(std.math.clamp(@floor(bounds.x1 * inv_w), 0.0, 7.0));
+        const y0: u3 = @intFromFloat(std.math.clamp(@floor(bounds.y0 * inv_h), 0.0, 7.0));
+        const y1: u3 = @intFromFloat(std.math.clamp(@floor(bounds.y1 * inv_h), 0.0, 7.0));
+        const row_bits: u8 = (@as(u8, 0xFF) >> @intCast(7 - (x1 - x0))) << x0;
+        var mask: u64 = 0;
+        var ty: usize = y0;
+        while (ty <= y1) : (ty += 1) {
+            mask |= @as(u64, row_bits) << @intCast(ty * 8);
+        }
+        return mask;
+    }
+
+    fn insertTextSpatial(self: *Renderer, ink: Bounds, bounds_idx: u32) void {
+        var mask = self.boundsTileMask(ink);
+        self.text_tile_mask |= mask;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            const node_idx: u32 = @intCast(self.text_tile_nodes.items.len);
+            self.text_tile_nodes.append(.{
+                .bounds_idx = bounds_idx,
+                .next = self.text_tile_heads[tile],
+            }) catch return;
+            self.text_tile_heads[tile] = node_idx;
+        }
+    }
+
+    fn clearTextSpatial(self: *Renderer) void {
+        var mask = self.text_tile_mask;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            self.text_tile_heads[tile] = TILE_NONE;
+        }
+        self.text_tile_mask = 0;
+        self.text_bounds.clearRetainingCapacity();
+        self.text_tile_nodes.clearRetainingCapacity();
+        self.text_extent = null;
     }
 
     fn isClipped(self: *const Renderer, bounds: Bounds) bool {
@@ -756,8 +900,56 @@ pub const Renderer = struct {
     fn overlapsText(self: *const Renderer, bounds: Bounds) bool {
         const extent = self.text_extent orelse return false;
         if (!bounds.intersects(extent)) return false;
-        for (self.text_bounds.items) |ink| {
-            if (bounds.intersects(ink)) return true;
+        var mask = self.boundsTileMask(bounds) & self.text_tile_mask;
+        if (mask == 0) return false;
+        const items = self.text_bounds.items;
+        const nodes = self.text_tile_nodes.items;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            var cur = self.text_tile_heads[tile];
+            while (cur != TILE_NONE) {
+                const node = nodes[cur];
+                if (bounds.intersects(items[node.bounds_idx])) return true;
+                cur = node.next;
+            }
+        }
+        return false;
+    }
+
+    fn borderTouchesInk(bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds, ink: Bounds) bool {
+        if (!outer.intersects(ink)) return false;
+        const inset = border_w + margin;
+        if (ink.x0 < bb.x + inset or
+            ink.y0 < bb.y + inset or
+            ink.x1 > bb.x + bb.width - inset or
+            ink.y1 > bb.y + bb.height - inset)
+        {
+            return true;
+        }
+        if (radii[0] > inset and ink.x0 < bb.x + radii[0] and ink.y0 < bb.y + radii[0]) return true;
+        if (radii[1] > inset and ink.x1 > bb.x + bb.width - radii[1] and ink.y0 < bb.y + radii[1]) return true;
+        if (radii[2] > inset and ink.x1 > bb.x + bb.width - radii[2] and ink.y1 > bb.y + bb.height - radii[2]) return true;
+        if (radii[3] > inset and ink.x0 < bb.x + radii[3] and ink.y1 > bb.y + bb.height - radii[3]) return true;
+        return false;
+    }
+
+    fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds) bool {
+        const extent = self.text_extent orelse return false;
+        if (!outer.intersects(extent)) return false;
+        var mask = self.boundsTileMask(outer) & self.text_tile_mask;
+        if (mask == 0) return false;
+        const items = self.text_bounds.items;
+        const nodes = self.text_tile_nodes.items;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            var cur = self.text_tile_heads[tile];
+            while (cur != TILE_NONE) {
+                const node = nodes[cur];
+                if (borderTouchesInk(bb, margin, border_w, radii, outer, items[node.bounds_idx])) return true;
+                cur = node.next;
+            }
         }
         return false;
     }
@@ -773,8 +965,7 @@ pub const Renderer = struct {
             self.draw_list.append(.{ .text = .{ .first = self.text_batch_start / 4, .end = text_end / 4 } }) catch {};
             self.text_batch_start = text_end;
         }
-        self.text_bounds.clearRetainingCapacity();
-        self.text_extent = null;
+        self.clearTextSpatial();
     }
 
     fn submitFrame(self: *Renderer, upload: bool) void {
