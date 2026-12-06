@@ -29,7 +29,7 @@ pub const text = struct {
 
 /// Number of `test` declarations `zig build test` must collect from this module.
 /// Guards against moved tests silently dropping out of collection.
-pub const min_test_count: usize = 12;
+const min_test_count: usize = 12;
 
 test {
     _ = json.cursor;

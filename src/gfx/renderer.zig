@@ -624,6 +624,9 @@ pub const Renderer = struct {
         var scissor_excess: usize = 0;
         var next_vp_idx: usize = 0;
 
+        // Snapshot texture revision before the command walk so any in-emit replacement/eviction
+        // invalidates retained replay rather than risking a deleted GL texture name.
+        self.image_revision_snapshot = self.textures.revision_counter;
         // New command kinds are handled out of line (`queueClayImage`, `emitPass`) so this loop
         // stays as tight for rect/text-only UIs as it was before images and passes existed.
         self.frame_open = true;
@@ -713,7 +716,6 @@ pub const Renderer = struct {
         }
         self.flushBatches();
         self.frame_open = false;
-        self.image_revision_snapshot = self.textures.revision_counter;
         // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
         if (self.emit_ran) self.restoreBaselineGlState();
         self.submitFrame(true);

@@ -84,5 +84,5 @@ test "kiln re-exports kiln-core declarations with identical types" {
 test "kiln host suite collects its native unit tests" {
     const builtin = @import("builtin");
     try std.testing.expect(builtin.test_functions.len >= min_test_count);
-    try std.testing.expect(min_test_count + core.min_test_count + 2 >= 30);
+    try std.testing.expect(min_test_count + 12 + 2 >= 30);
 }

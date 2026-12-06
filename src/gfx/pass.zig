@@ -72,8 +72,10 @@ pub const CustomPass = struct {
     ctx: *anyopaque,
     /// Per-instance byte stride (must be a multiple of 4; 0 = emit-only widget that uses `queueText`/`queueSdfRect`/`queueImage`).
     instance_stride: u16 = 0,
-    /// Called once per Clay element during `Renderer.render()`, in paint order. Only the
-    /// renderer's `queue*` calls are valid here: no GL draws, and no `render()` / `replay*()`.
+    /// Called once per Clay element during `Renderer.render()`, in paint order. Use the
+    /// renderer's `queue*` calls here (no GL draws and no `render()` / `replay*()`).
+    /// Lazy texture lookups/uploads are tolerated (Kiln restores baseline GL state before
+    /// submission), though mutating `TextureCache` mid-frame invalidates retained replay.
     emit: *const fn (
         ctx: *anyopaque,
         r: *renderer_mod.Renderer,
