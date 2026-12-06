@@ -271,7 +271,7 @@ pub fn decompress(input: []const u8, output: []u8) !void {
         const match_len = len + 4;
         if (offset == 1) {
             @memset(output[dst..][0..match_len], output[start]);
-        } else if (offset >= 16 and match_len + 15 <= output.len - dst) {
+        } else if (offset >= 16 and output.len - dst - match_len >= 15) {
             var copied: usize = 0;
             while (copied < match_len) : (copied += 16)
                 copy16(output.ptr + dst + copied, output.ptr + start + copied);
@@ -378,9 +378,25 @@ test "lz4 round-trips empty, literal, overlapping RLE, and extended-length block
         try decompress(compressed.items, out);
         try std.testing.expectEqualSlices(u8, src, out);
 
+        var c0 = try compress(alloc, src);
+        defer c0.deinit(alloc);
+        try decompress(c0.items, out);
+        try std.testing.expectEqualSlices(u8, src, out);
+
         var fast = try compressFast(alloc, src);
         defer fast.deinit(alloc);
         try decompress(fast.items, out);
         try std.testing.expectEqualSlices(u8, src, out);
+    }
+    var big: [65_600]u8 = undefined;
+    for (&big, 0..) |*b, idx| b.* = @truncate((idx / 9) ^ (idx >> 8));
+    var big_fast = try compressFast(alloc, &big);
+    defer big_fast.deinit(alloc);
+    var big_out: [65_600]u8 = undefined;
+    try decompress(big_fast.items, &big_out);
+    try std.testing.expectEqualSlices(u8, &big, &big_out);
+    var small: [4]u8 = undefined;
+    inline for (.{ .{ "", &small }, .{ "\xf0", &small }, .{ "\x10a\x00\x00", &small }, .{ "\x10a\x05\x00", &small }, .{ "\x10a\x01\x00", &small }, .{ "\x10a", small[0..0] } }) |c| {
+        try std.testing.expectError(error.BadTextAtlas, decompress(c[0], c[1]));
     }
 }

@@ -19,6 +19,7 @@ pub const MAX_SEEK_FRAMES: u64 = 3_600;
 pub const MAX_SETTLE_FRAMES: u64 = 600;
 pub const MAX_DRAG_STEPS: u32 = 120;
 pub const MAX_ACTION_DELTA: f32 = 16_384.0;
+pub const MAX_LINE_BYTES: usize = 256 * 1024;
 
 pub const SessionConfig = struct {
     width: i32 = 1920,
@@ -89,12 +90,7 @@ pub const HeadlessDriver = struct {
         const logical_w = @as(f32, @floatFromInt(cfg.width)) / safe_dpr;
         const logical_h = @as(f32, @floatFromInt(cfg.height)) / safe_dpr;
 
-        const renderer = try renderer_mod.Renderer.init(allocator, .{
-            .fb_width = cfg.width,
-            .fb_height = cfg.height,
-            .logical_width = logical_w,
-            .logical_height = logical_h,
-        }, atlas_blob);
+        const renderer = try renderer_mod.Renderer.init(allocator, .{ .fb_width = cfg.width, .fb_height = cfg.height, .logical_width = logical_w, .logical_height = logical_h }, atlas_blob);
         errdefer renderer.deinit();
         renderer.setMainFbo(egl_ctx.fbo);
 
@@ -211,12 +207,11 @@ pub const HeadlessDriver = struct {
     }
 
     fn restoreExportState(self: *HeadlessDriver, prev_w: i32, prev_h: i32, prev_dpr: f32, prev_frame: u64, sought_time: bool) !void {
-        const resized_back = self.egl.width != prev_w or self.egl.height != prev_h or self.dpr != prev_dpr;
-        const resize_res = if (resized_back) self.resize(prev_w, prev_h, prev_dpr) else {};
         self.clock.seekFrame(prev_frame);
+        const resized_back = self.egl.width != prev_w or self.egl.height != prev_h or self.dpr != prev_dpr;
+        if (resized_back) try self.resize(prev_w, prev_h, prev_dpr);
         // Re-render restored dimensions/frame so FBO and semantic bounds stay valid for subsequent snapshots.
         if (resized_back or sought_time) self.renderCurrent();
-        return resize_res;
     }
 
     /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
@@ -293,22 +288,8 @@ pub const HeadlessDriver = struct {
             .snapshot => {
                 if (self.clock.frame_index == 0) self.stepOne();
                 if (req.png_path) |p| try self.capturePng(p);
-                try writer.print(
-                    "{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"settled\":{},\"draws\":{d},\"vram_bytes\":{d},\"focus\":",
-                    .{
-                        self.clock.frame_index,
-                        self.clock.timeMs(),
-                        self.egl.width,
-                        self.egl.height,
-                        self.dpr,
-                        self.settled,
-                        self.renderer.draws,
-                        self.renderer.textures.total_vram_bytes,
-                    },
-                );
-                if (self.semantics.focus_id) |fid| {
-                    try std.json.Stringify.encodeJsonString(fid, .{}, writer);
-                } else try writer.writeAll("null");
+                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"settled\":{},\"draws\":{d},\"vram_bytes\":{d},\"focus\":", .{ self.clock.frame_index, self.clock.timeMs(), self.egl.width, self.egl.height, self.dpr, self.settled, self.renderer.draws, self.renderer.textures.total_vram_bytes });
+                if (self.semantics.focus_id) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
                 if (req.png_path) |p| {
                     try writer.writeAll(",\"png\":");
                     try std.json.Stringify.encodeJsonString(p, .{}, writer);
@@ -337,10 +318,7 @@ pub const HeadlessDriver = struct {
                     steps_taken = n;
                 }
                 if (req.do_settle) steps_taken += self.settle(req.max_frames);
-                try writer.print(
-                    "{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}}}\n",
-                    .{ self.clock.frame_index, self.clock.timeMs(), self.settled, steps_taken },
-                );
+                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}}}\n", .{ self.clock.frame_index, self.clock.timeMs(), self.settled, steps_taken });
             },
             .resize => {
                 const nw = req.width orelse return writeErr(writer, "missing_dimensions");
@@ -351,6 +329,7 @@ pub const HeadlessDriver = struct {
             },
             .export_frame => {
                 const p = req.png_path orelse return writeErr(writer, "missing_png_path");
+                if ((req.width != null) != (req.height != null)) return writeErr(writer, "missing_dimensions");
                 const prev_w = self.egl.width;
                 const prev_h = self.egl.height;
                 const prev_dpr = self.dpr;
@@ -358,8 +337,9 @@ pub const HeadlessDriver = struct {
                 const io = std.Io.Threaded.global_single_threaded.io();
                 const start_ts = std.Io.Clock.awake.now(io);
 
-                errdefer self.restoreExportState(prev_w, prev_h, prev_dpr, prev_frame, req.time_ms != null) catch {};
-                if (req.width != null and req.height != null) try self.resize(req.width.?, req.height.?, req.dpr);
+                var restored = false;
+                errdefer if (!restored) self.restoreExportState(prev_w, prev_h, prev_dpr, prev_frame, req.time_ms != null) catch {};
+                if (req.width != null or req.dpr != prev_dpr) try self.resize(req.width orelse prev_w, req.height orelse prev_h, req.dpr);
                 if (req.time_ms) |ms| self.clock.seekTimeMs(ms);
                 self.stepOne();
                 const exported_frame = self.clock.frame_index;
@@ -367,6 +347,7 @@ pub const HeadlessDriver = struct {
                 const elapsed_ns: u64 = @intCast(@max(0, start_ts.untilNow(io, .awake).toNanoseconds()));
                 const render_ms = loop_mod.FrameTelemetry.nsToMs(elapsed_ns);
 
+                restored = true;
                 try self.restoreExportState(prev_w, prev_h, prev_dpr, prev_frame, req.time_ms != null);
                 try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{exported_frame});
                 try std.json.Stringify.encodeJsonString(p, .{}, writer);
@@ -397,10 +378,7 @@ pub const HeadlessDriver = struct {
                         const end_y = if (act_kind == .drag) start_y + req.dy else start_y;
                         self.dispatchPointer(.pointer_up, end_x, end_y, .{ 0, 0 }, 1);
                         self.stepOne();
-                        try writer.print(
-                            "{{\"ok\":true,\"frame\":{d},\"hit_pos\":[{d:.1},{d:.1}],\"settled\":{}}}\n",
-                            .{ self.clock.frame_index, start_x, start_y, self.settled },
-                        );
+                        try writer.print("{{\"ok\":true,\"frame\":{d},\"hit_pos\":[{d:.1},{d:.1}],\"settled\":{}}}\n", .{ self.clock.frame_index, start_x, start_y, self.settled });
                     },
                     .key => {
                         const kname = req.key_name orelse return writeErr(writer, "missing_key");
@@ -431,43 +409,48 @@ pub const HeadlessDriver = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         var in_buf: [4096]u8 = undefined;
         var out_buf: [4096]u8 = undefined;
-        var in_reader = std.Io.File.stdin().readerStreaming(io, &in_buf);
-        var out_writer = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        const stdin = &in_reader.interface;
-        const stdout = &out_writer.interface;
-        var line_w: std.Io.Writer.Allocating = .init(self.allocator);
-        defer line_w.deinit();
-
-        while (true) {
-            line_w.clearRetainingCapacity();
-            _ = stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(256 * 1024)) catch |err| switch (err) {
-                error.StreamTooLong => {
-                    _ = stdin.discardDelimiterInclusive('\n') catch {};
-                    try stdout.writeAll("{\"ok\":false,\"error\":\"line_too_long\"}\n");
-                    try out_writer.flush();
-                    continue;
-                },
-                error.ReadFailed => return in_reader.err orelse error.ReadFailed,
-                error.WriteFailed => return error.OutOfMemory,
-            };
-            var at_eof = false;
-            _ = stdin.takeByte() catch |err| switch (err) {
-                error.EndOfStream => at_eof = true,
-                error.ReadFailed => return in_reader.err orelse error.ReadFailed,
-            };
-            if (at_eof and line_w.written().len == 0) break;
-
-            const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
-            if (trimmed.len > 0) {
-                self.handleCommandJson(trimmed, stdout) catch |err| {
-                    try stdout.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
-                };
-                try out_writer.flush();
-            }
-            if (at_eof) break;
-        }
+        var in_r = std.Io.File.stdin().readerStreaming(io, &in_buf);
+        var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
+        processNdjsonStream(self.allocator, &in_r.interface, &out_w.interface, self, handleCommandJson) catch |err| return switch (err) {
+            error.ReadFailed => in_r.err orelse error.ReadFailed,
+            error.WriteFailed => out_w.err orelse error.WriteFailed,
+            else => err,
+        };
     }
 };
+
+fn processNdjsonStream(allocator: std.mem.Allocator, stdin: *std.Io.Reader, stdout: *std.Io.Writer, ctx: anytype, comptime handle: anytype) !void {
+    var line_w: std.Io.Writer.Allocating = .init(allocator);
+    defer line_w.deinit();
+    while (true) {
+        line_w.clearRetainingCapacity();
+        var eof = false;
+        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(MAX_LINE_BYTES + 1))) |_| {
+            _ = stdin.takeByte() catch |err| switch (err) {
+                error.EndOfStream => eof = true,
+                error.ReadFailed => return error.ReadFailed,
+            };
+            if (eof and line_w.written().len == 0) break;
+            const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
+            if (trimmed.len > 0) {
+                handle(ctx, trimmed, stdout) catch |err| if (err == error.WriteFailed) return error.WriteFailed else try writeErr(stdout, @errorName(err));
+                try stdout.flush();
+            }
+        } else |err| switch (err) {
+            error.StreamTooLong => {
+                _ = stdin.discardDelimiterInclusive('\n') catch |de| switch (de) {
+                    error.EndOfStream => eof = true,
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                try writeErr(stdout, "line_too_long");
+                try stdout.flush();
+            },
+            error.ReadFailed => return error.ReadFailed,
+            error.WriteFailed => return error.OutOfMemory,
+        }
+        if (eof) break;
+    }
+}
 
 fn writeErr(writer: *std.Io.Writer, code: []const u8) !void {
     try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{code});
@@ -498,8 +481,43 @@ test "pinOutputDir pins null default CWD against subsequent chdir" {
     try std.process.setCurrentDir(io, dir_b);
     try png_mod.writeBytesAtomicInDir(pinned, "captured.png", "PNG");
 
-    const landed = try dir_a.readFileAlloc(io, "captured.png", std.testing.allocator, .limited(64));
-    defer std.testing.allocator.free(landed);
-    try std.testing.expectEqualStrings("PNG", landed);
+    var lbuf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("PNG", try dir_a.readFile(io, "captured.png", &lbuf));
     try std.testing.expectError(error.FileNotFound, dir_b.openFile(io, "captured.png", .{}));
+}
+
+test "processNdjsonStream handles EOF without newline, oversized lines, flushes, and WriteFailed" {
+    const H = struct {
+        calls: usize = 0,
+        fail: bool = false,
+        w: std.Io.Writer,
+        flushes: usize = 0,
+        fn cb(self: *@This(), line: []const u8, w: *std.Io.Writer) !void {
+            self.calls += 1;
+            if (self.fail) return error.WriteFailed;
+            if (std.mem.eql(u8, line, "err")) return error.BadReq;
+            try w.print("ok:{d}\n", .{line.len});
+        }
+        fn flush(io_w: *std.Io.Writer) std.Io.Writer.Error!void {
+            @as(*@This(), @fieldParentPtr("w", io_w)).flushes += 1;
+        }
+    };
+    const big = try std.testing.allocator.alloc(u8, MAX_LINE_BYTES);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    const in_s = try std.fmt.allocPrint(std.testing.allocator, "{s}\n{s}y\nerr\n \nfinal", .{ big, big });
+    defer std.testing.allocator.free(in_s);
+    var out_buf: [256]u8 = undefined;
+    var h = H{ .w = .{ .vtable = &.{ .drain = std.Io.Writer.fixedDrain, .flush = H.flush }, .buffer = &out_buf } };
+    var r: std.Io.Reader = .fixed(in_s);
+    try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
+    try std.testing.expectEqual([2]usize{ 3, 4 }, .{ h.calls, h.flushes });
+    try std.testing.expectEqualStrings("ok:262144\n{\"ok\":false,\"error\":\"line_too_long\"}\n{\"ok\":false,\"error\":\"BadReq\"}\nok:5\n", h.w.buffered());
+    r = .fixed(in_s[big.len + 1 .. big.len + 1 + MAX_LINE_BYTES + 1]);
+    h.w.end = 0;
+    try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}\n", h.w.buffered());
+    r = .fixed("x\n");
+    h.fail = true;
+    try std.testing.expectError(error.WriteFailed, processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb));
 }

@@ -125,4 +125,16 @@ test "re-entrant pool.dispatch completes without deadlock" {
     dispatch(4, &ctx, Ctx.outerFn);
     try std.testing.expect(ctx.outer.load(.monotonic) >= 1);
     try std.testing.expect(ctx.inner.load(.monotonic) >= 1);
+
+    // Zero-sized ctx, max_helpers == 0, and concurrent external dispatch callers.
+    const noop = struct {
+        fn run(_: void) void {}
+    }.run;
+    dispatch(0, {}, noop);
+    dispatch(2, {}, noop);
+    ctx.outer.store(0, .monotonic);
+    const t = try std.Thread.spawn(.{}, dispatch, .{ 2, &ctx, Ctx.outerFn });
+    dispatch(2, &ctx, Ctx.outerFn);
+    t.join();
+    try std.testing.expect(ctx.outer.load(.monotonic) >= 2);
 }

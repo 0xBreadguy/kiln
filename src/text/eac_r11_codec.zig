@@ -84,13 +84,7 @@ inline fn broadcastPalLane(pal: V8s, comptime k: usize) V16s {
 }
 
 /// Zero-multiply `@Vector(16, i16)` L1-min across all 8 palette entries, squaring once at the end.
-inline fn evalError16(
-    targets_s: V16s,
-    has_zero: bool,
-    base: i32,
-    step: i32,
-    table_idx: usize,
-) u32 {
+inline fn evalError16(targets_s: V16s, has_zero: bool, base: i32, step: i32, table_idx: usize) u32 {
     if (has_zero and base * 8 + 4 + MODIFIER_TABLE[table_idx][3] * step > 0) return std.math.maxInt(u32);
     const pal = computePalette(base, step, table_idx);
 
@@ -108,15 +102,7 @@ inline fn evalError16(
     return @reduce(.Add, lo * lo + hi * hi);
 }
 
-noinline fn computeIndices(
-    targets_s: V16s,
-    zero_mask: V16b,
-    has_zero: bool,
-    base: i32,
-    step: i32,
-    table_idx: usize,
-    out_indices: *[16]u3,
-) void {
+noinline fn computeIndices(targets_s: V16s, zero_mask: V16b, has_zero: bool, base: i32, step: i32, table_idx: usize, out_indices: *[16]u3) void {
     const pal = computePalette(base, step, table_idx);
     var best_d: V16u16 = @abs(broadcastPalLane(pal, 0) - targets_s);
     var best_k: V16u = @splat(0);
@@ -392,13 +378,7 @@ pub const QualityStats = struct {
 
 /// Encodes one 4-pixel-high block row `by` of `r8` into `out` (serial; no allocation).
 /// Caller guarantees `r8.len == width * height` and `out.len == byteSize(width, height)`.
-pub fn encodeBlockRow(
-    r8: []const u8,
-    out: []u8,
-    width: usize,
-    blocks_x: usize,
-    by: usize,
-) void {
+pub fn encodeBlockRow(r8: []const u8, out: []u8, width: usize, blocks_x: usize, by: usize) void {
     const y0 = by * 4;
     const r0_base = y0 * width;
     const r1_base = (y0 + 1) * width;
@@ -534,4 +514,12 @@ test "EAC R11 decodeImage rejects invalid dimensions and short buffers; decompre
     empty[0] ^= 1;
     try std.testing.expectError(error.BadTextAtlas, decompressStream(&empty, &.{}));
     try std.testing.expectError(error.BadTextAtlas, decompressStream(empty[0..7], &.{}));
+
+    var short_out: [1]u8 = undefined;
+    inline for ([_][]const u8{ &.{}, &.{ 1, 0, 0, 0 }, &.{ 9, 0, 0, 0, 1, 0, 0, 0 } }) |payload| {
+        var buf: [24]u8 = undefined;
+        @memcpy(buf[0..payload.len], payload);
+        std.mem.writeInt(u64, buf[payload.len..][0..8], std.hash.Wyhash.hash(0, payload), .little);
+        try std.testing.expectError(error.BadTextAtlas, decompressStream(buf[0 .. payload.len + 8], &short_out));
+    }
 }

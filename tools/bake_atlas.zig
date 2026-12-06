@@ -77,16 +77,8 @@ comptime {
 const KERN_N = atlas_mod.KERN_N;
 const GLYPHS_PER_FACE = atlas_mod.GLYPHS_PER_FACE;
 
-const FaceInput = struct {
-    px: f32,
-    subset: ?atlas_mod.GlyphSet = null,
-};
-
-const FontInput = struct {
-    path: []const u8,
-    faces: std.ArrayList(FaceInput),
-    subset: ?atlas_mod.GlyphSet = null,
-};
+const FaceInput = struct { px: f32, subset: ?atlas_mod.GlyphSet = null };
+const FontInput = struct { path: []const u8, faces: std.ArrayList(FaceInput), subset: ?atlas_mod.GlyphSet = null };
 
 const BakedSpec = struct { font_id: u16, px: f32, glyphs: atlas_mod.GlyphSet };
 
@@ -201,10 +193,7 @@ const TABLE_MAP = std.StaticStringMap(TableTag).initComptime(.{
 fn validateSfntBounds(blob: []const u8) !void {
     if (blob.len < 12 or blob.len > std.math.maxInt(i32)) return error.InvalidFontFile;
     const sfnt_ver = readBe(u32, blob, 0);
-    const valid_ver = sfnt_ver == 0x00010000 or
-        std.mem.eql(u8, blob[0..4], "OTTO") or
-        std.mem.eql(u8, blob[0..4], "true") or
-        std.mem.eql(u8, blob[0..4], "typ1");
+    const valid_ver = sfnt_ver == 0x00010000 or std.mem.eql(u8, blob[0..4], "OTTO") or std.mem.eql(u8, blob[0..4], "true") or std.mem.eql(u8, blob[0..4], "typ1");
     if (!valid_ver) return error.InvalidFontFile;
 
     const num_tables: usize = readBe(u16, blob, 4);
@@ -394,11 +383,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         atlas_w < 4 or atlas_w > atlas_mod.MAX_ATLAS_DIM or atlas_w % 4 != 0 or
         max_h < 8 or max_h > atlas_mod.MAX_ATLAS_DIM or max_h % 8 != 0)
     {
-        std.debug.print(USAGE_FMT, .{
-            atlas_mod.MAX_ATLAS_DIM,
-            atlas_mod.MAX_ATLAS_DIM,
-            atlas_mod.MAX_FONTS,
-        });
+        std.debug.print(USAGE_FMT, .{ atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_FONTS });
         return error.InvalidArguments;
     }
 
@@ -437,11 +422,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         for (f.faces.items) |face| {
             if (specs.items.len >= 256) return error.InvalidArguments;
-            try specs.append(allocator, .{
-                .font_id = @intCast(fi),
-                .px = face.px,
-                .glyphs = face.subset orelse f.subset orelse atlas_mod.GlyphSet.full,
-            });
+            try specs.append(allocator, .{ .font_id = @intCast(fi), .px = face.px, .glyphs = face.subset orelse f.subset orelse atlas_mod.GlyphSet.full });
         }
     }
 
@@ -461,14 +442,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
 
-    const Rect = struct {
-        w: u16,
-        h: u16,
-        pixels: []const u8,
-        x: u16 = 0,
-        y: u16 = 0,
-        parent: ?struct { index: usize, dx: u16, dy: u16 } = null,
-    };
+    const Rect = struct { w: u16, h: u16, pixels: []const u8, x: u16 = 0, y: u16 = 0, parent: ?struct { index: usize, dx: u16, dy: u16 } = null };
 
     const faces = try allocator.alloc(atlas_mod.BakedFace, specs.items.len);
     const glyph_rect = try allocator.alloc([GLYPHS_PER_FACE]?usize, specs.items.len);
@@ -700,9 +674,5 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer out_file.close(io);
     try out_file.writeStreamingAll(io, blob.written());
 
-    try writeStdout(
-        io,
-        "[kiln-bake-atlas] KLA1 {d}x{d} ({d} fonts, {d} faces, {d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, zero_leaks={d})\n",
-        .{ atlas_w, atlas_height, font_count, faces.len, eac.len / 1024, compressed.len / 1024, stats.rmse, stats.zero_leaks },
-    );
+    try writeStdout(io, "[kiln-bake-atlas] KLA1 {d}x{d} ({d} fonts, {d} faces, {d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, zero_leaks={d})\n", .{ atlas_w, atlas_height, font_count, faces.len, eac.len / 1024, compressed.len / 1024, stats.rmse, stats.zero_leaks });
 }

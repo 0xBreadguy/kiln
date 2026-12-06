@@ -113,17 +113,12 @@ fn benchReadback4k(allocator: std.mem.Allocator, io: std.Io) !void {
     {
         var all_in: [65536]f16 = undefined;
         var all_out: [65536]u16 = undefined;
-        for (0..65536) |bits| {
-            all_in[bits] = @bitCast(@as(u16, @intCast(bits)));
-        }
+        for (0..65536) |bits| all_in[bits] = @bitCast(@as(u16, @intCast(bits)));
         kiln.headless.readback.convertHalfFloatToRgba16Le(&all_in, &all_out, 16384, 1, false);
-        for (0..65536) |bits| {
-            const expected = refHalfToU16Le(all_in[bits]);
-            if (all_out[bits] != expected) {
-                std.debug.print("[bench:readback] FAIL at f16 bits 0x{x:0>4}: got {d}, expected {d}\n", .{ bits, all_out[bits], expected });
-                return error.ReadbackMismatch;
-            }
-        }
+        for (0..65536) |bits| if (all_out[bits] != refHalfToU16Le(all_in[bits])) {
+            std.debug.print("[bench:readback] FAIL at f16 bits 0x{x:0>4}\n", .{bits});
+            return error.ReadbackMismatch;
+        };
     }
 
     const w: usize = 3840;
@@ -153,14 +148,9 @@ fn benchReadback4k(allocator: std.mem.Allocator, io: std.Io) !void {
     // Warmup + Y-flip correctness verification on sampled pixels
     kiln.headless.readback.convertHalfFloatToRgba16Le(src.ptr, dst.ptr, w, h, true);
     for ([_]usize{ 0, 1, 7, 1080, 2159 }) |y| {
-        const sy = h - 1 - y;
-        for ([_]usize{ 0, 13, 1920, 3839 }) |x| {
-            for (0..4) |c| {
-                const got = dst[(y * w + x) * 4 + c];
-                const exp = refHalfToU16Le(src[(sy * w + x) * 4 + c]);
-                if (got != exp) return error.ReadbackFlipMismatch;
-            }
-        }
+        for ([_]usize{ 0, 13, 1920, 3839 }) |x| for (0..4) |c| {
+            if (dst[(y * w + x) * 4 + c] != refHalfToU16Le(src[((h - 1 - y) * w + x) * 4 + c])) return error.ReadbackFlipMismatch;
+        };
     }
 
     const med_flip = benchHalfConvert(io, src, dst, w, h, true);
@@ -499,12 +489,7 @@ const BenchViewport = struct {
     describe_count: usize = 0,
 
     fn hooks(self: *BenchViewport) kiln.gfx.viewport.ViewportHooks {
-        return .{
-            .ctx = self,
-            .prepare = prepareFn,
-            .describe = describeFn,
-            .teardown = teardownFn,
-        };
+        return .{ .ctx = self, .prepare = prepareFn, .describe = describeFn, .teardown = teardownFn };
     }
 
     fn release(self: *BenchViewport, gl_valid: bool) void {
@@ -526,8 +511,7 @@ const BenchViewport = struct {
             gl.glGenTextures(1, &self.tex);
             gl.glBindTexture(gl.GL_TEXTURE_2D, self.tex);
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, pw, ph, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-            gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+            inline for (.{ gl.GL_TEXTURE_MIN_FILTER, gl.GL_TEXTURE_MAG_FILTER }) |p| gl.glTexParameteri(gl.GL_TEXTURE_2D, p, gl.GL_LINEAR);
             gl.glGenFramebuffers(1, &self.fbo);
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo);
             gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.tex, 0);
@@ -586,20 +570,10 @@ fn buildDenseTimelineScene(layout: *kiln.layout.clay.LayoutContext, vp: *BenchVi
 
     // Top row: Inspector (left) + Keyed GpuViewport (right)
     cl.openElement(.{ .id = cl.id("top"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(420) }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 10 } });
-    cl.openElement(.{
-        .id = cl.id("inspector"),
-        .layout = .{ .sizing = .{ .width = cl.sizingFixed(360), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .padding = cl.paddingAll(10), .childGap = 6 },
-        .backgroundColor = cl.rgba(20, 23, 30, 255),
-        .cornerRadius = cl.cornerRadius(10),
-    });
+    cl.openElement(.{ .id = cl.id("inspector"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(360), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .padding = cl.paddingAll(10), .childGap = 6 }, .backgroundColor = cl.rgba(20, 23, 30, 255), .cornerRadius = cl.cornerRadius(10) });
     benchText(layout.fmt("Kiln Bench Frame #{d}", .{frame_idx}), 1, 20, .{ 240, 244, 250 });
     for (0..12) |row_i| {
-        cl.openElement(.{
-            .id = cl.idIndexed("prop", @intCast(row_i)),
-            .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(24) }, .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 } },
-            .backgroundColor = cl.rgba(30, 34, 44, 255),
-            .cornerRadius = cl.cornerRadius(4),
-        });
+        cl.openElement(.{ .id = cl.idIndexed("prop", @intCast(row_i)), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(24) }, .padding = .{ .left = 8, .right = 8, .top = 4, .bottom = 4 } }, .backgroundColor = cl.rgba(30, 34, 44, 255), .cornerRadius = cl.cornerRadius(4) });
         benchText(layout.fmt("Param {d}: {d}", .{ row_i, row_i + frame_idx % 10 }), 2, 14, .{ 190, 200, 220 });
         cl.closeElement();
     }
@@ -611,24 +585,13 @@ fn buildDenseTimelineScene(layout: *kiln.layout.clay.LayoutContext, vp: *BenchVi
     cl.closeElement(); // top
 
     // Bottom: Dense 20x20 timeline grid = 400 clip cards (rect + border + text = 1,200+ Clay commands)
-    cl.openElement(.{
-        .id = cl.id("timeline"),
-        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .childGap = 4, .padding = cl.paddingAll(6) },
-        .backgroundColor = cl.rgba(16, 18, 24, 255),
-        .cornerRadius = cl.cornerRadius(8),
-    });
+    cl.openElement(.{ .id = cl.id("timeline"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .childGap = 4, .padding = cl.paddingAll(6) }, .backgroundColor = cl.rgba(16, 18, 24, 255), .cornerRadius = cl.cornerRadius(8) });
     for (0..20) |track| {
         openRow("trk", track, 26, 4);
         for (0..20) |clip| {
             const idx = track * 20 + clip;
             const active = (idx == (frame_idx % 400));
-            cl.openElement(.{
-                .id = cl.idIndexed("clp", @intCast(idx)),
-                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(4) },
-                .backgroundColor = if (active) cl.rgba(217, 119, 6, 255) else cl.rgba(34 + @as(f32, @floatFromInt((track * 7) % 30)), 40, 54, 255),
-                .cornerRadius = cl.cornerRadius(4),
-                .border = .{ .color = cl.rgba(70, 80, 100, 180), .width = cl.borderAll(1) },
-            });
+            cl.openElement(.{ .id = cl.idIndexed("clp", @intCast(idx)), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(4) }, .backgroundColor = if (active) cl.rgba(217, 119, 6, 255) else cl.rgba(34 + @as(f32, @floatFromInt((track * 7) % 30)), 40, 54, 255), .cornerRadius = cl.cornerRadius(4), .border = .{ .color = cl.rgba(70, 80, 100, 180), .width = cl.borderAll(1) } });
             benchText(layout.fmt("C{d}", .{idx}), 2, 14, .{ 230, 235, 245 });
             cl.closeElement();
         }
@@ -824,14 +787,7 @@ const BenchCardPass = struct {
         if (self.vao != 0) gl.glDeleteVertexArrays(1, &self.vao);
     }
 
-    fn emit(
-        raw: *anyopaque,
-        r: *kiln.gfx.renderer.Renderer,
-        box: kiln.gfx.viewport.LogicalRect,
-        elem_id: u32,
-        data: ?*const anyopaque,
-        _: *const kiln.gfx.pass.PassFrame,
-    ) void {
+    fn emit(raw: *anyopaque, r: *kiln.gfx.renderer.Renderer, box: kiln.gfx.viewport.LogicalRect, elem_id: u32, data: ?*const anyopaque, _: *const kiln.gfx.pass.PassFrame) void {
         const self: *BenchCardPass = @ptrCast(@alignCast(raw));
         const label: *const []const u8 = @ptrCast(@alignCast(data.?));
         const fill = [4]f32{ 34.0 / 255.0, 40.0 / 255.0, 54.0 / 255.0, 1.0 };
@@ -878,12 +834,7 @@ fn buildImageGridScene(layout: *kiln.layout.clay.LayoutContext) clay.Clay_Render
     for (0..16) |row| {
         openRow("img-grid-row", row, null, 6);
         for (0..16) |col| {
-            cl.openElement(.{
-                .id = cl.idIndexed("img-cell", @intCast(row * 16 + col)),
-                .layout = .{ .sizing = .{ .width = cl.sizingFixed(56), .height = cl.sizingFixed(56) } },
-                .cornerRadius = cl.cornerRadius(6),
-                .image = .{ .imageData = layout.allocCustom(kiln.layout.custom.Image{ .key = layout.fmt("bench/img/{d}", .{row}) }) },
-            });
+            cl.openElement(.{ .id = cl.idIndexed("img-cell", @intCast(row * 16 + col)), .layout = .{ .sizing = .{ .width = cl.sizingFixed(56), .height = cl.sizingFixed(56) } }, .cornerRadius = cl.cornerRadius(6), .image = .{ .imageData = layout.allocCustom(kiln.layout.custom.Image{ .key = layout.fmt("bench/img/{d}", .{row}) }) } });
             cl.closeElement();
         }
         cl.closeElement();
@@ -901,11 +852,7 @@ fn buildPassCardScene(layout: *kiln.layout.clay.LayoutContext, pass: *BenchCardP
         openRow("pass-grid-row", row, 40, 6);
         for (0..20) |col| {
             const idx = row * 20 + col;
-            cl.openElement(.{
-                .id = cl.idIndexed("pass-card", @intCast(idx)),
-                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
-                .custom = .{ .customData = layout.allocCustom(kiln.layout.custom.CustomElement.customPass(&pass.pass, @ptrCast(&labels[idx]))) },
-            });
+            cl.openElement(.{ .id = cl.idIndexed("pass-card", @intCast(idx)), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .custom = .{ .customData = layout.allocCustom(kiln.layout.custom.CustomElement.customPass(&pass.pass, @ptrCast(&labels[idx]))) } });
             cl.closeElement();
         }
         cl.closeElement();
@@ -961,11 +908,7 @@ fn benchRendererExtensions(io: std.Io, gpu: *BenchGpuCtx) !void {
         var key_buf: [24]u8 = undefined;
         _ = try renderer.textures.uploadRgba(try std.fmt.bufPrint(&key_buf, "bench/img/{d}", .{t}), 8, 8, &texels, .{});
     }
-    const img_med = benchTimedScene(io, renderer, ext_warmup, ext_frames, null, layout, struct {
-        fn build(l: *kiln.layout.clay.LayoutContext) clay.Clay_RenderCommandArray {
-            return buildImageGridScene(l);
-        }
-    }.build);
+    const img_med = benchTimedScene(io, renderer, ext_warmup, ext_frames, null, layout, buildImageGridScene);
     if (renderer.image_draws == 0 or renderer.image_draws > 2 or renderer.draws > 3) return error.ImageLaneDrawCountGateFailed;
     const img_draws = renderer.draws;
     const img_image_draws = renderer.image_draws;

@@ -347,16 +347,7 @@ const PngLayout = struct {
         const twice = std.math.mul(usize, rpc_bytes, 2) catch return error.InvalidSize;
         const stride = std.math.add(usize, twice, 1024) catch return error.InvalidSize;
         const arena_bytes = std.math.mul(usize, stride, num_chunks) catch return error.InvalidSize;
-        return .{
-            .width = uw,
-            .height = uh,
-            .row_bytes = row_bytes,
-            .frame_bytes = frame_bytes,
-            .rpc = rpc,
-            .num_chunks = num_chunks,
-            .stride = stride,
-            .arena_bytes = arena_bytes,
-        };
+        return .{ .width = uw, .height = uh, .row_bytes = row_bytes, .frame_bytes = frame_bytes, .rpc = rpc, .num_chunks = num_chunks, .stride = stride, .arena_bytes = arena_bytes };
     }
 };
 
@@ -374,17 +365,7 @@ const EncodeJob = struct {
     oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn init(layout: PngLayout, rgba: []const u8, bottom_up: bool, chunks: []Chunk, out: []u8) EncodeJob {
-        return .{
-            .rgba = rgba,
-            .row_bytes = layout.row_bytes,
-            .height = layout.height,
-            .bottom_up = bottom_up,
-            .rows_per_chunk = layout.rpc,
-            .num_chunks = layout.num_chunks,
-            .chunks = chunks,
-            .out = out,
-            .stride = layout.stride,
-        };
+        return .{ .rgba = rgba, .row_bytes = layout.row_bytes, .height = layout.height, .bottom_up = bottom_up, .rows_per_chunk = layout.rpc, .num_chunks = layout.num_chunks, .chunks = chunks, .out = out, .stride = layout.stride };
     }
 };
 
@@ -587,14 +568,7 @@ fn combineChunkAdlers(chunks: []const Chunk) u32 {
     return combined;
 }
 
-fn finishPng(
-    allocator: std.mem.Allocator,
-    layout: PngLayout,
-    chunks: []const Chunk,
-    arena: ?[]const u8,
-    cache: ?[]const PngStreamEncoder.CachedChunk,
-    tail_idat: ?[]const u8,
-) ![]u8 {
+fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Chunk, arena: ?[]const u8, cache: ?[]const PngStreamEncoder.CachedChunk, tail_idat: ?[]const u8) ![]u8 {
     var total_bytes: usize = 8 + 25 + 12 + if (tail_idat) |t| 12 + t.len else 0;
     for (chunks) |ch| total_bytes += 12 + ch.len;
 
@@ -701,15 +675,7 @@ pub const PngStreamEncoder = struct {
         return .{ lo * row_bytes, hi * row_bytes };
     }
 
-    fn chunkRowsEqual(
-        cur: []const u8,
-        prev: []const u8,
-        row_bytes: usize,
-        height: usize,
-        y0: usize,
-        y1: usize,
-        bottom_up: bool,
-    ) bool {
+    fn chunkRowsEqual(cur: []const u8, prev: []const u8, row_bytes: usize, height: usize, y0: usize, y1: usize, bottom_up: bool) bool {
         // Include boundary row (y0 - 1) because adaptive Up filter on row y0 reads row y0 - 1.
         const r = rowByteRange(y0 -| 1, y1, row_bytes, height, bottom_up);
         return std.mem.eql(u8, cur[r[0]..r[1]], prev[r[0]..r[1]]);
@@ -853,6 +819,8 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
     }
 }
 
+var g_tmp_seq: std.atomic.Value(u32) = .init(0);
+
 /// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.
 /// Walks every parent component one segment at a time with `follow_symlinks = false` (`O_NOFOLLOW`),
 /// then writes an exclusively created sibling temp file (`O_CREAT | O_EXCL`) and atomically renames it.
@@ -885,12 +853,14 @@ pub fn writeBytesAtomicInDir(base_dir: std.Io.Dir, rel_path: []const u8, bytes: 
         }
     }
 
-    var tmp_buf: [640]u8 = undefined;
-    const tid = std.Thread.getCurrentId();
+    var tmp_buf: [40]u8 = undefined;
+    const tid: u64 = @intCast(std.Thread.getCurrentId());
     const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds)));
-    const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ basename, tid, ns }) catch return error.UnsafeOutputPath;
-
-    const file = try cur_dir.createFile(io, tmp_name, .{ .exclusive = true });
+    var tmp_name: []const u8 = undefined;
+    const file = for (0..16) |_| {
+        tmp_name = std.fmt.bufPrint(&tmp_buf, ".kiln.{x:0>16}.{x:0>8}.tmp", .{ ns ^ tid, g_tmp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
+        break cur_dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| if (err == error.PathAlreadyExists) continue else return err;
+    } else return error.PathAlreadyExists;
     errdefer cur_dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);
@@ -912,14 +882,7 @@ pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width
 }
 
 /// Captures `fbo` and writes it atomically to a validated relative path inside `base_dir`.
-pub fn captureFramebufferPngInDir(
-    allocator: std.mem.Allocator,
-    fbo: gl.GLuint,
-    width: i32,
-    height: i32,
-    base_dir: std.Io.Dir,
-    rel_path: []const u8,
-) !void {
+pub fn captureFramebufferPngInDir(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, base_dir: std.Io.Dir, rel_path: []const u8) !void {
     try validateSafeRelativePath(rel_path);
     const png_bytes = try captureFramebufferPngBytes(allocator, fbo, width, height);
     defer allocator.free(png_bytes);
@@ -940,32 +903,34 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
     var stream = PngStreamEncoder.init(allocator);
     defer stream.deinit();
 
-    // Frame 0 (cold) + Frame 1 (mutate row 15 — boundary row right before chunk 1!)
-    const f0 = try stream.encode(allocator, w, h, rgba);
-    defer allocator.free(f0);
-    rgba[15 * w * 4 + 12] ^= 0xFF;
-    const f1 = try stream.encode(allocator, w, h, rgba);
-    defer allocator.free(f1);
+    for ([_]bool{ false, true }) |bottom_up| {
+        const f0 = try (if (bottom_up) stream.encodeBottomUp(allocator, w, h, rgba) else stream.encode(allocator, w, h, rgba));
+        defer allocator.free(f0);
+        // Flip boundary row right before chunk 1 (top-down row 15) and before last chunk (bottom-up row 15 = h-16).
+        rgba[15 * w * 4 + 12] ^= 0xFF;
+        rgba[(h - 16) * w * 4 + 12] ^= 0xFF;
+        const f1 = try (if (bottom_up) stream.encodeBottomUp(allocator, w, h, rgba) else stream.encode(allocator, w, h, rgba));
+        defer allocator.free(f1);
 
-    // Inflate all IDAT chunks from f1 and verify valid zlib stream + exact raw length.
-    var idat: std.ArrayList(u8) = .empty;
-    defer idat.deinit(allocator);
-    var pos: usize = 8;
-    while (pos + 12 <= f1.len) {
-        const clen = std.mem.readInt(u32, f1[pos..][0..4], .big);
-        const ctype = f1[pos + 4 ..][0..4];
-        const payload = f1[pos + 8 ..][0..clen];
-        const expected_crc = std.mem.readInt(u32, f1[pos + 8 + clen ..][0..4], .big);
-        try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), expected_crc);
-        if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(allocator, payload);
-        pos += 12 + clen;
+        var idat: std.ArrayList(u8) = .empty;
+        defer idat.deinit(allocator);
+        var pos: usize = 8;
+        while (pos + 12 <= f1.len) {
+            const clen = std.mem.readInt(u32, f1[pos..][0..4], .big);
+            const ctype = f1[pos + 4 ..][0..4];
+            const payload = f1[pos + 8 ..][0..clen];
+            const expected_crc = std.mem.readInt(u32, f1[pos + 8 + clen ..][0..4], .big);
+            try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), expected_crc);
+            if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(allocator, payload);
+            pos += 12 + clen;
+        }
+        var in_r: std.Io.Reader = .fixed(idat.items);
+        var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
+        var inflated: std.Io.Writer.Allocating = .init(allocator);
+        defer inflated.deinit();
+        _ = try decomp.reader.streamRemaining(&inflated.writer);
+        try std.testing.expectEqual(h * (w * 4 + 1), inflated.written().len);
     }
-    var in_r: std.Io.Reader = .fixed(idat.items);
-    var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
-    var inflated: std.Io.Writer.Allocating = .init(allocator);
-    defer inflated.deinit();
-    _ = try decomp.reader.streamRemaining(&inflated.writer);
-    try std.testing.expectEqual(h * (w * 4 + 1), inflated.written().len);
 }
 
 test "PngStreamEncoder recovers cleanly from mid-stream OOM without stale slice corruption" {
@@ -1020,16 +985,24 @@ test "writeBytesAtomicInDir blocks intermediate symlink directory escapes" {
     defer tmp.cleanup();
     try tmp.dir.createDir(io, "outside", .default_dir);
     try tmp.dir.createDir(io, "jail", .default_dir);
-    var jail = try tmp.dir.openDir(io, "jail", .{});
+    var jail = try tmp.dir.openDir(io, "jail", .{ .iterate = true });
     defer jail.close(io);
     try jail.symLink(io, "../outside", "sub", .{ .is_directory = true });
 
     try std.testing.expectError(error.UnsafeOutputPath, writeBytesAtomicInDir(jail, "sub/escaped.png", "PNG"));
-    // Verify normal nested write inside jail succeeds.
+    // Verify normal nested write inside jail succeeds, and file-as-dir / long-name / failed-rename cleanup hold.
     try writeBytesAtomicInDir(jail, "nested/ok.png", "PNG");
-    const got = try jail.readFileAlloc(io, "nested/ok.png", std.testing.allocator, .limited(64));
-    defer std.testing.allocator.free(got);
-    try std.testing.expectEqualStrings("PNG", got);
+    var rbuf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("PNG", try jail.readFile(io, "nested/ok.png", &rbuf));
+    try std.testing.expectError(error.UnsafeOutputPath, writeBytesAtomicInDir(jail, "nested/ok.png/child.png", "PNG"));
+    const long_name: [240]u8 = @splat('a');
+    try writeBytesAtomicInDir(jail, &long_name, "1");
+    try writeBytesAtomicInDir(jail, &long_name, "2");
+    try std.testing.expectEqualStrings("2", try jail.readFile(io, &long_name, &rbuf));
+    try jail.createDir(io, "dir_target", .default_dir);
+    if (writeBytesAtomicInDir(jail, "dir_target", "PNG")) |_| return error.ExpectedError else |_| {}
+    var it = jail.iterate();
+    while (try it.next(io)) |e| try std.testing.expect(!std.mem.startsWith(u8, e.name, ".kiln."));
 }
 
 test "validateSafeRelativePath rejects absolute, traversal, and backslash paths" {

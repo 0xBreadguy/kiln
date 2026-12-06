@@ -185,13 +185,7 @@ fn packInt(comptime T: type, value: f32) !T {
     return @intFromFloat(v);
 }
 
-pub fn writeAtlasPrefix(
-    allocator: std.mem.Allocator,
-    writer: *std.Io.Writer,
-    geometry: AtlasHeader,
-    faces: []const BakedFace,
-    kern: []const [KERN_N * KERN_N]i16,
-) !void {
+pub fn writeAtlasPrefix(allocator: std.mem.Allocator, writer: *std.Io.Writer, geometry: AtlasHeader, faces: []const BakedFace, kern: []const [KERN_N * KERN_N]i16) !void {
     const meta_len = metadataByteLen(kern.len, faces.len);
     const metadata = try allocator.alloc(u8, meta_len);
     defer allocator.free(metadata);
@@ -274,12 +268,7 @@ fn inRange(v: f32, lo: f32, hi: f32) bool {
     return std.math.isFinite(v) and v >= lo and v <= hi;
 }
 
-pub fn decodeAtlasMetadata(
-    allocator: std.mem.Allocator,
-    parsed: ParsedAtlas,
-    faces: []BakedFace,
-    kern: [][KERN_N * KERN_N]i16,
-) !void {
+pub fn decodeAtlasMetadata(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16) !void {
     if (faces.len != parsed.header.face_count or kern.len != parsed.header.font_count) return error.BadTextAtlas;
     const meta_len = metadataByteLen(kern.len, faces.len);
     const metadata = try allocator.alloc(u8, meta_len);
@@ -485,6 +474,10 @@ pub const TextAtlas = struct {
 
         const t_upload = std.Io.Clock.awake.now(io);
         gl.glGenTextures(1, &self.tex_id);
+        errdefer {
+            gl.glDeleteTextures(1, &self.tex_id);
+            self.tex_id = 0;
+        }
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.tex_id);
         inline for (.{
             .{ gl.GL_TEXTURE_BASE_LEVEL, 0 },               .{ gl.GL_TEXTURE_MAX_LEVEL, 0 },

@@ -182,10 +182,7 @@ const HdrStageViewport = struct {
         } else {
             gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, w, h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
         }
-        inline for (.{
-            .{ gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR },    .{ gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR },
-            .{ gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE }, .{ gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE },
-        }) |p| gl.glTexParameteri(gl.GL_TEXTURE_2D, p[0], @intCast(p[1]));
+        inline for (.{ .{ gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR }, .{ gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR }, .{ gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE }, .{ gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE } }) |p| gl.glTexParameteri(gl.GL_TEXTURE_2D, p[0], @intCast(p[1]));
         gl.glGenFramebuffers(1, &fbo);
         errdefer gl.glDeleteFramebuffers(1, &fbo);
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
@@ -253,13 +250,7 @@ const HdrStageViewport = struct {
         const cy = vp.logical.y + vp.logical.h * self.focus_y.value;
         var val_buf: [64]u8 = undefined;
         const val = std.fmt.bufPrint(&val_buf, "{d:.2},{d:.2}", .{ self.focus_x.value, self.focus_y.value }) catch "";
-        out.emit(.{
-            .id = "stage.focus_target",
-            .role = .viewport_object,
-            .label = "HDR Focus Beacon",
-            .value = val,
-            .actions = .{ .click = true },
-        }, .{ .x = cx - 24, .y = cy - 24, .w = 48, .h = 48 });
+        out.emit(.{ .id = "stage.focus_target", .role = .viewport_object, .label = "HDR Focus Beacon", .value = val, .actions = .{ .click = true } }, .{ .x = cx - 24, .y = cy - 24, .w = 48, .h = 48 });
     }
 
     fn onInputCb(raw: *anyopaque, input: viewport_mod.ViewportInput) bool {
@@ -293,14 +284,8 @@ const DemoApp = struct {
     fn onEventCb(raw: *anyopaque, ev: host_types.Event) void {
         const self: *DemoApp = @ptrCast(@alignCast(raw));
         switch (ev) {
-            .pointer_down => |p| {
-                if (viewport_mod.mapPointerToViewport(self.boost_btn_bounds, p.x, p.y) != null) {
-                    self.toggleBoost();
-                }
-            },
-            .key_down => |k| {
-                if (k.key == .space) self.toggleBoost();
-            },
+            .pointer_down => |p| if (viewport_mod.mapPointerToViewport(self.boost_btn_bounds, p.x, p.y) != null) self.toggleBoost(),
+            .key_down => |k| if (k.key == .space) self.toggleBoost(),
             else => {},
         }
     }
@@ -316,53 +301,24 @@ const DemoApp = struct {
         const boost_btn_id = cl.id("controls.boost");
         const vp_id = cl.id("stage.viewport");
 
-        cl.openElement(.{
-            .id = cl.id("root"),
-            .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(24), .childGap = 20, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT },
-            .backgroundColor = cl.rgba(12, 11, 14, 255),
-        });
-
-        // Left inspector sidebar
-        cl.openElement(.{
-            .id = cl.id("sidebar"),
-            .layout = .{ .sizing = .{ .width = cl.sizingFixed(300), .height = cl.sizingGrow() }, .padding = cl.paddingAll(20), .childGap = 16, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM },
-            .backgroundColor = cl.rgba(22, 20, 26, 255),
-            .cornerRadius = cl.cornerRadius(16),
-        });
-
+        cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(24), .childGap = 20, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .backgroundColor = cl.rgba(12, 11, 14, 255) });
+        cl.openElement(.{ .id = cl.id("sidebar"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(300), .height = cl.sizingGrow() }, .padding = cl.paddingAll(20), .childGap = 16, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM }, .backgroundColor = cl.rgba(22, 20, 26, 255), .cornerRadius = cl.cornerRadius(16) });
         cl.text("KILN STUDIO", .{ .textColor = cl.rgba(242, 239, 234, 255), .fontId = kiln.text.atlas.trackedEm(1, 20, 0.10), .fontSize = 20 });
-
-        const focus_lbl = layout.fmt("Focus UV: {d:.2}, {d:.2}", .{ self.stage.focus_x.value, self.stage.focus_y.value });
-        cl.text(focus_lbl, .{ .textColor = cl.rgba(184, 177, 167, 255), .fontId = 2, .fontSize = 14 });
-
-        // Interactive boost toggle button
+        cl.text(layout.fmt("Focus UV: {d:.2}, {d:.2}", .{ self.stage.focus_x.value, self.stage.focus_y.value }), .{ .textColor = cl.rgba(184, 177, 167, 255), .fontId = 2, .fontSize = 14 });
         const btn_bg = if (self.boost_on) cl.rgba(230, 165, 74, 255) else cl.rgba(44, 40, 52, 255);
         const btn_fg = if (self.boost_on) cl.rgba(16, 14, 18, 255) else cl.rgba(242, 239, 234, 255);
-        cl.openElement(.{
-            .id = boost_btn_id,
-            .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(44) }, .padding = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER } },
-            .backgroundColor = btn_bg,
-            .cornerRadius = cl.cornerRadius(10),
-        });
+        cl.openElement(.{ .id = boost_btn_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(44) }, .padding = .{ .left = 16, .right = 16, .top = 10, .bottom = 10 }, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER } }, .backgroundColor = btn_bg, .cornerRadius = cl.cornerRadius(10) });
         cl.text(if (self.boost_on) "HDR Bloom: HIGH" else "HDR Bloom: NORMAL", .{ .textColor = btn_fg, .fontId = 1, .fontSize = 16 });
         sem.annotate(boost_btn_id, .{ .id = "controls.boost", .role = .toggle, .label = "HDR Bloom Boost", .value = if (self.boost_on) "high" else "normal", .focused = true, .actions = .{ .click = true } });
         cl.closeElement();
-
         cl.closeElement(); // sidebar
-
-        // Main custom multi-pass GPU viewport region
         const vp_elem = layout.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 1, .hooks = self.stage.hooks(), .retention = .dynamic }));
         cl.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .custom = .{ .customData = vp_elem } });
         sem.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .label = "HDR Multi-Pass Stage", .actions = .{ .click = true, .drag = true } });
         cl.closeElement();
-
         cl.closeElement(); // root
-
-        // Cache last known button bounds for interactive hit-test
         const bd = layout.getElementData(boost_btn_id);
-        if (bd.found) {
-            self.boost_btn_bounds = .{ .x = bd.boundingBox.x, .y = bd.boundingBox.y, .w = bd.boundingBox.width, .h = bd.boundingBox.height };
-        }
+        if (bd.found) self.boost_btn_bounds = .{ .x = bd.boundingBox.x, .y = bd.boundingBox.y, .w = bd.boundingBox.width, .h = bd.boundingBox.height };
     }
 
     fn callbacks(self: *DemoApp) kiln.headless.driver.AppCallbacks {
@@ -386,11 +342,7 @@ fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     {
         // Start at 640x480 for the ~35-frame spring settle (~5.3x fewer HDR+bloom pixels on software GL),
         // then exercise `{"op":"resize"}` up to 1280x720 before 720p snapshot, 4K export, and banding checks.
-        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
-            .width = 640,
-            .height = 480,
-            .dpr = 1.0,
-        }, DEMO_ATLAS, app.callbacks());
+        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, DEMO_ATLAS, app.callbacks());
         defer driver.deinit();
 
         var resp: std.Io.Writer.Allocating = .init(allocator);
@@ -583,21 +535,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     if (mode) |m| switch (m) {
-        .verify => {
-            try verifyHeadless(allocator, io);
-            return;
-        },
+        .verify => return verifyHeadless(allocator, io),
         .ndjson => {
             var app = DemoApp{};
             var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{}, DEMO_ATLAS, app.callbacks());
             defer driver.deinit();
-            try driver.runStdioLoop();
-            return;
+            return driver.runStdioLoop();
         },
     };
-    if (comptime build_options.enable_sdl3) {
-        try runInteractive(allocator, io);
-    } else {
-        try verifyHeadless(allocator, io);
-    }
+    return if (comptime build_options.enable_sdl3) runInteractive(allocator, io) else verifyHeadless(allocator, io);
 }

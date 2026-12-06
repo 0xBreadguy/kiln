@@ -191,12 +191,7 @@ const QuadPass = struct {
 
     fn init(self: *QuadPass) void {
         self.* = .{};
-        self.pass = .{
-            .ctx = self,
-            .instance_stride = @sizeOf(QuadInstance),
-            .emit = emitCard,
-            .draw = draw,
-        };
+        self.pass = .{ .ctx = self, .instance_stride = @sizeOf(QuadInstance), .emit = emitCard, .draw = draw };
     }
 
     fn deinit(self: *QuadPass) void {
@@ -311,21 +306,11 @@ fn buildImageScene(layout: *cl.LayoutContext, row: *ImageRow) clay.Clay_RenderCo
         .layout = .{ .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 10 },
     });
     for (0..8) |i| {
-        cl.openElement(.{
-            .id = cl.idIndexed("img", @intCast(i)),
-            .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
-            .backgroundColor = if (i == 7) cl.rgba(255, 128, 0, 255) else cl.rgba(0, 0, 0, 0),
-            .cornerRadius = cl.cornerRadius(if (i == 6) 14 else 0),
-            .image = .{ .imageData = layout.allocCustom(custom.Image{ .key = layout.fmt("chk/img/{d}", .{i}) }) },
-        });
+        cl.openElement(.{ .id = cl.idIndexed("img", @intCast(i)), .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } }, .backgroundColor = if (i == 7) cl.rgba(255, 128, 0, 255) else cl.rgba(0, 0, 0, 0), .cornerRadius = cl.cornerRadius(if (i == 6) 14 else 0), .image = .{ .imageData = layout.allocCustom(custom.Image{ .key = layout.fmt("chk/img/{d}", .{i}) }) } });
         cl.closeElement();
     }
     cl.closeElement();
-    cl.openElement(.{
-        .id = cl.id("img-emit-row"),
-        .layout = .{ .sizing = .{ .width = cl.sizingFixed(390), .height = cl.sizingFixed(40) } },
-        .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&row.pass, null)) },
-    });
+    cl.openElement(.{ .id = cl.id("img-emit-row"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(390), .height = cl.sizingFixed(40) } }, .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&row.pass, null)) } });
     cl.closeElement();
     cl.closeElement();
     return layout.endLayout();
@@ -417,17 +402,10 @@ fn buildCardScene(layout: *cl.LayoutContext, qp: *QuadPass, labels: *const [CARD
     layout.beginLayout();
     openRoot("card-root", 20, 8, null);
     for (0..5) |row_i| {
-        cl.openElement(.{
-            .id = cl.idIndexed("card-row", @intCast(row_i)),
-            .layout = .{ .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 8 },
-        });
+        cl.openElement(.{ .id = cl.idIndexed("card-row", @intCast(row_i)), .layout = .{ .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 8 } });
         for (0..8) |col_i| {
             const i = row_i * 8 + col_i;
-            cl.openElement(.{
-                .id = cl.idIndexed("card", @intCast(i)),
-                .layout = .{ .sizing = .{ .width = cl.sizingFixed(64), .height = cl.sizingFixed(64) } },
-                .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&qp.pass, @ptrCast(&labels[i]))) },
-            });
+            cl.openElement(.{ .id = cl.idIndexed("card", @intCast(i)), .layout = .{ .sizing = .{ .width = cl.sizingFixed(64), .height = cl.sizingFixed(64) } }, .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&qp.pass, @ptrCast(&labels[i]))) } });
             cl.closeElement();
         }
         cl.closeElement();
@@ -676,16 +654,8 @@ fn checkClip(env: CheckEnv) !void {
 
     layout.beginLayout();
     openRoot("clip-root", 40, 0, null);
-    cl.openElement(.{
-        .id = cl.id("clip-box"),
-        .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(60) } },
-        .clip = .{ .horizontal = true, .vertical = true },
-    });
-    cl.openElement(.{
-        .id = cl.id("clip-child"),
-        .layout = .{ .sizing = .{ .width = cl.sizingFixed(240), .height = cl.sizingFixed(60) } },
-        .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&scene.pass, null)) },
-    });
+    cl.openElement(.{ .id = cl.id("clip-box"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(60) } }, .clip = .{ .horizontal = true, .vertical = true } });
+    cl.openElement(.{ .id = cl.id("clip-child"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(240), .height = cl.sizingFixed(60) } }, .custom = .{ .customData = layout.allocCustom(custom.CustomElement.customPass(&scene.pass, null)) } });
     cl.closeElement();
     cl.closeElement();
     cl.closeElement();

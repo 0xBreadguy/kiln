@@ -217,4 +217,15 @@ test "json_scan tokenizes nested objects, SIMD ASCII strings, escapes, and numbe
     try std.testing.expectEqual(Token.array_end, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.object_end, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.end_of_document, try s.nextAllocMax(a, .alloc_if_needed, 1024));
+
+    const scanAll = struct {
+        fn run(src_in: []const u8, al: Allocator) !void {
+            var sc = Scanner{ .bytes = src_in };
+            defer sc.deinit(al);
+            while ((try sc.nextAllocMax(al, .alloc_if_needed, 64)) != .end_of_document) {}
+        }
+    }.run;
+    try scanAll("[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]", a);
+    inline for (.{ "[1,]", "{\"a\":1,}", "01" }) |bad| try std.testing.expectError(error.SyntaxError, scanAll(bad, a));
+    inline for (.{ "-", "1.", "1e+", "\"abc" }) |bad| try std.testing.expectError(error.UnexpectedEndOfInput, scanAll(bad, a));
 }

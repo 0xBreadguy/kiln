@@ -82,7 +82,7 @@ fn escape(s: []const u8) Error!Escape {
             const hi = try hex4(s[1..]);
             if (hi < 0xd800 or hi > 0xdfff) return .{ .code = hi, .used = 5 };
             if (hi >= 0xdc00) return error.SyntaxError;
-            if (s.len < 7) return error.UnexpectedEndOfInput;
+            if (s.len < 7) return if (s.len > 5 and s[5] != '\\') error.SyntaxError else error.UnexpectedEndOfInput;
             if (s[5] != '\\' or s[6] != 'u') return error.SyntaxError;
             const lo = try hex4(s[7..]);
             if (lo < 0xdc00 or lo > 0xdfff) return error.SyntaxError;
@@ -165,11 +165,9 @@ const Number = struct {
     }
 
     fn real(self: Number) ?f64 {
-        if (!self.float) return if (self.int()) |n| @floatFromInt(n) else null;
+        if (!self.float) if (self.int()) |n| return @floatFromInt(n);
         const separators: usize = 1 + @as(usize, @intFromBool(self.negative));
-        if (self.fractional_digits < decimal_powers.len and
-            self.raw.len <= 15 + separators)
-        {
+        if (self.float and self.fractional_digits < decimal_powers.len and self.raw.len <= 15 + separators) {
             const f = @as(f64, @floatFromInt(self.magnitude)) / decimal_powers[self.fractional_digits];
             return if (self.negative) -f else f;
         }
@@ -695,8 +693,24 @@ test "json_cursor parses schema fields, skips unknown nested objects, decodes su
     var tiny_buf: [8]u8 = undefined;
     try std.testing.expectError(error.StringTooLong, (try long.cur.text()).view(&tiny_buf));
 
-    // Finite f64 values that overflow f32 must return null instead of +/-inf
+    // Finite f64 values that overflow f32 must return null instead of +/-inf; 20-digit ints parse as f64.
     var inf = try initTestObj("{\"value\":1e100}", .value);
     defer inf.obj.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?f32, null), try inf.cur.real32());
+    var big_int = try initTestObj("{\"value\":10000000000000000000}", .value);
+    defer big_int.obj.deinit(std.testing.allocator);
+    try std.testing.expectApproxEqAbs(@as(f64, 1e19), (try big_int.cur.real()).?, 1e5);
+    inline for (.{ .{ "{\"op\":\"\\uD83C\"}", error.SyntaxError }, .{ "{\"op\":\"\\uD83C", error.UnexpectedEndOfInput } }) |case| {
+        var s = try initTestObj(case[0], .op);
+        defer s.obj.deinit(std.testing.allocator);
+        try std.testing.expectError(case[1], s.cur.text());
+    }
+    try std.testing.expectEqual(@as(?i64, 0), floatToIntClamped(i64, -0.0));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), floatToIntClamped(u64, 1e30));
+    try std.testing.expectEqual(@as(?i64, null), floatToIntClamped(i64, std.math.nan(f64)));
+    var extra = Cursor{ .a = std.testing.allocator, .rest = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k8\":9}" };
+    var extra_obj = Object{};
+    defer extra_obj.deinit(std.testing.allocator);
+    try std.testing.expect(try extra.begin('{'));
+    try std.testing.expectError(error.DuplicateField, extra.field(Field, &extra_obj));
 }
