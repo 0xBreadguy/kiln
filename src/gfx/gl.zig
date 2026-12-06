@@ -264,6 +264,11 @@ pub const c = struct {
     pub extern "c" fn glUniform2i(location: GLint, v0: GLint, v1: GLint) void;
     pub extern "c" fn glUniform3i(location: GLint, v0: GLint, v1: GLint, v2: GLint) void;
     pub extern "c" fn glUniform4i(location: GLint, v0: GLint, v1: GLint, v2: GLint, v3: GLint) void;
+    pub extern "c" fn glUniform1ui(location: GLint, v0: GLuint) void;
+    pub extern "c" fn glUniform2ui(location: GLint, v0: GLuint, v1: GLuint) void;
+    pub extern "c" fn glUniform3ui(location: GLint, v0: GLuint, v1: GLuint, v2: GLuint) void;
+    pub extern "c" fn glUniform4ui(location: GLint, v0: GLuint, v1: GLuint, v2: GLuint, v3: GLuint) void;
+    pub extern "c" fn glUniform1uiv(location: GLint, count: GLsizei, value: [*c]const GLuint) void;
     pub extern "c" fn glUniform1fv(location: GLint, count: GLsizei, value: [*c]const GLfloat) void;
     pub extern "c" fn glUniform2fv(location: GLint, count: GLsizei, value: [*c]const GLfloat) void;
     pub extern "c" fn glUniform3fv(location: GLint, count: GLsizei, value: [*c]const GLfloat) void;

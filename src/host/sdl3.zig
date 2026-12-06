@@ -23,7 +23,33 @@ pub const sdl = struct {
     pub const SDL_GLProfile = u32;
     pub const SDL_EventType = u32;
     pub const SDL_MouseWheelDirection = u32;
+    pub const SDL_AudioDeviceID = u32;
+    pub const SDL_AudioFormat = u32;
+    pub const SDL_AudioStream = opaque {};
+    pub const SDL_AudioSpec = extern struct {
+        format: SDL_AudioFormat,
+        channels: c_int,
+        freq: c_int,
+    };
+    pub const SDL_AudioStreamCallback = ?*const fn (userdata: ?*anyopaque, stream: ?*SDL_AudioStream, additional_amount: c_int, total_amount: c_int) callconv(.c) void;
+
+    pub const SDL_INIT_AUDIO: SDL_InitFlags = 0x00000010;
     pub const SDL_INIT_VIDEO: SDL_InitFlags = 0x00000020;
+
+    pub const SDL_AUDIO_UNKNOWN: SDL_AudioFormat = 0x0000;
+    pub const SDL_AUDIO_U8: SDL_AudioFormat = 0x0008;
+    pub const SDL_AUDIO_S8: SDL_AudioFormat = 0x8008;
+    pub const SDL_AUDIO_S16LE: SDL_AudioFormat = 0x8010;
+    pub const SDL_AUDIO_S16BE: SDL_AudioFormat = 0x9010;
+    pub const SDL_AUDIO_S32LE: SDL_AudioFormat = 0x8020;
+    pub const SDL_AUDIO_S32BE: SDL_AudioFormat = 0x9020;
+    pub const SDL_AUDIO_F32LE: SDL_AudioFormat = 0x8120;
+    pub const SDL_AUDIO_F32BE: SDL_AudioFormat = 0x9120;
+    pub const SDL_AUDIO_S16: SDL_AudioFormat = if (builtin.target.cpu.arch.endian() == .little) SDL_AUDIO_S16LE else SDL_AUDIO_S16BE;
+    pub const SDL_AUDIO_S32: SDL_AudioFormat = if (builtin.target.cpu.arch.endian() == .little) SDL_AUDIO_S32LE else SDL_AUDIO_S32BE;
+    pub const SDL_AUDIO_F32: SDL_AudioFormat = if (builtin.target.cpu.arch.endian() == .little) SDL_AUDIO_F32LE else SDL_AUDIO_F32BE;
+    pub const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: SDL_AudioDeviceID = 0xFFFFFFFF;
+    pub const SDL_AUDIO_DEVICE_DEFAULT_RECORDING: SDL_AudioDeviceID = 0xFFFFFFFE;
     pub const SDL_GL_RED_SIZE: SDL_GLAttr = 0;
     pub const SDL_GL_GREEN_SIZE: SDL_GLAttr = 1;
     pub const SDL_GL_BLUE_SIZE: SDL_GLAttr = 2;
@@ -155,7 +181,16 @@ pub const sdl = struct {
         padding: [128]u8,
     };
     pub extern "c" fn SDL_Init(flags: SDL_InitFlags) bool;
+    pub extern "c" fn SDL_InitSubSystem(flags: SDL_InitFlags) bool;
+    pub extern "c" fn SDL_QuitSubSystem(flags: SDL_InitFlags) void;
     pub extern "c" fn SDL_Quit() void;
+    pub extern "c" fn SDL_OpenAudioDeviceStream(devid: SDL_AudioDeviceID, spec: ?*const SDL_AudioSpec, callback: SDL_AudioStreamCallback, userdata: ?*anyopaque) ?*SDL_AudioStream;
+    pub extern "c" fn SDL_PauseAudioStreamDevice(stream: ?*SDL_AudioStream) bool;
+    pub extern "c" fn SDL_ResumeAudioStreamDevice(stream: ?*SDL_AudioStream) bool;
+    pub extern "c" fn SDL_DestroyAudioStream(stream: ?*SDL_AudioStream) void;
+    pub extern "c" fn SDL_ClearAudioStream(stream: ?*SDL_AudioStream) bool;
+    pub extern "c" fn SDL_GetAudioStreamQueued(stream: ?*SDL_AudioStream) c_int;
+    pub extern "c" fn SDL_PutAudioStreamData(stream: ?*SDL_AudioStream, buf: ?*const anyopaque, len: c_int) bool;
     pub extern "c" fn SDL_GetError() [*:0]const u8;
     pub extern "c" fn SDL_GL_SetAttribute(attr: SDL_GLAttr, value: c_int) bool;
     pub extern "c" fn SDL_CreateWindow(title: [*:0]const u8, w: c_int, h: c_int, flags: SDL_WindowFlags) ?*SDL_Window;
@@ -174,13 +209,28 @@ pub const sdl = struct {
 };
 
 comptime {
-    if (@sizeOf(sdl.SDL_Event) != 128) @compileError("SDL_Event ABI size mismatch");
-    if (@offsetOf(sdl.SDL_KeyboardEvent, "key") != 28) @compileError("SDL_KeyboardEvent.key offset mismatch");
-    if (@offsetOf(sdl.SDL_KeyboardEvent, "mod") != 32) @compileError("SDL_KeyboardEvent.mod offset mismatch");
-    if (@offsetOf(sdl.SDL_KeyboardEvent, "repeat") != 37) @compileError("SDL_KeyboardEvent.repeat offset mismatch");
-    if (@offsetOf(sdl.SDL_MouseMotionEvent, "x") != 28) @compileError("SDL_MouseMotionEvent.x offset mismatch");
-    if (@offsetOf(sdl.SDL_MouseButtonEvent, "button") != 24) @compileError("SDL_MouseButtonEvent.button offset mismatch");
-    if (@offsetOf(sdl.SDL_MouseWheelEvent, "x") != 24) @compileError("SDL_MouseWheelEvent.x offset mismatch");
+    if (@sizeOf(sdl.SDL_Event) != 128 or @alignOf(sdl.SDL_Event) != 8) @compileError("SDL_Event ABI layout mismatch");
+    for (.{
+        .{ sdl.SDL_AudioSpec, 12 },       .{ sdl.SDL_CommonEvent, 16 },      .{ sdl.SDL_WindowEvent, 32 },
+        .{ sdl.SDL_KeyboardEvent, 40 },   .{ sdl.SDL_MouseMotionEvent, 48 }, .{ sdl.SDL_MouseButtonEvent, 40 },
+        .{ sdl.SDL_MouseWheelEvent, 56 }, .{ sdl.SDL_QuitEvent, 16 },
+    }) |pair| if (@sizeOf(pair[0]) != pair[1]) @compileError("SDL3 struct size mismatch");
+    for (.{
+        .{ sdl.SDL_AudioSpec, "channels", 4 },         .{ sdl.SDL_AudioSpec, "freq", 8 },
+        .{ sdl.SDL_WindowEvent, "data1", 20 },         .{ sdl.SDL_WindowEvent, "data2", 24 },
+        .{ sdl.SDL_KeyboardEvent, "scancode", 24 },    .{ sdl.SDL_KeyboardEvent, "key", 28 },
+        .{ sdl.SDL_KeyboardEvent, "mod", 32 },         .{ sdl.SDL_KeyboardEvent, "raw", 34 },
+        .{ sdl.SDL_KeyboardEvent, "down", 36 },        .{ sdl.SDL_KeyboardEvent, "repeat", 37 },
+        .{ sdl.SDL_MouseMotionEvent, "state", 24 },    .{ sdl.SDL_MouseMotionEvent, "x", 28 },
+        .{ sdl.SDL_MouseMotionEvent, "y", 32 },        .{ sdl.SDL_MouseMotionEvent, "xrel", 36 },
+        .{ sdl.SDL_MouseMotionEvent, "yrel", 40 },     .{ sdl.SDL_MouseButtonEvent, "button", 24 },
+        .{ sdl.SDL_MouseButtonEvent, "down", 25 },     .{ sdl.SDL_MouseButtonEvent, "clicks", 26 },
+        .{ sdl.SDL_MouseButtonEvent, "x", 28 },        .{ sdl.SDL_MouseButtonEvent, "y", 32 },
+        .{ sdl.SDL_MouseWheelEvent, "x", 24 },         .{ sdl.SDL_MouseWheelEvent, "y", 28 },
+        .{ sdl.SDL_MouseWheelEvent, "direction", 32 }, .{ sdl.SDL_MouseWheelEvent, "mouse_x", 36 },
+        .{ sdl.SDL_MouseWheelEvent, "mouse_y", 40 },   .{ sdl.SDL_MouseWheelEvent, "integer_x", 44 },
+        .{ sdl.SDL_MouseWheelEvent, "integer_y", 48 },
+    }) |check| if (@offsetOf(check[0], check[1]) != check[2]) @compileError("SDL3 struct field offset mismatch");
 }
 
 pub const DesktopWindow = struct {
@@ -350,4 +400,24 @@ fn mapKey(k: sdl.SDL_Keycode) host.Key {
         '0'...'9' => @fromBackingInt(@backingInt(host.Key.num0) + @as(u16, @intCast(k - '0'))),
         else => .unknown,
     };
+}
+
+test "sdl3 event layout, key/button/mod mapping" {
+    var ev: sdl.SDL_Event = .{ .key = std.mem.zeroInit(sdl.SDL_KeyboardEvent, .{
+        .type = sdl.SDL_EVENT_KEY_DOWN,
+        .key = sdl.SDLK_KP_ENTER,
+        .mod = sdl.SDL_KMOD_LSHIFT | sdl.SDL_KMOD_RCTRL,
+        .down = true,
+        .repeat = true,
+    }) };
+    try std.testing.expectEqual(sdl.SDL_EVENT_KEY_DOWN, ev.type);
+    try std.testing.expectEqual(host.Key.enter, mapKey(ev.key.key));
+    try std.testing.expectEqual(host.Key.z, mapKey('z'));
+    try std.testing.expectEqual(host.Key.num9, mapKey('9'));
+    try std.testing.expectEqual(host.MouseButton.right, mapButton(sdl.SDL_BUTTON_RIGHT));
+    const mods = mapMods(ev.key.mod);
+    try std.testing.expect(mods.shift and mods.ctrl and !mods.alt and !mods.super);
+    ev = .{ .motion = std.mem.zeroInit(sdl.SDL_MouseMotionEvent, .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .x = @as(f32, 12.5) }) };
+    try std.testing.expectEqual(sdl.SDL_EVENT_MOUSE_MOTION, ev.common.type);
+    try std.testing.expectEqual(@as(f32, 12.5), ev.motion.x);
 }

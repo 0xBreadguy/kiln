@@ -65,6 +65,7 @@ test {
     _ = headless.png;
     _ = headless.readback;
     _ = headless.driver;
+    _ = host.sdl3;
     _ = pool;
 }
 

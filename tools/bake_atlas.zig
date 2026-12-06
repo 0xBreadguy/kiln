@@ -55,6 +55,16 @@ const stb = struct {
     pub extern fn stbtt_MakeGlyphBitmap(info: *const stbtt_fontinfo, output: [*]u8, out_w: c_int, out_h: c_int, out_stride: c_int, scale_x: f32, scale_y: f32, glyph: c_int) callconv(.c) void;
 };
 
+comptime {
+    const P = @sizeOf(?*anyopaque);
+    if (@sizeOf(stb.stbtt__buf) != P + 8 or @offsetOf(stb.stbtt__buf, "cursor") != P) @compileError("stbtt__buf ABI mismatch");
+    if (@sizeOf(stb.stbtt_fontinfo) != 8 * P + 104 or @offsetOf(stb.stbtt_fontinfo, "head") != 2 * P + 12 or
+        @offsetOf(stb.stbtt_fontinfo, "cff") != 2 * P + 56 or @offsetOf(stb.stbtt_fontinfo, "fdselect") != 7 * P + 96)
+    {
+        @compileError("stbtt_fontinfo ABI mismatch");
+    }
+}
+
 const KERN_N = atlas_mod.KERN_N;
 const GLYPHS_PER_FACE = atlas_mod.GLYPHS_PER_FACE;
 

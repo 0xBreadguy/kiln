@@ -1607,14 +1607,14 @@ fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: 
     inline for (info.field_names, info.field_types, 0..) |name, FieldType, attr| {
         const spec = comptime fieldAttribSpec(FieldType);
         gl.glEnableVertexAttribArray(attr);
-        if (comptime !gl_mod.is_macos) if (separate_bindings) {
+        if ((comptime !gl_mod.is_macos) and separate_bindings) {
             gl.glVertexAttribFormat(attr, spec.len, spec.gl_type, spec.normalized, @offsetOf(Instance, name));
             gl.glVertexAttribBinding(attr, 0);
-            continue;
-        };
-        gl.glVertexAttribDivisor(attr, 1);
+        } else {
+            gl.glVertexAttribDivisor(attr, 1);
+        }
     }
-    if (comptime !gl_mod.is_macos) if (separate_bindings) gl.glVertexBindingDivisor(0, 1);
+    if ((comptime !gl_mod.is_macos) and separate_bindings) gl.glVertexBindingDivisor(0, 1);
 }
 
 fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, separate_bindings: bool) void {

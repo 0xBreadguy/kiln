@@ -673,6 +673,7 @@ fn initHalfToU16Lut() void {
 
 const use_hw_f16_simd = (builtin.cpu.arch == .aarch64) or
     (builtin.cpu.arch == .x86_64 and builtin.cpu.has(.x86, .f16c));
+const use_x86_nt_asm = (builtin.cpu.arch == .x86_64) and (builtin.zig_backend == .stage2_llvm);
 
 inline fn convertVec8Hw(h: @Vector(8, f16)) @Vector(8, u16) {
     const VF = @Vector(8, f32);
@@ -686,7 +687,7 @@ inline fn convertVec8Hw(h: @Vector(8, f16)) @Vector(8, u16) {
 }
 
 inline fn storeNt16(ptr: [*]u16, v: @Vector(8, u16)) void {
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime use_x86_nt_asm) {
         asm volatile ("movntdq %[val], (%[p])"
             :
             : [p] "r" (ptr),
@@ -733,11 +734,11 @@ inline fn convertRowsImpl(
         }
         while (i < row_elems) : (i += 1) drow[i] = lut[srow[i]];
     }
-    if (comptime nt) asm volatile ("sfence" ::: .{ .memory = true });
+    if (comptime nt and use_x86_nt_asm) asm volatile ("sfence" ::: .{ .memory = true });
 }
 
 fn convertRowsRange(src_bits: [*]const u16, dst_u16: [*]u16, row_elems: usize, total_height: usize, y_start: usize, y_end: usize, flip_y: bool, use_nt: bool) void {
-    if (comptime builtin.cpu.arch == .x86_64) if (use_nt) return convertRowsImpl(true, src_bits, dst_u16, row_elems, total_height, y_start, y_end, flip_y);
+    if (comptime use_x86_nt_asm) if (use_nt) return convertRowsImpl(true, src_bits, dst_u16, row_elems, total_height, y_start, y_end, flip_y);
     convertRowsImpl(false, src_bits, dst_u16, row_elems, total_height, y_start, y_end, flip_y);
 }
 
@@ -775,7 +776,7 @@ fn parallelCopyBytes(src: [*]const u8, dst: [*]u8, total: usize) void {
         src: [*]const u8,
         dst: [*]u8,
         fn run(c: @This(), off: usize, end: usize) void {
-            if (comptime builtin.cpu.arch == .x86_64) {
+            if (comptime use_x86_nt_asm) {
                 var i: usize = 0;
                 const len = end - off;
                 const d = c.dst + off;
@@ -806,7 +807,7 @@ pub fn convertHalfFloatToRgba16Le(
     const src_bits: [*]const u16 = @ptrCast(src_f16);
     const row_elems = width * 4;
     const total_pixels = width * height;
-    const use_nt = (builtin.cpu.arch == .x86_64) and (total_pixels >= 262_144);
+    const use_nt = use_x86_nt_asm and (total_pixels >= 262_144);
 
     if (height >= 64 and total_pixels >= 262_144) {
         const ConvertCtx = struct {
