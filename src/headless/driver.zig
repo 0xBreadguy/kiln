@@ -14,8 +14,10 @@ const loop_mod = @import("../loop.zig");
 pub const MAX_VIEWPORT_DIM: i32 = 8192;
 pub const MAX_VIEWPORT_PIXELS: u64 = 8192 * 4320; // 8K UHD budget
 pub const MAX_PROBES_PER_SNAPSHOT: usize = 256;
-pub const MAX_SEEK_FRAMES: u64 = 10_000;
-pub const MAX_SETTLE_FRAMES: u64 = 1_000;
+pub const MAX_SEEK_FRAMES: u64 = 3_600;
+pub const MAX_SETTLE_FRAMES: u64 = 600;
+pub const MAX_DRAG_STEPS: u32 = 120;
+pub const MAX_ACTION_DELTA: f32 = 16_384.0;
 
 pub const SessionConfig = struct {
     width: i32 = 1920,
@@ -51,7 +53,7 @@ pub const HeadlessDriver = struct {
     clear_color: [4]f32,
     app: AppCallbacks,
     settled: bool = false,
-    output_dir: ?[]u8 = null,
+    output_dir_fd: ?std.fs.Dir = null,
 
     fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
         if (width <= 0 or height <= 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) {
@@ -64,9 +66,16 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, cfg: SessionConfig, atlas_blob: ?[]const u8, app: AppCallbacks) !HeadlessDriver {
-        const safe_dpr = try validateViewport(cfg.width, cfg.height, @max(cfg.dpr, 0.25));
-        const out_dir_copy = if (cfg.output_dir) |d| try allocator.dupe(u8, d) else null;
-        errdefer if (out_dir_copy) |d| allocator.free(d);
+        const safe_dpr = try validateViewport(cfg.width, cfg.height, cfg.dpr);
+        // Pin trusted output directory as an open FD at init so pathname swaps cannot escape it.
+        var out_dir_fd: ?std.fs.Dir = if (cfg.output_dir) |d|
+            if (std.fs.path.isAbsolute(d))
+                try std.fs.openDirAbsolute(d, .{ .no_follow = true })
+            else
+                try std.fs.cwd().openDir(d, .{ .no_follow = true })
+        else
+            null;
+        errdefer if (out_dir_fd) |*fd| fd.close();
 
         var egl_ctx = try egl_mod.EglHeadless.init(.{ .width = cfg.width, .height = cfg.height });
         errdefer egl_ctx.deinit();
@@ -106,12 +115,12 @@ pub const HeadlessDriver = struct {
             .dpr = safe_dpr,
             .clear_color = cfg.clear_color,
             .app = app,
-            .output_dir = out_dir_copy,
+            .output_dir_fd = out_dir_fd,
         };
     }
 
     pub fn deinit(self: *HeadlessDriver) void {
-        if (self.output_dir) |d| self.allocator.free(d);
+        if (self.output_dir_fd) |*fd| fd.close();
         self.semantics.deinit();
         self.layout_ctx.deinit();
         self.renderer.deinit();
@@ -179,19 +188,12 @@ pub const HeadlessDriver = struct {
         self.pacer.invalidate();
     }
 
-    /// Captures the current framebuffer to a validated relative path inside `output_dir` (default `.`),
-    /// writing via an exclusive temp file + atomic rename so protocol clients cannot traverse or overwrite symlinks.
+    /// Captures the current framebuffer to a validated relative path inside the pinned `output_dir` FD
+    /// (default `.`), walking every directory segment with `no_follow = true` and writing via an
+    /// exclusive temp file + atomic rename.
     pub fn capturePng(self: *HeadlessDriver, rel_path: []const u8) !void {
-        if (self.output_dir) |dir_path| {
-            var dir = if (std.fs.path.isAbsolute(dir_path))
-                try std.fs.openDirAbsolute(dir_path, .{})
-            else
-                try std.fs.cwd().openDir(dir_path, .{});
-            defer dir.close();
-            try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, dir, rel_path);
-        } else {
-            try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, std.fs.cwd(), rel_path);
-        }
+        const base = self.output_dir_fd orelse std.fs.cwd();
+        try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, base, rel_path);
     }
 
     pub fn probePixel(self: *const HeadlessDriver, x: i32, y: i32) [4]u8 {
@@ -263,15 +265,15 @@ pub const HeadlessDriver = struct {
             .max_frames => max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
             .width => width = try cur.signed(i32),
             .height => height = try cur.signed(i32),
-            .dpr => dpr = (try cur.real32()) orelse self.dpr,
-            .dx => dx = (try cur.real32()) orelse 0,
-            .dy => dy = (try cur.real32()) orelse 0,
-            .steps => steps = @max(1, (try cur.uint(u32, 600)) orelse 1),
+            .dpr => dpr = (try cur.real32()) orelse return error.InvalidDimensions,
+            .dx => dx = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
+            .dy => dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
+            .steps => steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1),
             .from => {
                 if (try cur.begin('[')) {
                     var pair = cursor_mod.Array{};
-                    if (try cur.nextElement(&pair)) from_uv[0] = (try cur.real32()) orelse 0.5;
-                    if (try cur.nextElement(&pair)) from_uv[1] = (try cur.real32()) orelse 0.5;
+                    if (try cur.nextElement(&pair)) from_uv[0] = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, 0.0, 1.0);
+                    if (try cur.nextElement(&pair)) from_uv[1] = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, 0.0, 1.0);
                     while (try cur.nextElement(&pair)) try cur.skip();
                 }
             },

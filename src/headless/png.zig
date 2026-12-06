@@ -730,13 +730,12 @@ pub const PngStreamEncoder = struct {
 
         if (self.width != uw or self.height != uh or self.bottom_up != bottom_up or self.num_chunks != num_chunks) {
             self.clearCache();
-            self.prev_rgba = try self.allocator.alloc(u8, frame_bytes);
-            errdefer {
-                self.allocator.free(self.prev_rgba);
-                self.prev_rgba = &.{};
-            }
-            self.cache = try self.allocator.alloc(CachedChunk, num_chunks);
-            for (self.cache) |*ch| ch.* = .{};
+            const new_prev = try self.allocator.alloc(u8, frame_bytes);
+            errdefer self.allocator.free(new_prev);
+            const new_cache = try self.allocator.alloc(CachedChunk, num_chunks);
+            for (new_cache) |*ch| ch.* = .{};
+            self.prev_rgba = new_prev;
+            self.cache = new_cache;
             self.width = uw;
             self.height = uh;
             self.rpc = rpc;
@@ -905,21 +904,34 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
     }
 }
 
-/// Writes `bytes` to a validated relative path inside `base_dir` via an exclusively created
-/// sibling temp file + atomic rename (never following a final-component symlink to truncate a target).
+/// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.
+/// Walks every parent component one segment at a time with `no_follow = true` (`O_NOFOLLOW`),
+/// then writes an exclusively created sibling temp file (`O_CREAT | O_EXCL`) and atomically renames it.
 pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: []const u8) !void {
     try validateSafeRelativePath(rel_path);
     const parent_rel = std.fs.path.dirname(rel_path);
     const basename = std.fs.path.basename(rel_path);
 
-    var target_dir: std.fs.Dir = base_dir;
-    var opened_sub: ?std.fs.Dir = null;
-    defer if (opened_sub) |*d| d.close();
+    var cur_dir: std.fs.Dir = base_dir;
+    var owns_cur = false;
+    defer if (owns_cur) cur_dir.close();
+
     if (parent_rel) |sub| {
         if (sub.len > 0) {
-            try base_dir.makePath(sub);
-            opened_sub = try base_dir.openDir(sub, .{});
-            target_dir = opened_sub.?;
+            var seg_it = std.mem.splitScalar(u8, sub, '/');
+            while (seg_it.next()) |seg| {
+                cur_dir.makeDir(seg) catch |err| switch (err) {
+                    error.PathAlreadyExists => {},
+                    else => return err,
+                };
+                const next_dir = cur_dir.openDir(seg, .{ .no_follow = true }) catch |err| switch (err) {
+                    error.SymLinkLoop, error.NotDir => return error.UnsafeOutputPath,
+                    else => return err,
+                };
+                if (owns_cur) cur_dir.close();
+                cur_dir = next_dir;
+                owns_cur = true;
+            }
         }
     }
 
@@ -928,13 +940,13 @@ pub fn writeBytesAtomicInDir(base_dir: std.fs.Dir, rel_path: []const u8, bytes: 
     const ns: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
     const tmp_name = std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ basename, tid, ns }) catch return error.UnsafeOutputPath;
 
-    const file = try target_dir.createFile(tmp_name, .{ .exclusive = true });
-    errdefer target_dir.deleteFile(tmp_name) catch {};
+    const file = try cur_dir.createFile(tmp_name, .{ .exclusive = true });
+    errdefer cur_dir.deleteFile(tmp_name) catch {};
     {
         defer file.close();
         try file.writeAll(bytes);
     }
-    try target_dir.rename(tmp_name, basename);
+    try cur_dir.rename(tmp_name, basename);
 }
 
 pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, out_path: []const u8) !void {
@@ -1057,6 +1069,38 @@ test "PngStreamEncoder recovers cleanly from mid-stream OOM without stale slice 
     const f2 = try stream.encode(std.testing.allocator, w, h, rgba_a);
     defer std.testing.allocator.free(f2);
     try std.testing.expect(f2.len > 32);
+
+    // 4. Dimension change + OOM during first dirty chunk growth must NOT free prev_rgba via
+    //    function-scoped errdefer; subsequent retry at the new dimensions must succeed cleanly.
+    const w2: usize = 256;
+    const h2: usize = 256;
+    const rgba_c = try std.testing.allocator.alloc(u8, w2 * h2 * 4);
+    defer std.testing.allocator.free(rgba_c);
+    @memset(rgba_c, 0x33);
+    // Allow prev_rgba + cache allocations (+2), then fail on first chunk buffer alloc.
+    fail_state.fail_index = fail_state.alloc_index + 2;
+    try std.testing.expectError(error.OutOfMemory, stream.encode(std.testing.allocator, w2, h2, rgba_c));
+    fail_state.fail_index = std.math.maxInt(usize);
+    const f3 = try stream.encode(std.testing.allocator, w2, h2, rgba_c);
+    defer std.testing.allocator.free(f3);
+    try std.testing.expect(f3.len > 32);
+}
+
+test "writeBytesAtomicInDir blocks intermediate symlink directory escapes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("outside");
+    try tmp.dir.makeDir("jail");
+    var jail = try tmp.dir.openDir("jail", .{});
+    defer jail.close();
+    try jail.symLink("../outside", "sub", .{ .is_directory = true });
+
+    try std.testing.expectError(error.UnsafeOutputPath, writeBytesAtomicInDir(jail, "sub/escaped.png", "PNG"));
+    // Verify normal nested write inside jail succeeds.
+    try writeBytesAtomicInDir(jail, "nested/ok.png", "PNG");
+    const got = try jail.readFileAlloc(std.testing.allocator, "nested/ok.png", 64);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("PNG", got);
 }
 
 test "validateSafeRelativePath rejects absolute, traversal, and backslash paths" {
