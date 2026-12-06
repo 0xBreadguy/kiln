@@ -321,3 +321,36 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 All `png` paths accepted by `snapshot` and `export_frame` are confined to `SessionConfig.output_dir` (default `null` = current working directory, opened and pinned as an OS directory descriptor at `HeadlessDriver.init()` via `pinOutputDir()` with `no_follow = true` so subsequent `chdir` calls cannot relocate the jail).
 
 `validateSafeRelativePath()` and `writeBytesAtomicInDir()` reject empty or >512-byte paths, absolute paths, `.` / `..` / empty segments, backslashes, `:` drive prefixes, NUL bytes, and intermediate directory symlinks with `error.UnsafeOutputPath` (`{"ok":false,"error":"UnsafeOutputPath"}`). Valid writes create an exclusive sibling temp file and atomically rename it into place.
+
+---
+
+## 7. Performance Guidelines & Design Trade-offs
+
+Practical rules for keeping Kiln consumers on the fast path, plus the intentional trade-offs baked into the engine.
+
+### Staying on the Fast Path
+
+1. **Use retained replay whenever layout hasn't changed (`replayStable` / `replayPatched`):**
+   - Full Clay layout + VBO rebuild on a 1,200-command screen costs ~`200–250 µs` on CPU. When geometry is unchanged, gate on `renderer.retainedFrameValid()` and call `replayStable()`, or update active selection/hover/progress bars in place with `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()` (~`3–6 µs` CPU, zero layout, partial `glBufferSubData` upload).
+   - Avoid mutating `Renderer.textures` (uploading, removing, or evicting) during frames you expect to replay: any `TextureCache` mutation increments `revision_counter` and invalidates retained replay for image-bearing frames.
+2. **Use `.keyed` retention on `GpuViewport` when offscreen scenes aren't animating every frame:**
+   - `.dynamic` re-runs `prepare()` every frame and disables retained replay (`hasDynamicContent() == true`). Use `.retention = .{ .keyed = state_hash }` returning `.texture` so Kiln caches the resolved texture and skips offscreen passes during idle/UI-only edits.
+3. **Prefer `CustomPass` over `AppCustomDraw` for repeated custom widgets:**
+   - `AppCustomDraw` costs one draw call and one full GL state restore per element. `CustomPass` merges every non-overlapping element sharing the same `*const CustomPass` into a single instanced `PassRun` on Kiln's frame VBO.
+   - Keep `CustomPass.retention = .retained` unless the shader depends on per-frame uniforms outside the queued instance data.
+4. **Work with the 4-lane batch order (`rects → images → custom pass → text`):**
+   - Non-overlapping elements across those four lanes merge into a single batch. Only overlapping primitives that invert lane order (e.g., an SDF rect drawn *over* earlier text or an earlier `CustomPass` instance), scissor changes, or non-batched elements (`scrim`, `alpha_hole`, `gpu_viewport`, `app_custom`) split a batch.
+   - Prefer `TextureCache.uploadRgbaSubRect()` over CPU-side cropping buffers, and keep distinct textures per image batch within `IMAGE_TEXTURE_SLOTS` (8) when minimizing draw calls matters.
+5. **Subset large display fonts at bake time (`FontBakeEntry.subset` / `subset_sizes`):**
+   - Full 329-glyph faces at 48–64 px eat atlas height quickly. Bake full coverage at UI body sizes and restrict large display/counter sizes to the glyphs actually rendered (e.g., digits and punctuation).
+6. **Pick the right headless capture path:**
+   - For video/encoder pipelines, use `ReadbackRing` with `PixelFormat.nv12` or `p010` + `pushTextureAndMap()` (GPU-packed planar layout cuts PBO readback bandwidth by 62.5–81.3% with zero CPU conversion).
+   - For sequential PNG frame dumps, reuse `PngStreamEncoder` across frames rather than calling one-shot `writePng()` so unchanged 16-row bands skip filtering, Huffman coding, and CRC-32.
+7. **Build release binaries with `-Doptimize=ReleaseFast` (and `strip` for distribution):**
+   - `build.zig` automatically switches Clay C to `-O3` under `ReleaseFast`. On freestanding `wasm32`, import only `kiln-core` so libc and Clay stay out of the module.
+
+### Intentional Architectural Trade-offs
+
+- **Analytic SDF rects vs. CPU triangle tessellation:** Kiln evaluates rounded corners, borders, glow, and IGN dithering per fragment instead of tessellating tens of thousands of triangles on the CPU every frame. This keeps CPU rebuilds tiny, eliminates per-frame index/vertex churn, enables `~3–6 µs` dirty-patch replay, and produces crisp resolution-independent corners with zero dark-gradient banding — at the cost of slightly higher fragment ALU on full-screen overdraw layers. On fill-rate-constrained 4K or mobile/TV GPUs, avoid stacking redundant full-screen translucent rects.
+- **Pre-baked `KLA1` Latin atlases vs. runtime text shaping:** `kiln-bake-atlas` pre-rasterizes 329 ASCII + Latin-1/Extended-A glyphs + ASCII kerning tables into EAC-R11 + LZ4 at build time, removing FreeType/HarfBuzz/`stb_truetype` from target binaries and runtime hot paths. That keeps full stripped binaries around `~1.2–1.3 MB` (including embedded fonts), with the explicit trade-off that Kiln does not perform runtime HarfBuzz shaping for complex scripts (CJK, Arabic/RTL, Indic ligatures).
+- **Explicit consumer-owned shaders for app-specific materials:** Kiln keeps its core `SdfInstance` compact (88 B) and general-purpose rather than adding domain-specific ubershader branches. Consumer materials should compose `SD_ROUNDED_BOX_GLSL` and `DITHER_GLSL` inside a consumer-owned `CustomPass`.
