@@ -55,6 +55,7 @@ pub fn main() !void {
     var out_path: ?[]const u8 = null;
     var atlas_w: usize = atlas_mod.DEFAULT_ATLAS_W;
     var max_h: usize = atlas_mod.DEFAULT_ATLAS_W;
+    var min_space_em: f32 = 0.27;
     var fonts = std.ArrayList(FontInput).init(allocator);
 
     var arg_i: usize = 1;
@@ -69,6 +70,13 @@ pub fn main() !void {
         } else if (std.mem.eql(u8, a, "--max-height") and arg_i + 1 < args.len) {
             arg_i += 1;
             max_h = try std.fmt.parseInt(usize, args[arg_i], 10);
+        } else if (std.mem.eql(u8, a, "--min-space-em") and arg_i + 1 < args.len) {
+            arg_i += 1;
+            min_space_em = try std.fmt.parseFloat(f32, args[arg_i]);
+            if (!std.math.isFinite(min_space_em) or min_space_em < 0.0 or min_space_em > 2.0) {
+                std.debug.print("invalid --min-space-em: {s} (expected finite float in 0..2)\n", .{args[arg_i]});
+                return error.InvalidArguments;
+            }
         } else if (std.mem.eql(u8, a, "--font") and arg_i + 1 < args.len) {
             arg_i += 1;
             try fonts.append(try parseFontSpec(allocator, args[arg_i]));
@@ -92,6 +100,7 @@ pub fn main() !void {
     const font_count = fonts.items.len;
     const blobs = try allocator.alloc([]u8, font_count);
     const infos = try allocator.alloc(stb.stbtt_fontinfo, font_count);
+    const font_min_space_units = try allocator.alloc(c_int, font_count);
     var specs = std.ArrayList(BakedSpec).init(allocator);
 
     for (fonts.items, 0..) |f, fi| {
@@ -102,6 +111,35 @@ pub fn main() !void {
         defer file.close();
         blobs[fi] = try file.readToEndAlloc(allocator, 32 * 1024 * 1024);
         if (stb.stbtt_InitFont(&infos[fi], blobs[fi].ptr, 0) == 0) return error.FontInitFailed;
+
+        // Detect monospaced fonts (all printable ASCII 32..126 share identical raw advance)
+        // so `--min-space-em` never perturbs fixed-pitch column alignment.
+        var is_mono = true;
+        var first_adv: c_int = -1;
+        for (0..atlas_mod.ASCII_COUNT) |gi| {
+            const gid = stb.stbtt_FindGlyphIndex(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + gi));
+            var raw_adv: c_int = 0;
+            var raw_lsb: c_int = 0;
+            stb.stbtt_GetGlyphHMetrics(&infos[fi], gid, &raw_adv, &raw_lsb);
+            if (gi == 0) {
+                first_adv = raw_adv;
+            } else if (raw_adv != first_adv) {
+                is_mono = false;
+                break;
+            }
+        }
+        // Read exact unitsPerEm directly from SFNT `head` table (+18, big-endian u16)
+        // to avoid floating-point UPM drift across baked sizes of the same font.
+        const head_off: usize = @intCast(infos[fi].head);
+        const upm: u16 = if (head_off + 20 <= blobs[fi].len)
+            std.mem.readInt(u16, blobs[fi][head_off + 18 ..][0..2], .big)
+        else
+            1000;
+        font_min_space_units[fi] = if (!is_mono and min_space_em > 0.0 and upm > 0)
+            @min(@as(c_int, std.math.maxInt(i16)), @as(c_int, @intFromFloat(@round(min_space_em * @as(f32, @floatFromInt(upm))))))
+        else
+            0;
+
         for (f.sizes) |px| {
             try specs.append(.{ .font_id = @intCast(fi), .px = px });
         }
@@ -164,6 +202,9 @@ pub fn main() !void {
             var adv: c_int = 0;
             var lsb: c_int = 0;
             stb.stbtt_GetGlyphHMetrics(info, glyph_id, &adv, &lsb);
+            if ((cp == ' ' or cp == 0xA0) and adv < font_min_space_units[spec.font_id]) {
+                adv = font_min_space_units[spec.font_id];
+            }
             var x0: c_int = 0;
             var y0: c_int = 0;
             var x1: c_int = 0;

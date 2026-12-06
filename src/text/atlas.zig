@@ -355,6 +355,9 @@ pub const InitOptions = struct {
     upload: bool = true,
     use_r11_eac: bool = true,
     auto_tracking: ?AutoTrackingFn = null,
+    /// Optional runtime word-space floor (in ems) for proportional fonts loaded from
+    /// pre-baked KLA1 blobs (`0.0` uses the baked metrics as-is).
+    min_space_em: f32 = 0.0,
 };
 
 pub const TextAtlas = struct {
@@ -421,6 +424,11 @@ pub const TextAtlas = struct {
                 }
             }
             face.mono_advance = if (is_mono) first_adv else -1.0;
+            if (!is_mono and opts.min_space_em > 0.0 and std.math.isFinite(opts.min_space_em)) {
+                const min_adv = opts.min_space_em * face.px;
+                if (face.glyphs[0].xadvance < min_adv) face.glyphs[0].xadvance = min_adv;
+                if (face.glyphs[ASCII_COUNT].xadvance < min_adv) face.glyphs[ASCII_COUNT].xadvance = min_adv;
+            }
         }
         for (0..self.font_count) |fi| {
             var any_kern = false;
@@ -653,6 +661,12 @@ pub const TextAtlas = struct {
         };
     }
 
+    pub fn naturalLineHeight(self: *const TextAtlas, font_id: u16, font_size: u16) f32 {
+        const picked = self.pickFace(font_id, font_size);
+        const height = (picked.face.ascent - picked.face.descent) * picked.scale;
+        return @ceil(@max(height, @as(f32, @floatFromInt(font_size))));
+    }
+
     pub fn measureText(
         self: *const TextAtlas,
         text: []const u8,
@@ -667,6 +681,8 @@ pub const TextAtlas = struct {
         return .{ .width = line.width(), .height = @ceil(@max(height, @as(f32, @floatFromInt(font_size)))) };
     }
 
+    /// Clay measures each word and space independently and sums the returned widths;
+    /// return exact unrounded advance so multi-word lines don't accumulate per-word `@ceil` inflation.
     pub fn measureCallback(
         text: []const u8,
         font_id: u16,
@@ -675,7 +691,11 @@ pub const TextAtlas = struct {
         user_data: ?*anyopaque,
     ) clay.Clay_Dimensions {
         const self: *const TextAtlas = @ptrCast(@alignCast(user_data orelse return .{ .width = 0, .height = 20 }));
-        return self.measureText(text, font_id, font_size, letter_spacing);
+        var line = self.lineMeasure(font_id, font_size, letter_spacing);
+        line.extend(text);
+        const face = line.picked.face;
+        const height = (face.ascent - face.descent) * line.picked.scale;
+        return .{ .width = @max(line.advance, 0.0), .height = @ceil(@max(height, @as(f32, @floatFromInt(font_size)))) };
     }
 
     pub const InkBounds = struct {
@@ -779,7 +799,7 @@ pub const TextAtlas = struct {
             const g = &face.glyphs[gi];
             if (g.w > 0.0 and g.h > 0.0) {
                 const gx0 = @round(pen_x + g.xoff * scale);
-                const gy0 = baseline_y + @round(g.yoff * scale);
+                const gy0 = baseline_y + g.yoff * scale;
                 const gx1 = gx0 + g.w * scale;
                 const gy1 = gy0 + g.h * scale;
                 if (!reserved) verts.ensureUnusedCapacity(4) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
@@ -875,7 +895,7 @@ pub const TextAtlas = struct {
             const g = &face.glyphs[gi];
             if (g.w > 0.0 and g.h > 0.0) {
                 const gx0 = @round(pen_x + g.xoff * scale);
-                const gy0 = baseline_y + @round(g.yoff * scale);
+                const gy0 = baseline_y + g.yoff * scale;
                 const gx1 = gx0 + g.w * scale;
                 const gy1 = gy0 + g.h * scale;
                 if (!reserved) instances.ensureUnusedCapacity(1) catch return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;

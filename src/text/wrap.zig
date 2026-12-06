@@ -80,6 +80,21 @@ pub const FittedText = struct {
     size: u16,
 };
 
+fn trimTrailingEllipsisPunct(s: []const u8) usize {
+    var cut = s.len;
+    while (cut > 0) {
+        if (std.mem.endsWith(u8, s[0..cut], "\u{00B7}")) {
+            cut -= "\u{00B7}".len;
+        } else {
+            switch (s[cut - 1]) {
+                ' ', ',', ':', '-' => cut -= 1,
+                else => break,
+            }
+        }
+    }
+    return cut;
+}
+
 /// Shrinks `size` toward `min_size` (2 px steps) until `s` fits `max_w`, then ellipsizes on a UTF-8 boundary.
 pub fn fitText(
     allocator: std.mem.Allocator,
@@ -107,7 +122,7 @@ pub fn fitText(
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const end = utf8Floor(s, mid);
-        const cut = std.mem.trimRight(u8, s[0..end], " \u{00B7},:-").len;
+        const cut = trimTrailingEllipsisPunct(s[0..end]);
         @memcpy(scratch[cut..][0..ellipsis.len], ellipsis);
         const fits = atlas.measureText(scratch[0 .. cut + ellipsis.len], font_id, sz, 0).width <= max_w;
         const restore = @min(s.len - cut, ellipsis.len);
@@ -125,4 +140,12 @@ test "utf8Floor never splits multi-byte UTF-8 codepoints" {
     const s = "Café—100%";
     try std.testing.expectEqual(@as(usize, 3), utf8Floor(s, 4)); // inside 'é' (0xC3 0xA9)
     try std.testing.expectEqual(@as(usize, 5), utf8Floor(s, 6)); // inside '—' (3 bytes)
+}
+
+test "trimTrailingEllipsisPunct preserves UTF-8 codepoints ending in 0xB7" {
+    // '÷' is UTF-8 0xC3 0xB7; '·' (U+00B7) is 0xC2 0xB7.
+    const div = "a\u{00F7}";
+    try std.testing.expectEqual(div.len, trimTrailingEllipsisPunct(div));
+    const middot = "a \u{00B7} - ";
+    try std.testing.expectEqual(@as(usize, 1), trimTrailingEllipsisPunct(middot));
 }

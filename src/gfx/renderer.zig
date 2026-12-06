@@ -480,11 +480,16 @@ pub const Renderer = struct {
                     const td = cmd.renderData.text;
                     const slen: usize = if (td.stringContents.length > 0) @intCast(td.stringContents.length) else 0;
                     if (slen > 0 and td.stringContents.chars != null) {
+                        // When Clay has an explicit lineHeight > 0, Clay already offsets bb.y by
+                        // (lineHeight - naturalLineHeight)/2; pass naturalLineHeight to avoid double-centering.
+                        const effective_box_h: f32 = if (td.lineHeight > 0) blk: {
+                            break :blk if (self.text_atlas) |a| a.naturalLineHeight(td.fontId, td.fontSize) else bb.height;
+                        } else bb.height;
                         self.drawText(
                             td.stringContents.chars[0..slen],
                             bb.x,
                             bb.y,
-                            bb.height,
+                            effective_box_h,
                             td.fontId,
                             td.fontSize,
                             td.letterSpacing,

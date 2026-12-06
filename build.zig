@@ -10,6 +10,9 @@ pub const BakeAtlasOptions = struct {
     output_name: []const u8 = "kiln_atlas.bin",
     width: u32 = 2048,
     max_height: u32 = 2048,
+    /// Minimum word-space (`U+0020`/`U+00A0`) advance in ems for proportional fonts
+    /// (`0.27` matches Inter/SF Pro and prevents small-px word-space collapse; `0` disables).
+    min_space_em: f32 = 0.27,
     fonts: []const FontBakeEntry,
 };
 
@@ -27,6 +30,8 @@ pub fn addBakeAtlasStep(
     run.addArg(b.fmt("{d}", .{opts.width}));
     run.addArg("--max-height");
     run.addArg(b.fmt("{d}", .{opts.max_height}));
+    run.addArg("--min-space-em");
+    run.addArg(b.fmt("{d:.4}", .{opts.min_space_em}));
     for (opts.fonts) |font| {
         run.addArg("--font-file");
         run.addFileArg(font.path);

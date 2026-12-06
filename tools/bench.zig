@@ -583,17 +583,6 @@ fn buildDenseTimelineScene(
     return layout.endLayout();
 }
 
-fn measureBenchText(
-    str: []const u8,
-    font_id: u16,
-    font_size: u16,
-    letter_spacing: u16,
-    user_data: ?*anyopaque,
-) clay.Clay_Dimensions {
-    const atlas: *const kiln.text.atlas.TextAtlas = @ptrCast(@alignCast(user_data.?));
-    return atlas.measureText(str, font_id, font_size, letter_spacing);
-}
-
 fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     var egl = try kiln.headless.egl.EglHeadless.init(.{
         .width = 1920,
@@ -616,7 +605,7 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
         .width = 1920.0,
         .height = 1080.0,
         .max_elements = 4096,
-    }, measureBenchText, renderer.text_atlas.?);
+    }, kiln.text.atlas.TextAtlas.measureCallback, renderer.text_atlas.?);
     defer layout.deinit();
 
     var vp = BenchViewport{};
