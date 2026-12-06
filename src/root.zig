@@ -41,6 +41,7 @@ pub const headless = struct {
 
 pub const motion = @import("motion.zig");
 pub const loop = @import("loop.zig");
+pub const pool = @import("pool.zig");
 
 test {
     _ = json.scan;

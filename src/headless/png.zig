@@ -1,7 +1,9 @@
-//! Framebuffer RGBA readback, pixel probing, and fast parallel pure-Zig PNG encoding
-//! (vectorized Sub filter + multi-threaded RFC 1950/1951 deflate bands + combined Adler-32).
+//! Framebuffer RGBA readback, pixel probing, and ultra-fast pure-Zig parallel PNG encoding
+//! (adaptive Sub/Up zero-count row filter, distance-1 run-length + per-chunk dynamic Huffman
+//! RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32, shared worker pool).
 const std = @import("std");
 const gl = @import("../gfx/gl.zig").c;
+const pool = @import("../pool.zig");
 
 /// Reads the full `width x height` RGBA8 framebuffer flipped to top-row-first order.
 pub fn readFramebufferRgba(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
@@ -36,6 +38,9 @@ pub fn probePixel(fbo: gl.GLuint, width: i32, height: i32, x: i32, y: i32) [4]u8
     return px;
 }
 
+// -----------------------------------------------------------------------------
+// Fast Checksums: SIMD Adler-32 + Combine, Slicing-by-8 CRC-32
+// -----------------------------------------------------------------------------
 const ADLER_BASE: u64 = 65521;
 
 fn adler32Combine(a1: u32, a2: u32, len2: usize) u32 {
@@ -47,104 +52,438 @@ fn adler32Combine(a1: u32, a2: u32, len2: usize) u32 {
     return @intCast((sum2 << 16) | sum1);
 }
 
-fn filterSubRow(dst_filtered: []u8, src_row: []const u8) void {
-    dst_filtered[0] = 1; // PNG Sub filter
-    const out = dst_filtered[1..];
+fn adler32Fast(init: u32, data: []const u8) u32 {
+    var a: u32 = init & 0xFFFF;
+    var b: u32 = init >> 16;
+    var i: usize = 0;
+    const V = @Vector(32, u16);
+    const weights: V = blk: {
+        var w: [32]u16 = undefined;
+        for (0..32) |k| w[k] = @intCast(32 - k);
+        break :blk w;
+    };
+    while (i + 32 <= data.len) {
+        const chunks = @min((data.len - i) / 32, 173);
+        var va: u32 = 0;
+        var vb: u32 = 0;
+        var vs: u32 = 0;
+        for (0..chunks) |_| {
+            const v: @Vector(32, u8) = data[i..][0..32].*;
+            const w: V = @intCast(v);
+            vs += va;
+            va += @reduce(.Add, w);
+            vb += @reduce(.Add, @as(@Vector(32, u32), w * weights));
+            i += 32;
+        }
+        b = @intCast((@as(u64, b) + @as(u64, chunks) * 32 * @as(u64, a) + 32 * @as(u64, vs) + vb) % ADLER_BASE);
+        a = @intCast((@as(u64, a) + va) % ADLER_BASE);
+    }
+    while (i < data.len) : (i += 1) {
+        a += data[i];
+        b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+    return (b << 16) | a;
+}
+
+const CRC_TABLES: [8][256]u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [8][256]u32 = undefined;
+    for (0..256) |i| {
+        var c: u32 = @intCast(i);
+        for (0..8) |_| c = if (c & 1 != 0) (c >> 1) ^ 0xEDB88320 else c >> 1;
+        t[0][i] = c;
+    }
+    for (0..256) |i| {
+        var c = t[0][i];
+        for (1..8) |k| {
+            c = t[0][c & 0xFF] ^ (c >> 8);
+            t[k][i] = c;
+        }
+    }
+    break :blk t;
+};
+
+fn crc32Slice8(init: u32, data: []const u8) u32 {
+    var c: u32 = ~init;
+    var i: usize = 0;
+    while (i + 8 <= data.len) : (i += 8) {
+        const lo = std.mem.readInt(u32, data[i..][0..4], .little) ^ c;
+        const hi = std.mem.readInt(u32, data[i + 4 ..][0..4], .little);
+        c = CRC_TABLES[7][lo & 0xFF] ^ CRC_TABLES[6][(lo >> 8) & 0xFF] ^
+            CRC_TABLES[5][(lo >> 16) & 0xFF] ^ CRC_TABLES[4][lo >> 24] ^
+            CRC_TABLES[3][hi & 0xFF] ^ CRC_TABLES[2][(hi >> 8) & 0xFF] ^
+            CRC_TABLES[1][(hi >> 16) & 0xFF] ^ CRC_TABLES[0][hi >> 24];
+    }
+    while (i < data.len) : (i += 1) {
+        c = CRC_TABLES[0][(c ^ data[i]) & 0xFF] ^ (c >> 8);
+    }
+    return ~c;
+}
+
+// -----------------------------------------------------------------------------
+// Fast Pixel-Aware RLE + Dynamic-Huffman Deflate Encoder
+// -----------------------------------------------------------------------------
+const BitWriter = struct {
+    buf: [*]u8,
+    pos: usize = 0,
+    bits: u64 = 0,
+    nbits: u6 = 0,
+
+    inline fn put(self: *BitWriter, value: u64, len: u6) void {
+        self.bits |= value << self.nbits;
+        const total: u32 = @as(u32, self.nbits) + len;
+        if (total >= 32) {
+            std.mem.writeInt(u32, self.buf[self.pos..][0..4], @truncate(self.bits), .little);
+            self.pos += 4;
+            self.bits >>= 32;
+            self.nbits = @intCast(total - 32);
+        } else {
+            self.nbits = @intCast(total);
+        }
+    }
+
+    fn alignByte(self: *BitWriter) void {
+        while (self.nbits >= 8) {
+            self.buf[self.pos] = @truncate(self.bits);
+            self.pos += 1;
+            self.bits >>= 8;
+            self.nbits -= 8;
+        }
+        if (self.nbits > 0) {
+            self.buf[self.pos] = @truncate(self.bits);
+            self.pos += 1;
+            self.bits = 0;
+            self.nbits = 0;
+        }
+    }
+};
+
+const LEN_BASE = [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+const LEN_EXTRA = [29]u4{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+const LEN_SYM: [259]u8 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [259]u8 = undefined;
+    for (3..259) |l| {
+        var s: usize = 28;
+        while (LEN_BASE[s] > l) s -= 1;
+        t[l] = @intCast(s);
+    }
+    t[0] = 0;
+    t[1] = 0;
+    t[2] = 0;
+    break :blk t;
+};
+
+inline fn bitrev(code: u16, len: u5) u16 {
+    return @bitReverse(code) >> @intCast(16 - @as(u5, len));
+}
+
+fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
+    const n = counts_in.len;
+    var counts: [288]u32 = undefined;
+    @memcpy(counts[0..n], counts_in);
+    while (true) {
+        var order: [288]u16 = undefined;
+        var m: usize = 0;
+        for (0..n) |i| {
+            if (counts[i] != 0) {
+                order[m] = @intCast(i);
+                m += 1;
+            }
+        }
+        @memset(lens[0..n], 0);
+        if (m == 0) return;
+        if (m == 1) {
+            lens[order[0]] = 1;
+            return;
+        }
+        const Ctx = struct {
+            c: []const u32,
+            fn less(ctx: @This(), a: u16, b: u16) bool {
+                return ctx.c[a] < ctx.c[b];
+            }
+        };
+        std.mem.sort(u16, order[0..m], Ctx{ .c = &counts }, Ctx.less);
+        var weight: [576]u64 = undefined;
+        var parent: [576]u16 = undefined;
+        for (0..m) |i| weight[i] = counts[order[i]];
+        var leaf: usize = 0;
+        var inode: usize = m;
+        var next: usize = m;
+        while (next < 2 * m - 1) : (next += 1) {
+            var w: u64 = 0;
+            inline for (0..2) |_| {
+                if (leaf < m and (inode >= next or weight[leaf] <= weight[inode])) {
+                    w += weight[leaf];
+                    parent[leaf] = @intCast(next);
+                    leaf += 1;
+                } else {
+                    w += weight[inode];
+                    parent[inode] = @intCast(next);
+                    inode += 1;
+                }
+            }
+            weight[next] = w;
+        }
+        var depth: [576]u8 = undefined;
+        depth[2 * m - 2] = 0;
+        var k: usize = 2 * m - 2;
+        var maxd: u8 = 0;
+        while (k > 0) {
+            k -= 1;
+            depth[k] = depth[parent[k]] + 1;
+            if (k < m) {
+                lens[order[k]] = depth[k];
+                maxd = @max(maxd, depth[k]);
+            }
+        }
+        if (maxd <= max_len) return;
+        for (0..n) |i| {
+            if (counts[i] != 0) counts[i] = (counts[i] + 1) / 2;
+        }
+    }
+}
+
+fn canonical(lens: []const u8, codes: []u16) void {
+    var bl_count = [_]u16{0} ** 16;
+    for (lens) |l| bl_count[l] += 1;
+    bl_count[0] = 0;
+    var next_code = [_]u16{0} ** 16;
+    var code: u16 = 0;
+    for (1..16) |b| {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for (lens, 0..) |l, i| {
+        if (l != 0) {
+            codes[i] = bitrev(next_code[l], @intCast(l));
+            next_code[l] += 1;
+        } else {
+            codes[i] = 0;
+        }
+    }
+}
+
+const V32 = @Vector(32, u8);
+
+inline fn countZeros(buf: []const u8) usize {
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i + 32 <= buf.len) : (i += 32) {
+        const v: V32 = buf[i..][0..32].*;
+        total += @popCount(@as(u32, @bitCast(v == @as(V32, @splat(0)))));
+    }
+    while (i < buf.len) : (i += 1) total += @intFromBool(buf[i] == 0);
+    return total;
+}
+
+fn filterUpRow(out: []u8, cur: []const u8, prev: []const u8) void {
+    var i: usize = 0;
+    while (i + 32 <= cur.len) : (i += 32) {
+        const c: V32 = cur[i..][0..32].*;
+        const p: V32 = prev[i..][0..32].*;
+        out[i..][0..32].* = c -% p;
+    }
+    while (i < cur.len) : (i += 1) out[i] = cur[i] -% prev[i];
+}
+
+fn filterSubOnly(out: []u8, src_row: []const u8) void {
     const row_bytes = src_row.len;
     const first_n = @min(4, row_bytes);
     @memcpy(out[0..first_n], src_row[0..first_n]);
     if (row_bytes <= 4) return;
-
     var i: usize = 4;
-    while (i + 16 <= row_bytes) : (i += 16) {
-        const cur: @Vector(16, u8) = src_row[i..][0..16].*;
-        const left: @Vector(16, u8) = src_row[i - 4 ..][0..16].*;
-        out[i..][0..16].* = cur -% left;
+    while (i + 32 <= row_bytes) : (i += 32) {
+        const cur: V32 = src_row[i..][0..32].*;
+        const left: V32 = src_row[i - 4 ..][0..32].*;
+        out[i..][0..32].* = cur -% left;
     }
-    while (i < row_bytes) : (i += 1) {
-        out[i] = src_row[i] -% src_row[i - 4];
-    }
+    while (i < row_bytes) : (i += 1) out[i] = src_row[i] -% src_row[i - 4];
 }
 
-const BandResult = struct {
-    compressed: std.ArrayList(u8),
+inline fn runLen(buf: []const u8, start: usize, end: usize) usize {
+    const b = buf[start - 1];
+    var i = start;
+    const sp: V32 = @splat(b);
+    while (i + 32 <= end) {
+        const v: V32 = buf[i..][0..32].*;
+        const neq: u32 = @bitCast(v != sp);
+        if (neq != 0) return i + @ctz(neq) - start;
+        i += 32;
+    }
+    while (i < end and buf[i] == b) i += 1;
+    return i - start;
+}
+
+const Chunk = struct {
+    len: usize = 0,
     adler: u32 = 1,
-    uncompressed_len: usize = 0,
+    ulen: usize = 0,
     crc: u32 = 0,
-    err: ?anyerror = null,
 };
 
-fn encodeBand(
+const EncodeJob = struct {
     rgba: []const u8,
     row_bytes: usize,
-    y_start: usize,
-    y_end: usize,
-    is_first: bool,
-    is_last: bool,
-    res: *BandResult,
-) void {
-    const scratch_alloc = std.heap.c_allocator;
-    res.* = .{ .compressed = std.ArrayList(u8).init(scratch_alloc) };
-    encodeBandInner(scratch_alloc, rgba, row_bytes, y_start, y_end, is_first, is_last, res) catch |e| {
-        res.err = e;
-    };
+    height: usize,
+    bottom_up: bool,
+    rows_per_chunk: usize,
+    num_chunks: usize,
+    next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    chunks: []Chunk,
+    out: []u8,
+    stride: usize,
+    oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+threadlocal var tl_filt: []u8 = &.{};
+
+fn chunkWorker(job: *EncodeJob) void {
+    const frl = job.row_bytes + 1;
+    const need = job.rows_per_chunk * frl + job.row_bytes + 96;
+    if (tl_filt.len < need) {
+        if (tl_filt.len != 0) std.heap.c_allocator.free(tl_filt);
+        tl_filt = std.heap.c_allocator.alloc(u8, need) catch {
+            job.oom.store(true, .release);
+            return;
+        };
+    }
+    while (true) {
+        const c = job.next.fetchAdd(1, .monotonic);
+        if (c >= job.num_chunks) break;
+        const y0 = c * job.rows_per_chunk;
+        const y1 = @min(job.height, y0 + job.rows_per_chunk);
+        encodeChunk(job, c, y0, y1, c == 0, c == job.num_chunks - 1);
+    }
 }
 
-fn encodeBandInner(
-    allocator: std.mem.Allocator,
-    rgba: []const u8,
-    row_bytes: usize,
-    y_start: usize,
-    y_end: usize,
-    is_first: bool,
-    is_last: bool,
-    res: *BandResult,
-) !void {
-    const filt_row_len = row_bytes + 1;
-    const rows_in_band = y_end - y_start;
-    const est_cap = @max(4096, (rows_in_band * row_bytes) / 6);
-    try res.compressed.ensureTotalCapacity(est_cap);
+fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first: bool, is_last: bool) void {
+    const rgba = job.rgba;
+    const row_bytes = job.row_bytes;
+    const frl = row_bytes + 1;
+    const rows = y_end - y_start;
+    const n = rows * frl;
+    const filt = tl_filt[0 .. n + 32];
+    const tmp = tl_filt[n + 32 ..][0 .. row_bytes + 32];
 
-    // Zlib header goes at the start of the very first IDAT payload.
-    if (is_first) {
-        try res.compressed.appendSlice(&.{ 0x78, 0x01 });
-    }
-
-    const chunk_rows: usize = 16;
-    const filt_buf = try allocator.alloc(u8, filt_row_len * @min(rows_in_band, chunk_rows));
-    defer allocator.free(filt_buf);
-
-    var comp = try std.compress.flate.deflate.compressor(.raw, res.compressed.writer(), .{ .level = .fast });
-    var adler = std.hash.Adler32.init();
-
-    var y = y_start;
-    while (y < y_end) {
-        const batch = @min(chunk_rows, y_end - y);
-        var pos: usize = 0;
-        for (0..batch) |r| {
-            const src_row = rgba[(y + r) * row_bytes ..][0..row_bytes];
-            filterSubRow(filt_buf[pos .. pos + filt_row_len], src_row);
-            pos += filt_row_len;
+    for (0..rows) |r| {
+        const y = y_start + r;
+        const sy = if (job.bottom_up) job.height - 1 - y else y;
+        const cur = rgba[sy * row_bytes ..][0..row_bytes];
+        const dst = filt[r * frl ..][0..frl];
+        filterSubOnly(dst[1..], cur);
+        dst[0] = 1;
+        if (y > 0) {
+            const psy = if (job.bottom_up) job.height - y else y - 1;
+            const prev = rgba[psy * row_bytes ..][0..row_bytes];
+            filterUpRow(tmp[0..row_bytes], cur, prev);
+            if (countZeros(tmp[0..row_bytes]) > countZeros(dst[1..])) {
+                @memcpy(dst[1..], tmp[0..row_bytes]);
+                dst[0] = 2;
+            }
         }
-        const slice = filt_buf[0..pos];
-        adler.update(slice);
-        _ = try comp.write(slice);
-        res.uncompressed_len += slice.len;
-        y += batch;
+    }
+    @memset(filt[n..], 0xA5);
+
+    const ch = &job.chunks[c];
+    ch.ulen = n;
+    ch.adler = adler32Fast(1, filt[0..n]);
+
+    var lit_counts = [_]u32{0} ** 286;
+    {
+        var i: usize = 0;
+        while (i < n) {
+            lit_counts[filt[i]] += 1;
+            i += 1;
+            if (i < n and filt[i] == filt[i - 1]) {
+                var run = runLen(filt, i, n);
+                if (run >= 3) {
+                    i += run;
+                    lit_counts[285] += @intCast(run / 258);
+                    run %= 258;
+                    if (run >= 3) {
+                        lit_counts[257 + @as(usize, LEN_SYM[run])] += 1;
+                    } else if (run > 0) {
+                        lit_counts[filt[i - 1]] += @intCast(run);
+                    }
+                }
+            }
+        }
+    }
+    lit_counts[256] = 1;
+    var lens: [286]u8 = undefined;
+    buildLengths(&lit_counts, &lens, 15);
+    var codes: [286]u16 = undefined;
+    canonical(&lens, &codes);
+
+    const out = job.out[c * job.stride ..][0..job.stride];
+    var start: usize = 0;
+    if (is_first) {
+        out[0] = 0x78;
+        out[1] = 0x01;
+        start = 2;
     }
 
-    if (is_last) {
-        try comp.finish();
-    } else {
-        try comp.flush();
+    var bw = BitWriter{ .buf = out.ptr + start };
+    bw.put(@intFromBool(is_last), 1);
+    bw.put(2, 2); // dynamic Huffman block
+    bw.put(286 - 257, 5); // HLIT
+    bw.put(0, 5); // HDIST = 1 distance symbol (distance 1)
+    bw.put(19 - 4, 4); // HCLEN = 19
+    const cl_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+    for (cl_order) |sym| bw.put(if (sym < 16) 4 else 0, 3);
+    for (lens) |l| bw.put(bitrev(l, 4), 4);
+    bw.put(bitrev(1, 4), 4); // single distance code length = 1
+
+    var lit_code: [256]u32 = undefined;
+    var lit_len: [256]u6 = undefined;
+    for (0..256) |sy| {
+        lit_code[sy] = codes[sy];
+        lit_len[sy] = @intCast(lens[sy]);
+    }
+    var m_code: [259]u32 = undefined;
+    var m_len: [259]u6 = undefined;
+    for (3..259) |l| {
+        const sy = LEN_SYM[l];
+        const sym = 257 + @as(usize, sy);
+        const extra: u32 = @intCast(l - LEN_BASE[sy]);
+        m_code[l] = @as(u32, codes[sym]) | (extra << @intCast(lens[sym]));
+        m_len[l] = @intCast(@as(u32, lens[sym]) + LEN_EXTRA[sy] + 1);
     }
 
-    res.adler = adler.final();
+    var i: usize = 0;
+    while (i < n) {
+        const b = filt[i];
+        bw.put(lit_code[b], lit_len[b]);
+        i += 1;
+        if (i < n and filt[i] == b) {
+            var run = runLen(filt, i, n);
+            if (run >= 3) {
+                i += run;
+                while (run >= 258) : (run -= 258) bw.put(m_code[258], m_len[258]);
+                if (run >= 3) {
+                    bw.put(m_code[run], m_len[run]);
+                } else {
+                    for (0..run) |_| bw.put(lit_code[b], lit_len[b]);
+                }
+            }
+        }
+    }
+    bw.put(codes[256], @intCast(lens[256]));
     if (!is_last) {
-        var crc = std.hash.Crc32.init();
-        crc.update("IDAT");
-        crc.update(res.compressed.items);
-        res.crc = crc.final();
+        // Sync flush: empty stored block for byte-aligned chunk concatenation
+        bw.put(0, 3);
+        bw.alignByte();
+        std.mem.writeInt(u32, bw.buf[bw.pos..][0..4], 0xFFFF0000, .little);
+        bw.pos += 4;
+    } else {
+        bw.alignByte();
+    }
+    ch.len = start + bw.pos;
+    if (!is_last) {
+        ch.crc = crc32Slice8(crc32Slice8(0, "IDAT"), out[0..ch.len]);
     }
 }
 
@@ -154,131 +493,106 @@ fn appendPngChunk(out: *std.ArrayList(u8), chunk_type: *const [4]u8, payload: []
     try out.appendSlice(&len_be);
     try out.appendSlice(chunk_type);
     try out.appendSlice(payload);
-    const crc_val = precomputed_crc orelse blk: {
-        var c = std.hash.Crc32.init();
-        c.update(chunk_type);
-        c.update(payload);
-        break :blk c.final();
-    };
+    const crc_val = precomputed_crc orelse crc32Slice8(crc32Slice8(0, chunk_type), payload);
     var crc_be: [4]u8 = undefined;
     std.mem.writeInt(u32, &crc_be, crc_val, .big);
     try out.appendSlice(&crc_be);
 }
 
-/// Encodes top-down RGBA8 pixels into a standard PNG byte slice using parallel deflate bands.
-pub fn encodePng(allocator: std.mem.Allocator, width: i32, height: i32, rgba_top_down: []const u8) ![]u8 {
+var g_arena_mu: std.Thread.Mutex = .{};
+var g_out_arena: []u8 = &.{};
+
+fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
     if (width <= 0 or height <= 0) return error.InvalidSize;
     const uw: usize = @intCast(width);
     const uh: usize = @intCast(height);
     const row_bytes = uw * 4;
-    if (rgba_top_down.len < row_bytes * uh) return error.InvalidSize;
+    if (rgba.len < row_bytes * uh) return error.InvalidSize;
 
-    const max_bands: usize = 16;
-    const desired_bands: usize = if (uh >= 128 and uw * uh >= 131_072)
-        @min(@min(std.Thread.getCpuCount() catch 1, max_bands), uh / 32)
-    else
-        1;
-    const num_bands = @max(desired_bands, 1);
+    const max_chunks: usize = 512;
+    const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
+    const rpc: usize = @max(base_rpc, (uh + max_chunks - 1) / max_chunks);
+    const num_chunks = (uh + rpc - 1) / rpc;
+    const stride = rpc * (row_bytes + 1) * 2 + 1024;
+    const arena_need = stride * num_chunks;
 
-    const scratch_alloc = std.heap.c_allocator;
-    var results: [max_bands]BandResult = undefined;
-    for (0..num_bands) |i| results[i] = .{ .compressed = std.ArrayList(u8).init(scratch_alloc) };
-    defer for (0..num_bands) |i| results[i].compressed.deinit();
+    g_arena_mu.lock();
+    defer g_arena_mu.unlock();
 
-    if (num_bands == 1) {
-        encodeBand(rgba_top_down, row_bytes, 0, uh, true, true, &results[0]);
-    } else {
-        var threads: [max_bands - 1]std.Thread = undefined;
-        var spawned: usize = 0;
-        const rows_per = (uh + num_bands - 1) / num_bands;
-        var active_bands: usize = 0;
-
-        for (0..num_bands) |b| {
-            const y0 = b * rows_per;
-            if (y0 >= uh) break;
-            active_bands = b + 1;
-        }
-
-        for (1..active_bands) |b| {
-            const y0 = b * rows_per;
-            const y1 = @min(uh, y0 + rows_per);
-            threads[spawned] = std.Thread.spawn(.{}, encodeBand, .{
-                rgba_top_down,
-                row_bytes,
-                y0,
-                y1,
-                false,
-                b == active_bands - 1,
-                &results[b],
-            }) catch {
-                encodeBand(rgba_top_down, row_bytes, y0, y1, false, b == active_bands - 1, &results[b]);
-                continue;
-            };
-            spawned += 1;
-        }
-        encodeBand(rgba_top_down, row_bytes, 0, @min(uh, rows_per), true, active_bands == 1, &results[0]);
-        for (threads[0..spawned]) |th| th.join();
-
-        // Compact active band count into num_bands-local variable
-        var combined_adler = results[0].adler;
-        for (0..active_bands) |b| {
-            if (results[b].err) |e| return e;
-            if (b > 0) combined_adler = adler32Combine(combined_adler, results[b].adler, results[b].uncompressed_len);
-        }
-
-        var adler_be: [4]u8 = undefined;
-        std.mem.writeInt(u32, &adler_be, combined_adler, .big);
-        try results[active_bands - 1].compressed.appendSlice(&adler_be);
-
-        var total_bytes: usize = 8 + 25 + 12;
-        for (0..active_bands) |b| total_bytes += 12 + results[b].compressed.items.len;
-
-        var out = try std.ArrayList(u8).initCapacity(allocator, total_bytes);
-        errdefer out.deinit();
-        try out.appendSlice("\x89PNG\r\n\x1a\n");
-
-        var ihdr: [13]u8 = undefined;
-        std.mem.writeInt(u32, ihdr[0..4], @intCast(uw), .big);
-        std.mem.writeInt(u32, ihdr[4..8], @intCast(uh), .big);
-        ihdr[8] = 8; // 8-bit depth
-        ihdr[9] = 6; // RGBA
-        ihdr[10] = 0; // Deflate
-        ihdr[11] = 0; // Adaptive filtering
-        ihdr[12] = 0; // Non-interlaced
-        try appendPngChunk(&out, "IHDR", &ihdr, null);
-
-        for (0..active_bands) |b| {
-            const crc_opt: ?u32 = if (b < active_bands - 1) results[b].crc else null;
-            try appendPngChunk(&out, "IDAT", results[b].compressed.items, crc_opt);
-        }
-        try appendPngChunk(&out, "IEND", &.{}, null);
-        return out.toOwnedSlice();
+    if (g_out_arena.len < arena_need) {
+        if (g_out_arena.len != 0) std.heap.page_allocator.free(g_out_arena);
+        g_out_arena = try std.heap.page_allocator.alloc(u8, arena_need);
     }
 
-    if (results[0].err) |e| return e;
-    var adler_be: [4]u8 = undefined;
-    std.mem.writeInt(u32, &adler_be, results[0].adler, .big);
-    try results[0].compressed.appendSlice(&adler_be);
+    var chunks_buf: [max_chunks]Chunk = undefined;
+    const chunks = chunks_buf[0..num_chunks];
+    var job = EncodeJob{
+        .rgba = rgba,
+        .row_bytes = row_bytes,
+        .height = uh,
+        .bottom_up = bottom_up,
+        .rows_per_chunk = rpc,
+        .num_chunks = num_chunks,
+        .chunks = chunks,
+        .out = g_out_arena,
+        .stride = stride,
+    };
 
-    var out = try std.ArrayList(u8).initCapacity(allocator, 8 + 25 + 12 + 12 + results[0].compressed.items.len);
+    if (num_chunks > 1) {
+        pool.dispatch(num_chunks - 1, &job, chunkWorker);
+    } else {
+        chunkWorker(&job);
+    }
+    if (job.oom.load(.acquire)) return error.OutOfMemory;
+
+    var combined_adler = chunks[0].adler;
+    for (1..num_chunks) |c| {
+        combined_adler = adler32Combine(combined_adler, chunks[c].adler, chunks[c].ulen);
+    }
+
+    // Append 4-byte combined Adler-32 footer to the final chunk's IDAT payload
+    const last = &chunks[num_chunks - 1];
+    const last_buf = g_out_arena[(num_chunks - 1) * stride ..];
+    std.mem.writeInt(u32, last_buf[last.len..][0..4], combined_adler, .big);
+    last.len += 4;
+    last.crc = crc32Slice8(crc32Slice8(0, "IDAT"), last_buf[0..last.len]);
+
+    var total_bytes: usize = 8 + 25 + 12;
+    for (chunks) |ch| total_bytes += 12 + ch.len;
+
+    var out = try std.ArrayList(u8).initCapacity(allocator, total_bytes);
     errdefer out.deinit();
     try out.appendSlice("\x89PNG\r\n\x1a\n");
 
     var ihdr: [13]u8 = undefined;
     std.mem.writeInt(u32, ihdr[0..4], @intCast(uw), .big);
     std.mem.writeInt(u32, ihdr[4..8], @intCast(uh), .big);
-    ihdr[8] = 8;
-    ihdr[9] = 6;
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 6; // RGBA
+    ihdr[10] = 0; // Deflate
+    ihdr[11] = 0; // Adaptive filtering
+    ihdr[12] = 0; // Non-interlaced
     try appendPngChunk(&out, "IHDR", &ihdr, null);
-    try appendPngChunk(&out, "IDAT", results[0].compressed.items, null);
+
+    for (0..num_chunks) |c| {
+        const payload = g_out_arena[c * stride ..][0..chunks[c].len];
+        try appendPngChunk(&out, "IDAT", payload, chunks[c].crc);
+    }
     try appendPngChunk(&out, "IEND", &.{}, null);
     return out.toOwnedSlice();
 }
 
-pub fn writePng(allocator: std.mem.Allocator, out_path: []const u8, width: i32, height: i32, rgba_top_down: []const u8) !void {
+/// Encodes top-down RGBA8 pixels into a standard PNG byte slice.
+pub fn encodePng(allocator: std.mem.Allocator, width: i32, height: i32, rgba_top_down: []const u8) ![]u8 {
+    return encodePngInternal(allocator, width, height, rgba_top_down, false);
+}
+
+/// Encodes bottom-up (OpenGL `glReadPixels`) RGBA8 pixels directly into a top-down PNG with zero flip copy.
+pub fn encodePngBottomUp(allocator: std.mem.Allocator, width: i32, height: i32, rgba_bottom_up: []const u8) ![]u8 {
+    return encodePngInternal(allocator, width, height, rgba_bottom_up, true);
+}
+
+fn ensureParentDir(out_path: []const u8) void {
     if (std.fs.path.dirname(out_path)) |dir| {
         if (dir.len > 0) {
             if (std.fs.path.isAbsolute(dir)) {
@@ -292,19 +606,36 @@ pub fn writePng(allocator: std.mem.Allocator, out_path: []const u8, width: i32, 
             }
         }
     }
-    const png_bytes = try encodePng(allocator, width, height, rgba_top_down);
-    defer allocator.free(png_bytes);
+}
 
+fn writeBytesToFile(out_path: []const u8, bytes: []const u8) !void {
+    ensureParentDir(out_path);
     const file = if (std.fs.path.isAbsolute(out_path))
         try std.fs.createFileAbsolute(out_path, .{ .truncate = true })
     else
         try std.fs.cwd().createFile(out_path, .{ .truncate = true });
     defer file.close();
-    try file.writeAll(png_bytes);
+    try file.writeAll(bytes);
+}
+
+pub fn writePng(allocator: std.mem.Allocator, out_path: []const u8, width: i32, height: i32, rgba_top_down: []const u8) !void {
+    const png_bytes = try encodePng(allocator, width, height, rgba_top_down);
+    defer allocator.free(png_bytes);
+    try writeBytesToFile(out_path, png_bytes);
 }
 
 pub fn captureFramebufferPng(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32, out_path: []const u8) !void {
-    const pixels = try readFramebufferRgba(allocator, fbo, width, height);
-    defer allocator.free(pixels);
-    try writePng(allocator, out_path, width, height, pixels);
+    if (width <= 0 or height <= 0) return error.InvalidSize;
+    const uw: usize = @intCast(width);
+    const uh: usize = @intCast(height);
+    const raw = try allocator.alloc(u8, uw * uh * 4);
+    defer allocator.free(raw);
+
+    gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
+    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+    gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
+
+    const png_bytes = try encodePngBottomUp(allocator, width, height, raw);
+    defer allocator.free(png_bytes);
+    try writeBytesToFile(out_path, png_bytes);
 }
