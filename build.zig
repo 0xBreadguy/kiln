@@ -183,6 +183,35 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_demo.addArgs(args);
     const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --verify-headless, or --ndjson)");
     demo_step.dependOn(&run_demo.step);
+
+    // -------------------------------------------------------------------------
+    // 6. `zig build bench` — ReleaseFast Auto-Research Benchmark & Correctness Harness
+    // -------------------------------------------------------------------------
+    const kiln_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    kiln_bench_mod.addIncludePath(b.path("deps"));
+    kiln_bench_mod.addCSourceFiles(.{
+        .files = &.{ "deps/clay_impl.c", "deps/stb_write_impl.c" },
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+    });
+
+    const bench_exe = b.addExecutable(.{
+        .name = "kiln-bench",
+        .root_source_file = b.path("tools/bench.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    bench_exe.root_module.addImport("kiln", kiln_bench_mod);
+    bench_exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    linkHeadless(bench_exe, target);
+
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run ReleaseFast Auto-Research benchmark & correctness suite");
+    bench_step.dependOn(&run_bench.step);
 }
 
 fn dirExists(path: []const u8) bool {

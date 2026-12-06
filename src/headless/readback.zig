@@ -115,18 +115,29 @@ pub const ReadbackRing = struct {
             .rgba16_from_half_float => {
                 const src_f16: [*]const f16 = @ptrCast(@alignCast(src));
                 const dst_u16: [*]u16 = @ptrCast(@alignCast(self.flipped_buf.ptr));
-                const row_elems = self.width * 4;
-                for (0..self.height) |y| {
-                    const sy = self.height - 1 - y;
-                    const srow = src_f16[sy * row_elems ..][0..row_elems];
-                    const drow = dst_u16[y * row_elems ..][0..row_elems];
-                    for (srow, drow) |hval, *out_u16| {
-                        const f: f32 = std.math.clamp(@as(f32, @floatCast(hval)), 0.0, 1.0);
-                        out_u16.* = std.mem.nativeToLittle(u16, @intFromFloat(@round(f * 65535.0)));
-                    }
-                }
+                convertHalfFloatToRgba16Le(src_f16, dst_u16, self.width, self.height, true);
             },
         }
         return self.flipped_buf;
     }
 };
+
+/// Converts `width x height` RGBA `f16` pixels into little-endian RGBA16 (`u16`) clamped to `[0, 1]`.
+pub fn convertHalfFloatToRgba16Le(
+    src_f16: [*]const f16,
+    dst_u16: [*]u16,
+    width: usize,
+    height: usize,
+    flip_y: bool,
+) void {
+    const row_elems = width * 4;
+    for (0..height) |y| {
+        const sy = if (flip_y) height - 1 - y else y;
+        const srow = src_f16[sy * row_elems ..][0..row_elems];
+        const drow = dst_u16[y * row_elems ..][0..row_elems];
+        for (srow, drow) |hval, *out_u16| {
+            const f: f32 = std.math.clamp(@as(f32, @floatCast(hval)), 0.0, 1.0);
+            out_u16.* = std.mem.nativeToLittle(u16, @intFromFloat(@round(f * 65535.0)));
+        }
+    }
+}
