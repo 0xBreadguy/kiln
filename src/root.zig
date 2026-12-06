@@ -17,6 +17,7 @@ pub const gfx = struct {
     pub const textures = @import("gfx/textures.zig");
     pub const viewport = @import("gfx/viewport.zig");
     pub const renderer = @import("gfx/renderer.zig");
+    pub const pass = @import("gfx/pass.zig");
 };
 
 pub const text = struct {

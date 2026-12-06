@@ -5,6 +5,7 @@
 //!   2. KLA1 EAC-R11 + LZ4 atlas encoding (`kiln.text.eac_r11`)
 //!   3. 1080p & 4K headless PNG encoding (`kiln.headless.png`)
 //!   4. Dense 1,200-node Clay UI batching + `.keyed` GpuViewport caching (`kiln.gfx`)
+//!   5. Renderer extensions: 8-texture-unit instanced image lane + batched `CustomPass` cards
 const std = @import("std");
 const kiln = @import("kiln");
 const clay = kiln.layout.clay.c;
@@ -743,6 +744,12 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
         return error.SemanticDescribeGateFailed;
     }
 
+    // Batching gate: the 4-lane batcher must not cost the rect/text-only path a single draw.
+    if (last_draws > 5) {
+        std.debug.print("[bench:dense_ui] FAIL draw-count gate: draws={d}, want <= 5\n", .{last_draws});
+        return error.DenseUiDrawCountGateFailed;
+    }
+
     const med_us = nsToUs(medianNs(&samples));
     const med_layout_us = nsToUs(medianNs(&layout_samples));
     const med_render_us = nsToUs(medianNs(&render_samples));
@@ -793,6 +800,308 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator) !void {
     );
 }
 
+// -----------------------------------------------------------------------------
+// 5. Renderer Extensions: Instanced Image Lane + Batched CustomPass Cards
+// -----------------------------------------------------------------------------
+const BenchQuad = extern struct { rect: [4]f32, color: [4]f32 };
+
+const BENCH_QUAD_VERT =
+    \\#version 300 es
+    \\precision highp float;
+    \\layout(location = 0) in vec4 aRect;
+    \\layout(location = 1) in vec4 aColor;
+    \\uniform vec2 uVirtualRes;
+    \\out vec2 vLocalPx;
+    \\flat out vec2 vSize;
+    \\flat out vec4 vColor;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vec2 c = CORNER[gl_VertexID];
+    \\    vLocalPx = c * aRect.zw;
+    \\    vec2 px = aRect.xy + vLocalPx;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vSize = aRect.zw;
+    \\    vColor = aColor;
+    \\}
+;
+
+const BENCH_QUAD_FRAG = "#version 300 es\nprecision highp float;\n" ++ kiln.gfx.shaders.SD_ROUNDED_BOX_GLSL ++
+    \\in vec2 vLocalPx;
+    \\flat in vec2 vSize;
+    \\flat in vec4 vColor;
+    \\out vec4 fragColor;
+    \\void main() {
+    \\    float d = sdRoundedBox(vLocalPx - vSize * 0.5, vSize * 0.5, vec4(4.0));
+    \\    fragColor = vec4(vColor.rgb, vColor.a * (1.0 - smoothstep(-0.55, 0.55, d)));
+    \\}
+;
+
+/// Minimal consumer material: one rounded quad per card, drawn in a single instanced call.
+const BenchCardPass = struct {
+    pass: kiln.gfx.pass.CustomPass = undefined,
+    prog: gl.GLuint = 0,
+    vao: gl.GLuint = 0,
+    loc_res: gl.GLint = -1,
+    draw_calls: usize = 0,
+    last_count: u32 = 0,
+
+    fn init(self: *BenchCardPass) void {
+        self.* = .{};
+        self.pass = .{ .ctx = self, .instance_stride = @sizeOf(BenchQuad), .emit = emit, .draw = draw };
+    }
+
+    fn deinit(self: *BenchCardPass) void {
+        if (self.prog != 0) gl.glDeleteProgram(self.prog);
+        if (self.vao != 0) gl.glDeleteVertexArrays(1, &self.vao);
+    }
+
+    fn emit(
+        raw: *anyopaque,
+        r: *kiln.gfx.renderer.Renderer,
+        box: kiln.gfx.viewport.LogicalRect,
+        elem_id: u32,
+        data: ?*const anyopaque,
+        _: *const kiln.gfx.pass.PassFrame,
+    ) void {
+        const self: *BenchCardPass = @ptrCast(@alignCast(raw));
+        const label: *const []const u8 = @ptrCast(@alignCast(data.?));
+        const fill = [4]f32{ 34.0 / 255.0, 40.0 / 255.0, 54.0 / 255.0, 1.0 };
+        r.queueSdfRect(box, elem_id, .{ .fill_top = fill, .fill_bottom = fill, .corner_radii = .{ 4, 4, 4, 4 } });
+        const inner = kiln.gfx.viewport.LogicalRect{ .x = box.x + 3, .y = box.y + 3, .w = box.w - 6, .h = box.h - 6 };
+        const quad = BenchQuad{ .rect = .{ inner.x, inner.y, inner.w, inner.h }, .color = .{ 0.2, 0.4, 0.8, 1.0 } };
+        r.queuePassInstance(&self.pass, inner, std.mem.asBytes(&quad));
+        r.queueText(label.*, inner.x + 4, inner.y, inner.h, .{ .font_id = 2, .font_size = 14, .color = .{ 230, 235, 245, 255 } });
+    }
+
+    fn draw(raw: *anyopaque, run: kiln.gfx.pass.PassRun, frame: *const kiln.gfx.pass.PassFrame) void {
+        const self: *BenchCardPass = @ptrCast(@alignCast(raw));
+        if (self.prog == 0) {
+            self.prog = frame.program_cache.link(BENCH_QUAD_VERT, BENCH_QUAD_FRAG) catch return;
+            self.loc_res = gl.glGetUniformLocation(self.prog, "uVirtualRes");
+            gl.glGenVertexArrays(1, &self.vao);
+        }
+        gl.glUseProgram(self.prog);
+        gl.glUniform2f(self.loc_res, frame.logical_w, frame.logical_h);
+        gl.glBindVertexArray(self.vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, run.vbo);
+        inline for (.{ "rect", "color" }, 0..) |name, attr| {
+            gl.glEnableVertexAttribArray(attr);
+            gl.glVertexAttribPointer(attr, 4, gl.GL_FLOAT, gl.GL_FALSE, @sizeOf(BenchQuad), @ptrFromInt(run.byte_offset + @offsetOf(BenchQuad, name)));
+            gl.glVertexAttribDivisor(attr, 1);
+        }
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
+        self.draw_calls += 1;
+        self.last_count = run.instance_count;
+    }
+};
+
+const BENCH_IMAGE_TEXTURES = 16;
+
+fn benchImageColor(t: usize) [4]u8 {
+    return .{ @intCast(30 + t * 14), @intCast(220 - t * 11), @intCast(70 + t * 9), 255 };
+}
+
+/// 16x16 grid of Clay image elements; every row uses its own texture (16 textures, 256 images).
+fn buildImageGridScene(layout: *kiln.layout.clay.LayoutContext) clay.Clay_RenderCommandArray {
+    const cl = kiln.layout.clay;
+    layout.beginLayout();
+    cl.openElement(.{
+        .id = cl.id("img-grid"),
+        .layout = .{
+            .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            .padding = cl.paddingAll(12),
+            .childGap = 6,
+        },
+        .backgroundColor = cl.rgba(12, 14, 18, 255),
+    });
+    for (0..16) |row| {
+        cl.openElement(.{
+            .id = cl.idIndexed("img-grid-row", @intCast(row)),
+            .layout = .{ .layoutDirection = clay.CLAY_LEFT_TO_RIGHT, .childGap = 6 },
+        });
+        for (0..16) |col| {
+            cl.openElement(.{
+                .id = cl.idIndexed("img-cell", @intCast(row * 16 + col)),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(56), .height = cl.sizingFixed(56) } },
+                .cornerRadius = cl.cornerRadius(6),
+                .image = .{ .imageData = layout.allocCustom(kiln.layout.custom.Image{ .key = layout.fmt("bench/img/{d}", .{row}) }) },
+            });
+            cl.closeElement();
+        }
+        cl.closeElement();
+    }
+    cl.closeElement();
+    return layout.endLayout();
+}
+
+/// 20x20 grid of cards, each one Clay custom element backed by the same `CustomPass`.
+fn buildPassCardScene(layout: *kiln.layout.clay.LayoutContext, pass: *BenchCardPass, labels: []const []const u8) clay.Clay_RenderCommandArray {
+    const cl = kiln.layout.clay;
+    layout.beginLayout();
+    cl.openElement(.{
+        .id = cl.id("pass-grid"),
+        .layout = .{
+            .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() },
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            .padding = cl.paddingAll(12),
+            .childGap = 6,
+        },
+        .backgroundColor = cl.rgba(12, 14, 18, 255),
+    });
+    for (0..20) |row| {
+        cl.openElement(.{
+            .id = cl.idIndexed("pass-grid-row", @intCast(row)),
+            .layout = .{
+                .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(40) },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                .childGap = 6,
+            },
+        });
+        for (0..20) |col| {
+            const idx = row * 20 + col;
+            cl.openElement(.{
+                .id = cl.idIndexed("pass-card", @intCast(idx)),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .custom = .{ .customData = layout.allocCustom(kiln.layout.custom.CustomElement.customPass(&pass.pass, @ptrCast(&labels[idx]))) },
+            });
+            cl.closeElement();
+        }
+        cl.closeElement();
+    }
+    cl.closeElement();
+    return layout.endLayout();
+}
+
+fn benchRendererExtensions(allocator: std.mem.Allocator) !void {
+    const cl = kiln.layout.clay;
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 1920, .height = 1080, .format = .rgba8 });
+    defer egl.deinit();
+    egl.bind();
+
+    const renderer = try kiln.gfx.renderer.Renderer.init(allocator, .{
+        .fb_width = 1920,
+        .fb_height = 1080,
+        .logical_width = 1920,
+        .logical_height = 1080,
+    }, demo_atlas_bytes);
+    defer renderer.deinit();
+    renderer.setMainFbo(egl.fbo);
+
+    const layout = try cl.LayoutContext.init(allocator, .{
+        .width = 1920.0,
+        .height = 1080.0,
+        .max_elements = 4096,
+    }, kiln.text.atlas.TextAtlas.measureCallback, renderer.text_atlas.?);
+    defer layout.deinit();
+
+    const params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = 1920, .logical_h = 1080, .fb_w = 1920, .fb_h = 1080, .headless = true };
+    const clear_col = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 };
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    // --- 5a. Image lane: 256 Clay images across 16 textures -> two 8-unit instanced draws ---
+    for (0..BENCH_IMAGE_TEXTURES) |t| {
+        var texels: [8 * 8 * 4]u8 = undefined;
+        for (0..64) |i| texels[i * 4 ..][0..4].* = benchImageColor(t);
+        var key_buf: [24]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "bench/img/{d}", .{t});
+        _ = try renderer.textures.uploadRgba(key, 8, 8, &texels, .{});
+    }
+    for (0..5) |_| renderer.render(buildImageGridScene(layout), params);
+    gl.glFinish();
+
+    var img_samples: [60]u64 = undefined;
+    var img_render_samples: [60]u64 = undefined;
+    for (0..60) |i| {
+        var timer = try std.time.Timer.start();
+        const cmds = buildImageGridScene(layout);
+        const t_layout = timer.read();
+        renderer.render(cmds, params);
+        img_samples[i] = timer.read();
+        img_render_samples[i] = img_samples[i] - t_layout;
+    }
+    gl.glFinish();
+    const img_draws = renderer.draws;
+    const img_image_draws = renderer.image_draws;
+    if (img_image_draws == 0 or img_image_draws > 2 or img_draws > 3) {
+        std.debug.print("[bench:image_lane] FAIL draw-count gate: draws={d} image_draws={d}, want <= 3 / <= 2\n", .{ img_draws, img_image_draws });
+        return error.ImageLaneDrawCountGateFailed;
+    }
+    for ([_]usize{ 0, 7, 8, 15 }) |row| {
+        const bb = layout.getElementData(cl.idIndexed("img-cell", @intCast(row * 16 + 5))).boundingBox;
+        const px = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, @intFromFloat(bb.x + 28), @intFromFloat(bb.y + 28));
+        if (!std.mem.eql(u8, &px, &benchImageColor(row))) {
+            std.debug.print("[bench:image_lane] FAIL pixel gate row {d}: rgba=({d},{d},{d},{d})\n", .{ row, px[0], px[1], px[2], px[3] });
+            return error.ImageLanePixelGateFailed;
+        }
+    }
+    if (!renderer.retainedFrameValid()) return error.ImageLaneRetainedGateFailed;
+    var img_replay_samples: [60]u64 = undefined;
+    for (&img_replay_samples) |*s| {
+        var timer = try std.time.Timer.start();
+        renderer.replayStable(clear_col);
+        s.* = timer.read();
+    }
+    gl.glFinish();
+    if (renderer.image_draws != img_image_draws) return error.ImageLaneReplayGateFailed;
+    std.debug.print(
+        "[bench:image_lane] 256 images / 16 textures: median={d:.1} us/frame (render={d:.1} us) | draws={d} (image={d}) | replay={d:.1} us | gate=OK\n",
+        .{ nsToUs(medianNs(&img_samples)), nsToUs(medianNs(&img_render_samples)), img_draws, img_image_draws, nsToUs(medianNs(&img_replay_samples)) },
+    );
+
+    // --- 5b. Batched CustomPass: 400 cards (queueSdfRect + queuePassInstance + queueText) ---
+    var label_bufs: [400][8]u8 = undefined;
+    var labels: [400][]const u8 = undefined;
+    for (0..400) |i| labels[i] = try std.fmt.bufPrint(&label_bufs[i], "P{d}", .{i});
+    var pass: BenchCardPass = undefined;
+    pass.init();
+    defer pass.deinit();
+
+    for (0..5) |_| renderer.render(buildPassCardScene(layout, &pass, &labels), params);
+    gl.glFinish();
+    pass.draw_calls = 0;
+    var pass_samples: [60]u64 = undefined;
+    var pass_render_samples: [60]u64 = undefined;
+    for (0..60) |i| {
+        var timer = try std.time.Timer.start();
+        const cmds = buildPassCardScene(layout, &pass, &labels);
+        const t_layout = timer.read();
+        renderer.render(cmds, params);
+        pass_samples[i] = timer.read();
+        pass_render_samples[i] = pass_samples[i] - t_layout;
+    }
+    gl.glFinish();
+    const pass_draws = renderer.draws;
+    // One batch per frame: [401 rects][400 pass instances][400 labels] -> 3 draws, 1 pass.draw.
+    if (pass.draw_calls != 60 or pass.last_count != 400 or renderer.pass_draws != 1 or pass_draws != 3) {
+        std.debug.print(
+            "[bench:custom_pass] FAIL batching gate: pass.draw={d}/60 frames, instances={d}, draws={d} (pass={d}), want 60 / 400 / 3 (1)\n",
+            .{ pass.draw_calls, pass.last_count, pass_draws, renderer.pass_draws },
+        );
+        return error.CustomPassBatchingGateFailed;
+    }
+    const card_bb = layout.getElementData(cl.idIndexed("pass-card", 399)).boundingBox;
+    const card_px = kiln.headless.png.probePixel(egl.fbo, 1920, 1080, @intFromFloat(card_bb.x + card_bb.width - 8), @intFromFloat(card_bb.y + card_bb.height * 0.5));
+    if (!std.mem.eql(u8, &card_px, &[4]u8{ 51, 102, 204, 255 })) {
+        std.debug.print("[bench:custom_pass] FAIL pixel gate: rgba=({d},{d},{d},{d})\n", .{ card_px[0], card_px[1], card_px[2], card_px[3] });
+        return error.CustomPassPixelGateFailed;
+    }
+    if (!renderer.retainedFrameValid()) return error.CustomPassRetainedGateFailed;
+    var pass_replay_samples: [60]u64 = undefined;
+    for (&pass_replay_samples) |*s| {
+        var timer = try std.time.Timer.start();
+        renderer.replayStable(clear_col);
+        s.* = timer.read();
+    }
+    gl.glFinish();
+    if (pass.draw_calls != 120) return error.CustomPassReplayGateFailed;
+    if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
+    std.debug.print(
+        "[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay={d:.1} us | gate=OK\n",
+        .{ nsToUs(medianNs(&pass_samples)), nsToUs(medianNs(&pass_render_samples)), pass_draws, renderer.pass_draws, nsToUs(medianNs(&pass_replay_samples)) },
+    );
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -810,4 +1119,5 @@ pub fn main() !void {
         try benchPngSize(allocator, "4k", 3840, 2160, 3);
     }
     if (filter == null or std.mem.eql(u8, filter.?, "ui")) try benchDenseUiAndKeyedVp(allocator);
+    if (filter == null or std.mem.eql(u8, filter.?, "ext")) try benchRendererExtensions(allocator);
 }

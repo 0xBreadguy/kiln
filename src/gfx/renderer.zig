@@ -1,11 +1,23 @@
-//! Unified instanced GLES3 / OpenGL 4.1 Core renderer for Clay render commands and
-//! two-phase custom multi-pass GPU viewports (`GpuViewport`).
+//! Unified instanced GLES3 / OpenGL 4.1 Core renderer for Clay render commands,
+//! two-phase custom multi-pass GPU viewports (`GpuViewport`), and batchable consumer passes
+//! (`CustomPass`).
+//!
+//! Frame VBO layout: `[glyphs][sdf rects][images][custom pass bytes]`. SDF rects stay immediately
+//! after the glyphs so `replayPatched()` can address a rect slot without knowing about the later
+//! lanes.
+//!
+//! Batching: primitives accumulate in four lanes that are drawn in a fixed order per batch,
+//! `rects -> images -> custom pass -> text`. A primitive may join the open batch unless it
+//! overlaps a pending primitive in a later lane (which Clay painted earlier but the batch would
+//! draw later); in that case the batch is flushed first so paint order is preserved.
 const std = @import("std");
+const builtin = @import("builtin");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
 const shaders = @import("shaders.zig");
 const textures_mod = @import("textures.zig");
 const viewport_mod = @import("viewport.zig");
+const pass_mod = @import("pass.zig");
 const text_mod = @import("../text/atlas.zig");
 const clay_mod = @import("../layout/clay.zig");
 const clay = clay_mod.c;
@@ -14,6 +26,9 @@ const semantics_mod = @import("../layout/semantics.zig");
 
 const SCISSOR_STACK_MAX: usize = 32;
 const FRAME_RING_SLOTS: usize = 3;
+/// Textures per instanced image draw (GL units `1..8`); unit 0 belongs to the text atlas.
+const IMAGE_SLOTS: usize = shaders.IMAGE_TEXTURE_SLOTS;
+const TEXTURE_UNITS: usize = 1 + IMAGE_SLOTS;
 
 /// Compact SDF rect instance (88 bytes vs 136 bytes): 8-bit normalized RGBA colors
 /// unpack directly into `vec4` attributes on GLES 3.0 and Desktop OpenGL 4.1 Core.
@@ -27,6 +42,33 @@ const SdfInstance = extern struct {
     glow: [4]f32,
     params: [2]f32,
     fill_accent: [4]u8,
+};
+
+comptime {
+    // 88 bytes is a deliberate budget (dense UIs upload thousands of these per frame) and
+    // `replayPatched()` addresses the frame VBO by this stride: materials belong in a `CustomPass`.
+    if (@sizeOf(SdfInstance) != 88) @compileError("SdfInstance must stay exactly 88 bytes");
+}
+
+/// Instanced image payload (56 bytes): one textured, tinted, optionally rounded quad.
+const ImageInstance = extern struct {
+    rect: [4]f32, // x, y, w, h in logical coordinates
+    uv: [4]f32, // u0, v0, u1, v1
+    radii: [4]f32, // tl, tr, br, bl
+    tint: [4]u8, // straight-alpha RGBA8
+    aux: [4]u8, // x = texture slot 0..7 within the draw, y = 255 when the texture is premultiplied
+};
+
+comptime {
+    if (@sizeOf(ImageInstance) != 56) @compileError("ImageInstance must stay exactly 56 bytes");
+}
+
+/// One instanced image draw: a span of `ImageInstance`s and the textures its slots refer to.
+const ImageGroup = struct {
+    first: u32,
+    end: u32,
+    tex: [IMAGE_SLOTS]gl.GLuint = .{0} ** IMAGE_SLOTS,
+    tex_count: u8 = 0,
 };
 
 const Bounds = struct {
@@ -103,11 +145,69 @@ const TileNode = struct {
     next: u32,
 };
 
+/// 8x8 tile index over the bounds pending in one batch lane (images, custom pass, or text).
+/// An empty layer (`extent == null`) answers every query and clear with a single branch, so
+/// frames that never use a lane pay nothing for it.
+const SpatialLayer = struct {
+    bounds: std.ArrayList(Bounds),
+    nodes: std.ArrayList(TileNode),
+    heads: [64]u32 = .{TILE_NONE} ** 64,
+    mask: u64 = 0,
+    extent: ?Bounds = null,
+
+    fn init(allocator: std.mem.Allocator) SpatialLayer {
+        return .{
+            .bounds = std.ArrayList(Bounds).init(allocator),
+            .nodes = std.ArrayList(TileNode).init(allocator),
+        };
+    }
+
+    fn deinit(self: *SpatialLayer) void {
+        self.bounds.deinit();
+        self.nodes.deinit();
+    }
+
+    fn clear(self: *SpatialLayer) void {
+        if (self.extent == null) return;
+        var mask = self.mask;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            self.heads[tile] = TILE_NONE;
+        }
+        self.mask = 0;
+        self.bounds.clearRetainingCapacity();
+        self.nodes.clearRetainingCapacity();
+        self.extent = null;
+    }
+
+    /// Returns false when the entry could not be fully indexed (out of memory); the caller must
+    /// then flush the batch so a missing entry can never hide an overlap.
+    inline fn insert(self: *SpatialLayer, b: Bounds, tile_mask: u64) bool {
+        const idx: u32 = @intCast(self.bounds.items.len);
+        self.bounds.append(b) catch return false;
+        self.extent = if (self.extent) |old| old.merge(b) else b;
+        var mask = tile_mask;
+        self.mask |= mask;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            const node_idx: u32 = @intCast(self.nodes.items.len);
+            self.nodes.append(.{ .bounds_idx = idx, .next = self.heads[tile] }) catch return false;
+            self.heads[tile] = node_idx;
+        }
+        return true;
+    }
+};
+
 const DrawSpan = struct { first: usize, end: usize };
 
 const DrawOp = union(enum) {
     text: DrawSpan,
     rects: DrawSpan,
+    /// Index into `image_groups`.
+    images: u32,
+    pass: struct { pass: *const pass_mod.CustomPass, byte_first: usize, count: u32 },
     clip: ?[4]i32,
     scrim: struct { box: [4]f32, sg: custom.ScrimGradient },
     hole: [4]f32,
@@ -139,6 +239,14 @@ pub const RendererConfig = struct {
     gl_generation: u32 = 1,
 };
 
+/// Text style for `Renderer.queueText` (same fields as a Clay text element config).
+pub const TextStyle = struct {
+    font_id: u16,
+    font_size: u16,
+    letter_spacing: u16 = 0,
+    color: [4]u8,
+};
+
 fn resolveLocs(comptime T: type, prog: gl.GLuint) T {
     var locs: T = .{};
     inline for (@typeInfo(T).@"struct".fields) |f| {
@@ -166,6 +274,7 @@ pub const Renderer = struct {
     prog_scrim: gl.GLuint = 0,
     prog_hole: gl.GLuint = 0,
     prog_blit: gl.GLuint = 0,
+    prog_image: gl.GLuint = 0,
 
     loc_scrim: ScrimLocs = .{},
     loc_hole: HoleLocs = .{},
@@ -179,20 +288,29 @@ pub const Renderer = struct {
     frame_ring_idx: usize = 0,
     text_vao: gl.GLuint = 0,
     rect_vao: gl.GLuint = 0,
+    image_vao: gl.GLuint = 0,
 
-    // Per-frame batch storage
+    // Per-frame batch storage, one lane per primitive kind (drawn rects -> images -> pass -> text).
     text_instances: std.ArrayList(text_mod.GlyphInstance),
-    text_bounds: std.ArrayList(Bounds),
-    text_extent: ?Bounds = null,
-    text_tile_mask: u64 = 0,
-    text_tile_heads: [64]u32 = .{TILE_NONE} ** 64,
-    text_tile_nodes: std.ArrayList(TileNode),
+    text_layer: SpatialLayer,
     text_batch_start: usize = 0,
     rect_instances: std.ArrayList(SdfInstance),
     rect_elem_ids: std.ArrayList(u32),
     dirty_rect_ranges: [8]DrawSpan = undefined,
     dirty_rect_count: usize = 0,
     rect_batch_start: usize = 0,
+    image_instances: std.ArrayList(ImageInstance),
+    image_groups: std.ArrayList(ImageGroup),
+    image_group_batch_start: usize = 0,
+    image_layer: SpatialLayer,
+    /// `textures.revision_counter` when the retained frame was built; any later upload, removal,
+    /// or eviction may have deleted or recycled a GL texture name recorded in `image_groups`.
+    image_revision_snapshot: u32 = 0,
+    pass_bytes: std.ArrayList(u8),
+    pass_batch_pass: ?*const pass_mod.CustomPass = null,
+    pass_batch_start: usize = 0,
+    pass_batch_count: u32 = 0,
+    pass_layer: SpatialLayer,
     draw_list: std.ArrayList(DrawOp),
     prepared_viewports: std.ArrayList(PreparedViewport),
     cached_viewports: std.ArrayList(CachedViewport),
@@ -204,7 +322,8 @@ pub const Renderer = struct {
     // Cached GL state (invalidated after every custom viewport / app callback)
     bound_program: gl.GLuint = 0,
     bound_vao: gl.GLuint = 0,
-    bound_tex0: ?gl.GLuint = null,
+    /// `GL_TEXTURE_2D` binding per unit: 0 = text atlas / viewport blit, 1..8 = image slots.
+    bound_tex: [TEXTURE_UNITS]?gl.GLuint = .{null} ** TEXTURE_UNITS,
     active_unit: usize = 0,
     blend_enabled: bool = false,
     scissor_enabled: bool = false,
@@ -213,7 +332,23 @@ pub const Renderer = struct {
 
     draws: usize = 0,
     text_draws: usize = 0,
+    image_draws: usize = 0,
+    pass_draws: usize = 0,
     has_dynamic_viewport: bool = false,
+    has_dynamic_pass: bool = false,
+
+    /// True while `render()` walks the Clay command list: the only time `queue*` calls are valid.
+    frame_open: bool = false,
+    /// True for the whole of `render()` / `replayStable()` / `replayPatched()`, including every
+    /// consumer callback they run (viewport hooks, `CustomPass.emit` / `draw`, `app_custom`).
+    in_frame: bool = false,
+    /// Set when a `CustomPass.emit` ran this frame (it may have touched GL state).
+    emit_ran: bool = false,
+    /// Clock and scale of the retained frame, replayed to `CustomPass.draw`.
+    frame_time_secs: f64 = 0.0,
+    frame_dt_secs: f32 = 0.0,
+    frame_index: u64 = 0,
+    frame_dpr: f32 = 1.0,
 
     text_atlas: ?*text_mod.TextAtlas = null,
     owns_atlas: bool = false,
@@ -253,10 +388,14 @@ pub const Renderer = struct {
             .logical_w = @max(cfg.logical_width, 1.0),
             .logical_h = @max(cfg.logical_height, 1.0),
             .text_instances = std.ArrayList(text_mod.GlyphInstance).init(allocator),
-            .text_bounds = std.ArrayList(Bounds).init(allocator),
-            .text_tile_nodes = std.ArrayList(TileNode).init(allocator),
+            .text_layer = SpatialLayer.init(allocator),
             .rect_instances = std.ArrayList(SdfInstance).init(allocator),
             .rect_elem_ids = std.ArrayList(u32).init(allocator),
+            .image_instances = std.ArrayList(ImageInstance).init(allocator),
+            .image_groups = std.ArrayList(ImageGroup).init(allocator),
+            .image_layer = SpatialLayer.init(allocator),
+            .pass_bytes = std.ArrayList(u8).init(allocator),
+            .pass_layer = SpatialLayer.init(allocator),
             .draw_list = std.ArrayList(DrawOp).init(allocator),
             .prepared_viewports = std.ArrayList(PreparedViewport).init(allocator),
             .cached_viewports = std.ArrayList(CachedViewport).init(allocator),
@@ -272,6 +411,7 @@ pub const Renderer = struct {
         self.prog_scrim = try self.program_cache.linkQuad(shaders.SCRIM_FRAG_SRC);
         self.prog_hole = try self.program_cache.linkQuad(shaders.ALPHA_HOLE_FRAG_SRC);
         self.prog_blit = try self.program_cache.linkQuad(shaders.VIEWPORT_BLIT_FRAG_SRC);
+        self.prog_image = try self.program_cache.link(shaders.IMAGE_VERT_SRC, shaders.IMAGE_FRAG_SRC);
 
         self.cacheUniformLocations();
         self.uploadVirtualRes(self.logical_w, self.logical_h);
@@ -286,10 +426,11 @@ pub const Renderer = struct {
         gl.glEnableVertexAttribArray(0);
         gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 2 * @sizeOf(f32), null);
 
-        // Triple-buffered frame VBO ring + instanced text & SDF rect VAOs
+        // Triple-buffered frame VBO ring + instanced text, SDF rect & image VAOs
         gl.glGenBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
         initInstanceVao(text_mod.GlyphInstance, &self.text_vao, self.caps.separate_vertex_bindings);
         initInstanceVao(SdfInstance, &self.rect_vao, self.caps.separate_vertex_bindings);
+        initInstanceVao(ImageInstance, &self.image_vao, self.caps.separate_vertex_bindings);
         gl.glBindVertexArray(0);
 
         var saved_fbo: gl.GLint = 0;
@@ -319,7 +460,7 @@ pub const Renderer = struct {
         self.active_teardowns.deinit();
 
         if (gl_valid) {
-            for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit }) |p| {
+            for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
             }
             if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
@@ -327,6 +468,7 @@ pub const Renderer = struct {
             if (self.frame_vbos[0] != 0) gl.glDeleteBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
             if (self.text_vao != 0) gl.glDeleteVertexArrays(1, &self.text_vao);
             if (self.rect_vao != 0) gl.glDeleteVertexArrays(1, &self.rect_vao);
+            if (self.image_vao != 0) gl.glDeleteVertexArrays(1, &self.image_vao);
         }
         self.program_cache.deinit(gl_valid);
         self.textures.deinitEx(gl_valid);
@@ -334,22 +476,29 @@ pub const Renderer = struct {
             if (self.text_atlas) |a| a.deinitEx(gl_valid);
         }
         self.text_instances.deinit();
-        self.text_bounds.deinit();
-        self.text_tile_nodes.deinit();
+        self.text_layer.deinit();
         self.rect_instances.deinit();
         self.rect_elem_ids.deinit();
+        self.image_instances.deinit();
+        self.image_groups.deinit();
+        self.image_layer.deinit();
+        self.pass_bytes.deinit();
+        self.pass_layer.deinit();
         self.draw_list.deinit();
         self.prepared_viewports.deinit();
         self.cached_viewports.deinit();
         self.allocator.destroy(self);
     }
 
-    /// Invalidates all cached GL bindings after a consumer viewport hook runs arbitrary GL calls.
+    /// Invalidates all cached GL bindings after a consumer viewport hook runs arbitrary GL calls,
+    /// and returns the active texture unit to `GL_TEXTURE0` (the unit texture uploads and the
+    /// text atlas use; image draws leave units `1..8` bound but never leave them active).
     pub fn invalidateGlState(self: *Renderer) void {
         self.bound_program = 0;
         self.bound_vao = 0;
-        self.bound_tex0 = null;
-        self.active_unit = std.math.maxInt(usize);
+        self.bound_tex = .{null} ** TEXTURE_UNITS;
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        self.active_unit = 0;
         self.blend_enabled = false;
         self.scissor_enabled = false;
         self.scissor_rect = null;
@@ -358,14 +507,12 @@ pub const Renderer = struct {
     fn restoreBaselineGlState(self: *Renderer) void {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
-        gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glDisable(gl.GL_DEPTH_TEST);
         gl.glDisable(gl.GL_CULL_FACE);
         gl.glDisable(gl.GL_SCISSOR_TEST);
         gl.glEnable(gl.GL_BLEND);
         gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
         self.invalidateGlState();
-        self.active_unit = 0;
         self.blend_enabled = true;
     }
 
@@ -402,6 +549,8 @@ pub const Renderer = struct {
     pub fn clear(self: *Renderer, clear_color: [4]f32, transparent_clear: bool) void {
         self.draws = 0;
         self.text_draws = 0;
+        self.image_draws = 0;
+        self.pass_draws = 0;
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
         self.setScissor(false);
@@ -418,6 +567,9 @@ pub const Renderer = struct {
     /// 2. Clear `main_fbo` and build instanced SDF / text / custom draw batches.
     /// 3. Upload single triple-buffered frame VBO and submit in exact Clay paint order.
     pub fn render(self: *Renderer, cmds: clay.Clay_RenderCommandArray, params: RenderFrameParams) void {
+        if (self.busy("render")) return;
+        self.in_frame = true;
+        defer self.in_frame = false;
         self.fb_w = @max(params.fb_w, 1);
         self.fb_h = @max(params.fb_h, 1);
         self.logical_w = @max(params.logical_w, 1.0);
@@ -428,16 +580,31 @@ pub const Renderer = struct {
 
         self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
         self.text_instances.clearRetainingCapacity();
-        self.clearTextSpatial();
+        self.text_layer.clear();
         self.rect_instances.clearRetainingCapacity();
         self.rect_elem_ids.clearRetainingCapacity();
         self.dirty_rect_count = 0;
+        self.image_instances.clearRetainingCapacity();
+        self.image_groups.clearRetainingCapacity();
+        self.image_group_batch_start = 0;
+        self.image_layer.clear();
+        self.pass_bytes.clearRetainingCapacity();
+        self.pass_batch_pass = null;
+        self.pass_batch_start = 0;
+        self.pass_batch_count = 0;
+        self.pass_layer.clear();
         self.draw_list.clearRetainingCapacity();
         self.prepared_viewports.clearRetainingCapacity();
         self.text_batch_start = 0;
         self.rect_batch_start = 0;
         self.pending_clip = null;
         self.has_dynamic_viewport = false;
+        self.has_dynamic_pass = false;
+        self.emit_ran = false;
+        self.frame_time_secs = params.time_secs;
+        self.frame_dt_secs = params.dt_secs;
+        self.frame_index = params.frame_index;
+        self.frame_dpr = params.dpr;
         self.visible_bounds = .{ .x0 = 0, .y0 = 0, .x1 = self.logical_w, .y1 = self.logical_h };
         self.textures.nextFrame();
 
@@ -457,6 +624,9 @@ pub const Renderer = struct {
         var scissor_excess: usize = 0;
         var next_vp_idx: usize = 0;
 
+        // New command kinds are handled out of line (`queueClayImage`, `emitPass`) so this loop
+        // stays as tight for rect/text-only UIs as it was before images and passes existed.
+        self.frame_open = true;
         for (list) |*cmd| {
             const bb = cmd.boundingBox;
             switch (cmd.commandType) {
@@ -531,6 +701,7 @@ pub const Renderer = struct {
                         self.queueClip(null);
                     }
                 },
+                clay.CLAY_RENDER_COMMAND_TYPE_IMAGE => self.queueClayImage(cmd),
                 clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
                     if (cmd.renderData.custom.customData) |raw_ptr| {
                         const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
@@ -541,16 +712,137 @@ pub const Renderer = struct {
             }
         }
         self.flushBatches();
+        self.frame_open = false;
+        self.image_revision_snapshot = self.textures.revision_counter;
+        // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
+        if (self.emit_ran) self.restoreBaselineGlState();
         self.submitFrame(true);
         self.setScissor(false);
     }
 
     /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
+    /// `CustomPass.emit` does not rerun; `CustomPass.draw` reruns with the same `PassRun` and
+    /// `frame.replay == true`. Check `retainedFrameValid()` first: if textures changed since the
+    /// frame was built, its image draws are skipped rather than sampling a stale GL texture name.
     pub fn replayStable(self: *Renderer, clear_color: [4]f32) void {
+        if (self.busy("replayStable")) return;
+        self.in_frame = true;
+        defer self.in_frame = false;
+        // Texture uploads between frames rebind unit 0 behind the binding cache.
+        self.invalidateGlState();
         self.clear(clear_color, false);
         self.setBlend(true);
         self.submitFrame(false);
         self.setScissor(false);
+    }
+
+    /// True when the retained frame contains content that must be rebuilt every frame
+    /// (a `.dynamic` `GpuViewport` or a `.dynamic` `CustomPass`).
+    pub fn hasDynamicContent(self: *const Renderer) bool {
+        return self.has_dynamic_viewport or self.has_dynamic_pass;
+    }
+
+    /// True when `replayStable()` / `replayPatched()` would reproduce the last `render()`.
+    /// False when the frame has dynamic content, or when it draws images and the texture cache
+    /// has changed since (any upload, removal, or eviction): call `render()` again instead.
+    pub fn retainedFrameValid(self: *const Renderer) bool {
+        if (self.in_frame or self.hasDynamicContent()) return false;
+        return !self.imagesStale();
+    }
+
+    fn imagesStale(self: *const Renderer) bool {
+        return self.image_groups.items.len != 0 and self.textures.revision_counter != self.image_revision_snapshot;
+    }
+
+    /// Rejects a call that arrived while a frame is being built or submitted (for example
+    /// `render()` invoked from inside `CustomPass.emit`, a draw callback, or a viewport hook).
+    fn busy(self: *const Renderer, comptime what: []const u8) bool {
+        if (!self.in_frame) return false;
+        misuse(what ++ "() ignored: called re-entrantly while a frame is being built or submitted");
+        return true;
+    }
+
+    /// `queue*` calls are only meaningful while `render()` walks the Clay command list.
+    fn frameOpen(self: *const Renderer, comptime what: []const u8) bool {
+        if (self.frame_open) return true;
+        misuse(what ++ "() ignored: only valid inside CustomPass.emit during Renderer.render()");
+        return false;
+    }
+
+    fn passFrame(self: *Renderer, clip: ?[4]i32, replay: bool) pass_mod.PassFrame {
+        return .{
+            .time_secs = self.frame_time_secs,
+            .dt_secs = self.frame_dt_secs,
+            .frame_index = self.frame_index,
+            .logical_w = self.logical_w,
+            .logical_h = self.logical_h,
+            .fb_w = self.fb_w,
+            .fb_h = self.fb_h,
+            .dpr = self.frame_dpr,
+            .gl_generation = self.gl_generation,
+            .clip = clipToPixelRect(clip),
+            .replay = replay,
+            .program_cache = &self.program_cache,
+            .caps = self.caps,
+        };
+    }
+
+    // -------------------------------------------------------------------------
+    // Paint-ordered queueing for `CustomPass.emit`
+    // -------------------------------------------------------------------------
+
+    /// Queues one line of text at `(x, y)`, vertically centred in `box_h`, exactly like a Clay text
+    /// command. Text is the last lane of a batch, so it never splits a run.
+    pub fn queueText(self: *Renderer, str: []const u8, x: f32, y: f32, box_h: f32, style: TextStyle) void {
+        if (!self.frameOpen("queueText")) return;
+        if (str.len == 0) return;
+        self.drawText(str, x, y, box_h, style.font_id, style.font_size, style.letter_spacing, style.color);
+    }
+
+    /// Queues an SDF rect identical to a Clay `sdf_rect` custom element. A non-zero `elem_id` is
+    /// recorded for `findRectSlot()` so the rect can be patched and replayed with `replayPatched()`.
+    pub fn queueSdfRect(self: *Renderer, box: viewport_mod.LogicalRect, elem_id: u32, rect: custom.SdfRect) void {
+        if (!self.frameOpen("queueSdfRect")) return;
+        self.drawSdfRect(.{ .x = box.x, .y = box.y, .width = box.w, .height = box.h }, elem_id, sdfStyleFromCustom(rect));
+    }
+
+    /// Queues a textured quad. `image.key` must already be uploaded to `self.textures`; an unknown
+    /// key draws nothing. `tint` is straight-alpha RGBA8 (`255,255,255,255` = untinted) and `radii`
+    /// is `tl, tr, br, bl`. Up to 8 distinct textures share one draw call.
+    pub fn queueImage(self: *Renderer, box: viewport_mod.LogicalRect, image: custom.Image, tint: [4]u8, radii: [4]f32) void {
+        if (!self.frameOpen("queueImage")) return;
+        self.drawImage(box, image, tint, radii);
+    }
+
+    /// Queues `instance` (one or more whole `pass.instance_stride`-byte instances) for `pass`.
+    /// `bounds` is the logical area the instances can touch: it drives clip culling and
+    /// overlap-aware batching, so it must cover everything `pass.draw` will paint for them.
+    /// Instances of the same `pass` merge into one `PassRun` until paint order forces a split.
+    pub fn queuePassInstance(self: *Renderer, pass: *const pass_mod.CustomPass, bounds: viewport_mod.LogicalRect, instance: []const u8) void {
+        if (!self.frameOpen("queuePassInstance")) return;
+        const stride: usize = pass.instance_stride;
+        if (stride == 0 or stride % 4 != 0 or pass.draw == null) {
+            misuse("queuePassInstance() ignored: pass needs a draw callback and an instance_stride that is a non-zero multiple of 4");
+            return;
+        }
+        if (instance.len == 0 or instance.len % stride != 0) {
+            misuse("queuePassInstance() ignored: instance length is not a whole number of instance_stride bytes");
+            return;
+        }
+        const b = Bounds{ .x0 = bounds.x, .y0 = bounds.y, .x1 = bounds.x + bounds.w, .y1 = bounds.y + bounds.h };
+        if (self.isClipped(b)) return;
+        if (pass.retention == .dynamic) self.has_dynamic_pass = true;
+
+        // One pass pointer per batch; text already pending under this instance must draw first.
+        if (self.pass_batch_pass) |active| {
+            if (active != pass) self.flushBatches();
+        }
+        if (self.overlapsLayer(&self.text_layer, b)) self.flushBatches();
+
+        self.pass_bytes.appendSlice(instance) catch return;
+        self.pass_batch_pass = pass;
+        self.pass_batch_count += @intCast(instance.len / stride);
+        if (!self.pass_layer.insert(b, self.boundsTileMask(b))) self.flushBatches();
     }
 
     /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`.
@@ -608,6 +900,10 @@ pub const Renderer = struct {
     /// Uploads only dirty patched `SdfInstance` ranges via `glBufferSubData` and replays the
     /// retained GPU draw list without running Clay layout or rebuilding/orphaning the frame VBO.
     pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
+        if (self.busy("replayPatched")) return;
+        self.in_frame = true;
+        defer self.in_frame = false;
+        self.invalidateGlState();
         if (self.dirty_rect_count > 0 and self.rect_instances.items.len > 0) {
             const vbo_slot = self.frame_ring_idx;
             const rect_base = std.mem.sliceAsBytes(self.text_instances.items).len;
@@ -797,21 +1093,7 @@ pub const Renderer = struct {
 
     fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
         switch (elem.kind) {
-            .sdf_rect => {
-                const p = elem.payload.sdf_rect;
-                self.drawSdfRect(bb, elem_id, .{
-                    .col_top = floatColorU8(p.fill_top),
-                    .col_bot = floatColorU8(p.fill_bottom),
-                    .border_col = floatColorU8(p.border_color),
-                    .border_w = p.border_width,
-                    .glow_col = p.glow_color,
-                    .glow_str = p.glow_strength,
-                    .glow_spread = p.glow_spread,
-                    .radii = p.corner_radii,
-                    .fill_frac = p.fill_fraction,
-                    .fill_accent = floatColorU8(p.fill_accent),
-                });
-            },
+            .sdf_rect => self.drawSdfRect(bb, elem_id, sdfStyleFromCustom(elem.payload.sdf_rect)),
             .scrim => self.queueDraw(.{ .scrim = .{ .box = .{ bb.x, bb.y, bb.width, bb.height }, .sg = elem.payload.scrim } }),
             .alpha_hole => if (elem.payload.alpha_hole.active) self.queueDraw(.{ .hole = .{ bb.x, bb.y, bb.width, bb.height } }),
             .gpu_viewport => {
@@ -825,7 +1107,31 @@ pub const Renderer = struct {
                 .box = .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height },
                 .cb = elem.payload.app_custom,
             } }),
+            .pass => self.emitPass(bb, elem_id, elem.payload.pass),
         }
+    }
+
+    noinline fn emitPass(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, ref: custom.CustomPassRef) void {
+        if (ref.pass.retention == .dynamic) self.has_dynamic_pass = true;
+        const frame = self.passFrame(self.pending_clip, false);
+        ref.pass.emit(ref.pass.ctx, self, .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height }, elem_id, ref.data, &frame);
+        self.emit_ran = true;
+    }
+
+    noinline fn queueClayImage(self: *Renderer, cmd: *const clay.Clay_RenderCommand) void {
+        const idata = cmd.renderData.image;
+        const raw_ptr = idata.imageData orelse return;
+        const image: *const custom.Image = @ptrCast(@alignCast(raw_ptr));
+        const bb = cmd.boundingBox;
+        const bg = idata.backgroundColor;
+        // Clay's default tint is 0,0,0,0, which it documents as "untinted".
+        const untinted = bg.r == 0 and bg.g == 0 and bg.b == 0 and bg.a == 0;
+        self.drawImage(
+            .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height },
+            image.*,
+            if (untinted) .{ 255, 255, 255, 255 } else clayColorU8(bg),
+            .{ idata.cornerRadius.topLeft, idata.cornerRadius.topRight, idata.cornerRadius.bottomRight, idata.cornerRadius.bottomLeft },
+        );
     }
 
     fn queueScissor(self: *Renderer, r: [4]f32) void {
@@ -864,10 +1170,15 @@ pub const Renderer = struct {
             s.fill_frac <= 0.001 and
             s.border_w > 0.0;
 
+        // Rects are the first lane: anything pending in a later lane under this rect draws first.
         if (is_hollow_border) {
             if (self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds)) self.flushBatches();
         } else {
-            if (self.overlapsText(bounds)) self.flushBatches();
+            if (self.overlapsLayer(&self.text_layer, bounds)) self.flushBatches();
+        }
+        // Rect/text-only UIs never populate these lanes: one combined branch, no call.
+        if (self.image_layer.extent != null or self.pass_layer.extent != null) {
+            if (self.overlapsLayer(&self.image_layer, bounds) or self.overlapsLayer(&self.pass_layer, bounds)) self.flushBatches();
         }
 
         self.rect_instances.append(.{
@@ -910,13 +1221,56 @@ pub const Renderer = struct {
             self.text_instances.shrinkRetainingCapacity(first);
             return;
         }
-        const idx: u32 = @intCast(self.text_bounds.items.len);
-        self.text_bounds.append(ink) catch {
+        if (!self.text_layer.insert(ink, self.boundsTileMask(ink))) self.flushBatches();
+    }
+
+    fn drawImage(self: *Renderer, box: viewport_mod.LogicalRect, image: custom.Image, tint: [4]u8, radii: [4]f32) void {
+        if (box.w <= 0.0 or box.h <= 0.0 or tint[3] == 0) return;
+        const bounds = Bounds{ .x0 = box.x, .y0 = box.y, .x1 = box.x + box.w, .y1 = box.y + box.h };
+        if (self.isClipped(bounds)) return;
+        // Resolving by key every frame keeps the entry's LRU stamp fresh and never trusts a raw
+        // GL name across frames.
+        const tex = self.textures.lookup(image.key) orelse return;
+
+        // Images are the second lane: pending pass instances or text under this image draw first.
+        if (self.overlapsLayer(&self.pass_layer, bounds) or self.overlapsLayer(&self.text_layer, bounds)) {
             self.flushBatches();
-            return;
-        };
-        self.text_extent = if (self.text_extent) |old| old.merge(ink) else ink;
-        self.insertTextSpatial(ink, idx);
+        }
+
+        const inst_idx: u32 = @intCast(self.image_instances.items.len);
+        var slot: ?u8 = null;
+        if (self.image_groups.items.len > self.image_group_batch_start) {
+            const open = &self.image_groups.items[self.image_groups.items.len - 1];
+            for (open.tex[0..open.tex_count], 0..) |t, i| {
+                if (t == tex.tex_id) {
+                    slot = @intCast(i);
+                    break;
+                }
+            }
+            if (slot == null and open.tex_count < IMAGE_SLOTS) {
+                slot = open.tex_count;
+                open.tex[open.tex_count] = tex.tex_id;
+                open.tex_count += 1;
+            }
+        }
+        if (slot == null) {
+            // First image of the batch, or a 9th distinct texture: start another draw in the same
+            // lane (image draws inside a batch keep their queue order, so no flush is needed).
+            var group = ImageGroup{ .first = inst_idx, .end = inst_idx, .tex_count = 1 };
+            group.tex[0] = tex.tex_id;
+            self.image_groups.append(group) catch return;
+            slot = 0;
+        }
+
+        self.image_instances.append(.{
+            .rect = .{ box.x, box.y, box.w, box.h },
+            .uv = image.uv,
+            .radii = radii,
+            .tint = tint,
+            .aux = .{ slot.?, if (image.premultiplied) 255 else 0, 0, 0 },
+        }) catch return;
+        self.image_groups.items[self.image_groups.items.len - 1].end = inst_idx + 1;
+        if (!self.image_layer.insert(bounds, self.boundsTileMask(bounds))) self.flushBatches();
     }
 
     fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
@@ -935,50 +1289,25 @@ pub const Renderer = struct {
         return mask;
     }
 
-    fn insertTextSpatial(self: *Renderer, ink: Bounds, bounds_idx: u32) void {
-        var mask = self.boundsTileMask(ink);
-        self.text_tile_mask |= mask;
-        while (mask != 0) {
-            const tile: usize = @ctz(mask);
-            mask &= mask - 1;
-            const node_idx: u32 = @intCast(self.text_tile_nodes.items.len);
-            self.text_tile_nodes.append(.{
-                .bounds_idx = bounds_idx,
-                .next = self.text_tile_heads[tile],
-            }) catch return;
-            self.text_tile_heads[tile] = node_idx;
-        }
-    }
-
-    fn clearTextSpatial(self: *Renderer) void {
-        var mask = self.text_tile_mask;
-        while (mask != 0) {
-            const tile: usize = @ctz(mask);
-            mask &= mask - 1;
-            self.text_tile_heads[tile] = TILE_NONE;
-        }
-        self.text_tile_mask = 0;
-        self.text_bounds.clearRetainingCapacity();
-        self.text_tile_nodes.clearRetainingCapacity();
-        self.text_extent = null;
-    }
-
     fn isClipped(self: *const Renderer, bounds: Bounds) bool {
         const vis = self.visible_bounds;
         return vis.x0 >= vis.x1 or vis.y0 >= vis.y1 or !vis.intersects(bounds);
     }
 
-    fn overlapsText(self: *const Renderer, bounds: Bounds) bool {
-        const extent = self.text_extent orelse return false;
+    /// True when `bounds` intersects any primitive pending in `layer` for the open batch.
+    /// An unused lane (`extent == null`) is rejected by the first branch. Inlined so each caller
+    /// gets a query specialised to its layer (this is the hottest loop of dense rect/text UIs).
+    inline fn overlapsLayer(self: *const Renderer, layer: *const SpatialLayer, bounds: Bounds) bool {
+        const extent = layer.extent orelse return false;
         if (!bounds.intersects(extent)) return false;
-        var mask = self.boundsTileMask(bounds) & self.text_tile_mask;
+        var mask = self.boundsTileMask(bounds) & layer.mask;
         if (mask == 0) return false;
-        const items = self.text_bounds.items;
-        const nodes = self.text_tile_nodes.items;
+        const items = layer.bounds.items;
+        const nodes = layer.nodes.items;
         while (mask != 0) {
             const tile: usize = @ctz(mask);
             mask &= mask - 1;
-            var cur = self.text_tile_heads[tile];
+            var cur = layer.heads[tile];
             while (cur != TILE_NONE) {
                 const node = nodes[cur];
                 if (bounds.intersects(items[node.bounds_idx])) return true;
@@ -1006,16 +1335,17 @@ pub const Renderer = struct {
     }
 
     fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds) bool {
-        const extent = self.text_extent orelse return false;
+        const layer = &self.text_layer;
+        const extent = layer.extent orelse return false;
         if (!outer.intersects(extent)) return false;
-        var mask = self.boundsTileMask(outer) & self.text_tile_mask;
+        var mask = self.boundsTileMask(outer) & layer.mask;
         if (mask == 0) return false;
-        const items = self.text_bounds.items;
-        const nodes = self.text_tile_nodes.items;
+        const items = layer.bounds.items;
+        const nodes = layer.nodes.items;
         while (mask != 0) {
             const tile: usize = @ctz(mask);
             mask &= mask - 1;
-            var cur = self.text_tile_heads[tile];
+            var cur = layer.heads[tile];
             while (cur != TILE_NONE) {
                 const node = nodes[cur];
                 if (borderTouchesInk(bb, margin, border_w, radii, outer, items[node.bounds_idx])) return true;
@@ -1025,26 +1355,52 @@ pub const Renderer = struct {
         return false;
     }
 
+    /// Closes the open batch, emitting its lanes in draw order: rects, images, custom pass, text.
     fn flushBatches(self: *Renderer) void {
         const rect_end = self.rect_instances.items.len;
         if (self.rect_batch_start != rect_end) {
             self.draw_list.append(.{ .rects = .{ .first = self.rect_batch_start, .end = rect_end } }) catch {};
             self.rect_batch_start = rect_end;
         }
+        const group_end = self.image_groups.items.len;
+        if (self.image_group_batch_start != group_end) {
+            for (self.image_group_batch_start..group_end) |gi| {
+                self.draw_list.append(.{ .images = @intCast(gi) }) catch {};
+            }
+            self.image_group_batch_start = group_end;
+            self.image_layer.clear();
+        }
+        if (self.pass_batch_pass) |pass| {
+            self.draw_list.append(.{ .pass = .{
+                .pass = pass,
+                .byte_first = self.pass_batch_start,
+                .count = self.pass_batch_count,
+            } }) catch {};
+            self.pass_batch_pass = null;
+            self.pass_batch_start = self.pass_bytes.items.len;
+            self.pass_batch_count = 0;
+            self.pass_layer.clear();
+        }
         const text_end = self.text_instances.items.len;
         if (self.text_batch_start != text_end) {
             self.draw_list.append(.{ .text = .{ .first = self.text_batch_start, .end = text_end } }) catch {};
             self.text_batch_start = text_end;
         }
-        self.clearTextSpatial();
+        self.text_layer.clear();
     }
 
     fn submitFrame(self: *Renderer, upload: bool) void {
         const slot = self.frame_ring_idx;
         const text_bytes = std.mem.sliceAsBytes(self.text_instances.items);
         const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
+        const image_bytes = std.mem.sliceAsBytes(self.image_instances.items);
+        const pass_bytes = self.pass_bytes.items;
+        // [glyphs][sdf rects][images][pass bytes]: `rect_base` must stay right after the glyphs
+        // because `replayPatched()` derives it from the glyph count alone.
         const rect_base = text_bytes.len;
-        const byte_count = rect_base + rect_bytes.len;
+        const image_base = rect_base + rect_bytes.len;
+        const pass_base = std.mem.alignForward(usize, image_base + image_bytes.len, 8);
+        const byte_count = if (pass_bytes.len != 0) pass_base + pass_bytes.len else image_base + image_bytes.len;
 
         if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
         if (upload and byte_count != 0) {
@@ -1057,20 +1413,45 @@ pub const Renderer = struct {
             if (mapped) |ptr| {
                 const dst: [*]u8 = @ptrCast(ptr);
                 if (text_bytes.len != 0) @memcpy(dst[0..rect_base], text_bytes);
-                if (rect_bytes.len != 0) @memcpy(dst[rect_base..byte_count], rect_bytes);
+                if (rect_bytes.len != 0) @memcpy(dst[rect_base..image_base], rect_bytes);
+                if (image_bytes.len != 0) @memcpy(dst[image_base..][0..image_bytes.len], image_bytes);
+                if (pass_bytes.len != 0) @memcpy(dst[pass_base..][0..pass_bytes.len], pass_bytes);
                 uploaded = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER) == gl.GL_TRUE;
             }
             if (!uploaded) {
                 if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
                 if (text_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(text_bytes.len), text_bytes.ptr);
                 if (rect_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(rect_base), @intCast(rect_bytes.len), rect_bytes.ptr);
+                if (image_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(image_base), @intCast(image_bytes.len), image_bytes.ptr);
+                if (pass_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(pass_base), @intCast(pass_bytes.len), pass_bytes.ptr);
             }
         }
+
+        // A replay after the texture cache changed must not bind names recorded in the retained
+        // frame: they may have been deleted or recycled for a different texture.
+        const skip_images = !upload and self.imagesStale();
 
         var active_clip: ?[4]i32 = null;
         for (self.draw_list.items) |op| switch (op) {
             .text => |s| self.submitText(s.first, s.end),
             .rects => |s| self.submitRects(rect_base, s),
+            .images => |gi| if (!skip_images) self.submitImages(image_base, self.image_groups.items[gi]),
+            .pass => |p| {
+                const draw_fn = p.pass.draw orelse continue;
+                // VAO 0 keeps consumer attribute setup from landing in one of Kiln's VAOs.
+                gl.glBindVertexArray(0);
+                const frame = self.passFrame(active_clip, !upload);
+                draw_fn(p.pass.ctx, .{
+                    .vbo = self.frame_vbos[slot],
+                    .byte_offset = pass_base + p.byte_first,
+                    .instance_count = p.count,
+                }, &frame);
+                self.restoreBaselineGlState();
+                self.setClip(active_clip);
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+                self.draws += 1;
+                self.pass_draws += 1;
+            },
             .clip => |r| {
                 active_clip = r;
                 self.setClip(r);
@@ -1105,7 +1486,7 @@ pub const Renderer = struct {
                         }
                         self.useProgram(self.prog_blit);
                         self.bindVao(self.quad_vao);
-                        self.bindTexture0(tex.tex_id);
+                        self.bindTextureUnit(0, tex.tex_id);
                         setLoc4f(self.loc_blit.uRect, vp.ctx.logical.x, vp.ctx.logical.y, vp.ctx.logical.w, vp.ctx.logical.h);
                         setLoc2f(self.loc_blit.uBoxSize, vp.ctx.logical.w, vp.ctx.logical.h);
                         setLoc4f(self.loc_blit.uRadii, tex.corner_radius[0], tex.corner_radius[1], tex.corner_radius[2], tex.corner_radius[3]);
@@ -1129,6 +1510,7 @@ pub const Renderer = struct {
                 }
             },
             .app_custom => |ac| {
+                gl.glBindVertexArray(0);
                 ac.cb.draw(ac.cb.ctx, ac.box);
                 self.restoreBaselineGlState();
                 self.setClip(active_clip);
@@ -1136,6 +1518,23 @@ pub const Renderer = struct {
                 self.draws += 1;
             },
         };
+    }
+
+    fn submitImages(self: *Renderer, byte_base: usize, group: ImageGroup) void {
+        if (group.end == group.first) return;
+        self.useProgram(self.prog_image);
+        self.bindVao(self.image_vao);
+        for (group.tex[0..group.tex_count], 1..) |tex, unit| self.bindTextureUnit(unit, tex);
+        // Leave unit 0 active so texture uploads and the atlas never land on an image slot.
+        self.setActiveUnit(0);
+        bindInstanceBuffer(ImageInstance, self.frame_vbos[self.frame_ring_idx], byte_base + @as(usize, group.first) * @sizeOf(ImageInstance), self.caps.separate_vertex_bindings);
+        // The image shader writes premultiplied RGBA so straight and premultiplied textures share
+        // the draw; Kiln's baseline is straight alpha, so restore it straight after.
+        gl.glBlendFuncSeparate(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(group.end - group.first));
+        gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        self.draws += 1;
+        self.image_draws += 1;
     }
 
     fn submitRects(self: *Renderer, byte_base: usize, span: DrawSpan) void {
@@ -1150,7 +1549,7 @@ pub const Renderer = struct {
         const atlas = self.text_atlas orelse return;
         self.useProgram(self.prog_text);
         self.bindVao(self.text_vao);
-        self.bindTexture0(atlas.tex_id);
+        self.bindTextureUnit(0, atlas.tex_id);
         bindInstanceBuffer(text_mod.GlyphInstance, self.frame_vbos[self.frame_ring_idx], first * @sizeOf(text_mod.GlyphInstance), self.caps.separate_vertex_bindings);
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(end - first));
         self.draws += 1;
@@ -1169,14 +1568,19 @@ pub const Renderer = struct {
         self.bound_vao = vao;
     }
 
-    fn bindTexture0(self: *Renderer, tex: gl.GLuint) void {
-        if (self.active_unit != 0) {
-            gl.glActiveTexture(gl.GL_TEXTURE0);
-            self.active_unit = 0;
-        }
-        if (self.bound_tex0 == tex) return;
+    fn setActiveUnit(self: *Renderer, unit: usize) void {
+        if (self.active_unit == unit) return;
+        gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+        self.active_unit = unit;
+    }
+
+    /// Binds `tex` to texture `unit` (0..8) through the binding cache. Unit 0 is the only unit
+    /// left active between draws; callers that bind image units must `setActiveUnit(0)` after.
+    fn bindTextureUnit(self: *Renderer, unit: usize, tex: gl.GLuint) void {
+        if (self.bound_tex[unit] == tex) return;
+        self.setActiveUnit(unit);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
-        self.bound_tex0 = tex;
+        self.bound_tex[unit] = tex;
     }
 
     fn setBlend(self: *Renderer, enabled: bool) void {
@@ -1209,11 +1613,19 @@ pub const Renderer = struct {
         setLoc1i(gl.glGetUniformLocation(self.prog_text, "uAtlas"), 0);
         gl.glUseProgram(self.prog_blit);
         setLoc1i(gl.glGetUniformLocation(self.prog_blit, "uTex"), 0);
+        gl.glUseProgram(self.prog_image);
+        const image_units = comptime blk: {
+            var units: [IMAGE_SLOTS]gl.GLint = undefined;
+            for (&units, 1..) |*u, unit| u.* = @intCast(unit);
+            break :blk units;
+        };
+        const loc_tex = gl.glGetUniformLocation(self.prog_image, "uTex");
+        if (loc_tex >= 0) gl.glUniform1iv(loc_tex, IMAGE_SLOTS, &image_units);
         gl.glUseProgram(0);
     }
 
     fn uploadVirtualRes(self: *Renderer, w: f32, h: f32) void {
-        for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit }) |p| {
+        for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
             gl.glUseProgram(p);
             setLoc2f(gl.glGetUniformLocation(p, "uVirtualRes"), w, h);
         }
@@ -1258,6 +1670,33 @@ fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, se
             gl.glVertexAttribPointer(attr, spec.len, spec.gl_type, spec.normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, field.name)));
         }
     }
+}
+
+/// Runtime caller errors are reported in Debug builds and otherwise ignored safely; they never
+/// assert, because a misbehaving consumer callback must not take the renderer down.
+fn misuse(comptime msg: []const u8) void {
+    if (builtin.mode == .Debug) std.log.warn("kiln.gfx.renderer: " ++ msg, .{});
+}
+
+fn clipToPixelRect(clip: ?[4]i32) ?viewport_mod.PixelRect {
+    const r = clip orelse return null;
+    return .{ .x = r[0], .y = r[1], .w = r[2], .h = r[3] };
+}
+
+/// Shared by the Clay `sdf_rect` custom element and `Renderer.queueSdfRect`.
+fn sdfStyleFromCustom(p: custom.SdfRect) SdfStyle {
+    return .{
+        .col_top = floatColorU8(p.fill_top),
+        .col_bot = floatColorU8(p.fill_bottom),
+        .border_col = floatColorU8(p.border_color),
+        .border_w = p.border_width,
+        .glow_col = p.glow_color,
+        .glow_str = p.glow_strength,
+        .glow_spread = p.glow_spread,
+        .radii = p.corner_radii,
+        .fill_frac = p.fill_fraction,
+        .fill_accent = floatColorU8(p.fill_accent),
+    };
 }
 
 fn clayColorU8(c: clay.Clay_Color) [4]u8 {
