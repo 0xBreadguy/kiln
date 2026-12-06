@@ -1,0 +1,543 @@
+//! GLES 3.0 / Desktop OpenGL 4.1 Core shader infrastructure and `glProgramBinary` disk cache.
+//! Shared by Kiln's built-in 2D/SDF/text passes and consumer custom GPU viewports (e.g. Dolly).
+const std = @import("std");
+const gl_mod = @import("gl.zig");
+const gl = gl_mod.c;
+
+pub const QUAD_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\layout(location = 0) in vec2 aPos; // 0..1 unit quad
+    \\
+    \\uniform vec4 uRect;       // x, y, w, h in logical canvas space
+    \\uniform vec2 uVirtualRes; // (logical_w, logical_h)
+    \\
+    \\out vec2 vUv;
+    \\out vec2 vLocalPx;
+    \\
+    \\void main() {
+    \\    vUv = aPos;
+    \\    vLocalPx = aPos * uRect.zw;
+    \\    vec2 px = uRect.xy + vLocalPx;
+    \\    vec2 ndc = vec2(
+    \\        (px.x / uVirtualRes.x) * 2.0 - 1.0,
+    \\        1.0 - (px.y / uVirtualRes.y) * 2.0
+    \\    );
+    \\    gl_Position = vec4(ndc, 0.0, 1.0);
+    \\}
+;
+
+/// Interleaved gradient noise dither (+-1 LSB) — kills 8-bit banding on dark ramps.
+pub const DITHER_GLSL =
+    \\mediump float ign(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+    \\mediump float grainHash(highp vec2 p) { highp vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+    \\mediump vec3 dither8(mediump vec3 c) { return c + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0); }
+    \\
+;
+
+fn withDither(comptime body: []const u8) []const u8 {
+    const head = "#version 300 es\nprecision mediump float;\n";
+    return head ++ DITHER_GLSL ++ body;
+}
+
+const SDF_VARYINGS =
+    \\VARYING highp vec2 vLocalPx;
+    \\flat VARYING highp vec4 vGeometry;
+    \\flat VARYING highp vec4 vRadii;
+    \\flat VARYING mediump vec4 vColorTop;
+    \\flat VARYING mediump vec4 vColorBottom;
+    \\flat VARYING mediump vec4 vBorderColor;
+    \\flat VARYING mediump vec4 vGlow;
+    \\flat VARYING highp vec2 vParams;
+    \\flat VARYING mediump vec4 vFillAccent;
+    \\
+;
+
+pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ SDF_VARYINGS ++
+    \\layout(location=0) in vec4 aRect;
+    \\layout(location=1) in vec4 aGeometry;  // box size, glow margin, border width
+    \\layout(location=2) in vec4 aRadii;     // tl, tr, br, bl
+    \\layout(location=3) in vec4 aColorTop;
+    \\layout(location=4) in vec4 aColorBottom;
+    \\layout(location=5) in vec4 aBorderColor;
+    \\layout(location=6) in vec4 aGlow;      // rgb, strength
+    \\layout(location=7) in vec2 aParams;    // glow spread, fill fraction
+    \\layout(location=8) in vec4 aFillAccent;
+    \\uniform vec2 uVirtualRes;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vLocalPx = CORNER[gl_VertexID] * aRect.zw;
+    \\    vec2 px = aRect.xy + vLocalPx;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vGeometry = aGeometry;
+    \\    vRadii = aRadii;
+    \\    vColorTop = aColorTop;
+    \\    vColorBottom = aColorBottom;
+    \\    vBorderColor = aBorderColor;
+    \\    vGlow = aGlow;
+    \\    vParams = aParams;
+    \\    vFillAccent = aFillAccent;
+    \\}
+;
+
+pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
+    \\#define uBoxSize vGeometry.xy
+    \\#define uGlowMargin vGeometry.z
+    \\#define uBorderWidth vGeometry.w
+    \\#define uColorTop vColorTop
+    \\#define uColorBottom vColorBottom
+    \\#define uBorderColor vBorderColor
+    \\#define uGlowColor vGlow.rgb
+    \\#define uGlowStrength vGlow.a
+    \\#define uGlowSpread vParams.x
+    \\#define uRadii vRadii
+    \\#define uFillFrac vParams.y
+    \\#define uFillAccent vFillAccent
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
+    \\    highp float rad = 0.0;
+    \\    if (any(notEqual(r, vec4(0.0)))) {
+    \\        highp float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
+    \\        rad = min(corner, min(b.x, b.y));
+    \\    }
+    \\    highp vec2 q = abs(p) - b + vec2(rad);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+    \\}
+    \\
+    \\void main() {
+    \\    highp vec2 halfSize = uBoxSize * 0.5;
+    \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
+    \\    highp vec2 p = vLocalPx - center;
+    \\    highp float d = sdRoundedBox(p, halfSize, uRadii);
+    \\
+    \\    float aa = 1.1;
+    \\    float fillMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    \\
+    \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
+    \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
+    \\
+    \\    if (uFillFrac > 0.001) {
+    \\        float tX = clamp((vLocalPx.x - uGlowMargin) / max(uBoxSize.x, 1.0), 0.0, 1.0);
+    \\        float barMask = 1.0 - smoothstep(uFillFrac - 0.01, uFillFrac + 0.01, tX);
+    \\        fillCol.rgb = mix(fillCol.rgb, uFillAccent.rgb, barMask * uFillAccent.a);
+    \\    }
+    \\
+    \\    vec4 col = vec4(fillCol.rgb, fillCol.a * fillMask);
+    \\    if (uBorderWidth > 0.05 && uBorderColor.a > 0.001) {
+    \\        float innerEdge = 1.0 - smoothstep(-uBorderWidth - aa * 0.5, -uBorderWidth + aa * 0.5, d);
+    \\        float borderMask = clamp(fillMask - innerEdge, 0.0, 1.0);
+    \\        col.rgb = mix(col.rgb, uBorderColor.rgb, borderMask * uBorderColor.a);
+    \\        col.a = max(col.a, borderMask * uBorderColor.a);
+    \\    }
+    \\
+    \\    if (uGlowStrength > 0.001 && d > -1.0) {
+    \\        float spread = max(uGlowSpread, 4.0);
+    \\        float glow = exp(-max(d, 0.0) / (spread * 0.42)) * (1.0 - smoothstep(spread * 0.55, spread * 1.15, d));
+    \\        float outerOnly = 1.0 - fillMask;
+    \\        float ga = glow * uGlowStrength * outerOnly;
+    \\        vec3 outRgb = (col.rgb * col.a + uGlowColor * ga) / max(col.a + ga, 0.0001);
+    \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
+    \\    }
+    \\
+    \\    if (col.a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
+    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
+    \\    fragColor = col;
+    \\}
+);
+
+pub const TEXT_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\layout(location = 0) in vec2 aPos;
+    \\layout(location = 1) in vec2 aUv;
+    \\layout(location = 2) in vec4 aColor;
+    \\
+    \\uniform vec2 uVirtualRes;
+    \\
+    \\out vec2 vUv;
+    \\flat out vec4 vColor;
+    \\
+    \\void main() {
+    \\    vUv = aUv;
+    \\    vColor = aColor;
+    \\    vec2 ndc = vec2(
+    \\        (aPos.x / uVirtualRes.x) * 2.0 - 1.0,
+    \\        1.0 - (aPos.y / uVirtualRes.y) * 2.0
+    \\    );
+    \\    gl_Position = vec4(ndc, 0.0, 1.0);
+    \\}
+;
+
+pub const TEXT_FRAG_SRC =
+    \\#version 300 es
+    \\precision mediump float;
+    \\
+    \\in highp vec2 vUv;
+    \\
+    \\uniform sampler2D uAtlas;
+    \\flat in vec4 vColor;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\void main() {
+    \\    float a = texture(uAtlas, vUv).r;
+    \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a);
+    \\}
+;
+
+pub const SCRIM_FRAG_SRC = withDither(
+    \\in highp vec2 vUv;
+    \\
+    \\uniform vec4 uColorA;
+    \\uniform vec4 uColorB;
+    \\uniform float uHorizontal;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\void main() {
+    \\    float t = (uHorizontal > 0.5) ? vUv.x : vUv.y;
+    \\    vec4 c = mix(uColorA, uColorB, smoothstep(0.0, 1.0, t));
+    \\    if (c.a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
+    \\    c.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(c.a, 0.25);
+    \\    fragColor = c;
+    \\}
+);
+
+pub const ALPHA_HOLE_FRAG_SRC =
+    \\#version 300 es
+    \\precision mediump float;
+    \\out vec4 fragColor;
+    \\void main() {
+    \\    fragColor = vec4(0.0, 0.0, 0.0, 0.0);
+    \\}
+;
+
+/// Rounded-corner texture composite for `GpuViewport` `.texture` handoff.
+pub const VIEWPORT_BLIT_FRAG_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\in vec2 vUv;
+    \\in vec2 vLocalPx;
+    \\
+    \\uniform sampler2D uTex;
+    \\uniform vec2 uBoxSize;
+    \\uniform vec4 uRadii; // tl, tr, br, bl
+    \\uniform float uFlipY;
+    \\uniform float uOpacity;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
+    \\    float rad = 0.0;
+    \\    if (any(notEqual(r, vec4(0.0)))) {
+    \\        float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
+    \\        rad = min(corner, min(b.x, b.y));
+    \\    }
+    \\    vec2 q = abs(p) - b + vec2(rad);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+    \\}
+    \\
+    \\void main() {
+    \\    vec2 uv = vec2(vUv.x, uFlipY > 0.5 ? (1.0 - vUv.y) : vUv.y);
+    \\    vec4 tex = texture(uTex, uv);
+    \\    float mask = 1.0;
+    \\    if (any(notEqual(uRadii, vec4(0.0)))) {
+    \\        float d = sdRoundedBox(vLocalPx - uBoxSize * 0.5, uBoxSize * 0.5, uRadii);
+    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\    }
+    \\    float a = tex.a * mask * uOpacity;
+    \\    if (a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
+    \\    fragColor = vec4(tex.rgb, a);
+    \\}
+;
+
+/// Translates `#version 300 es` shaders to `#version 410 core` when running on macOS Desktop GL 4.1.
+fn adaptGlsl(allocator: std.mem.Allocator, src: []const u8, is_gles: bool) !struct { text: []const u8, owned: bool } {
+    if (is_gles) return .{ .text = src, .owned = false };
+    const prefix = "#version 300 es";
+    if (!std.mem.startsWith(u8, src, prefix)) return .{ .text = src, .owned = false };
+    const rest = src[prefix.len..];
+    const header = "#version 410 core\n#define highp\n#define mediump\n#define lowp\n";
+    var out = try std.ArrayList(u8).initCapacity(allocator, header.len + rest.len);
+    errdefer out.deinit();
+    try out.appendSlice(header);
+    var lines = std.mem.splitScalar(u8, rest, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimLeft(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, trimmed, "precision ")) continue;
+        try out.appendSlice(line);
+        try out.append('\n');
+    }
+    return .{ .text = try out.toOwnedSlice(), .owned = true };
+}
+
+pub fn compileShader(allocator: std.mem.Allocator, shader_type: gl.GLenum, src: []const u8, is_gles: bool) !gl.GLuint {
+    const adapted = try adaptGlsl(allocator, src, is_gles);
+    defer if (adapted.owned) allocator.free(adapted.text);
+
+    const sh = gl.glCreateShader(shader_type);
+    if (sh == 0) return error.ShaderCreateFailed;
+
+    var ptrs = [_][*c]const gl.GLchar{adapted.text.ptr};
+    var lens = [_]gl.GLint{@intCast(adapted.text.len)};
+    gl.glShaderSource(sh, 1, &ptrs, &lens);
+    gl.glCompileShader(sh);
+
+    var ok: gl.GLint = 0;
+    gl.glGetShaderiv(sh, gl.GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        var log_buf: [1024]u8 = undefined;
+        var log_len: gl.GLsizei = 0;
+        gl.glGetShaderInfoLog(sh, log_buf.len, &log_len, &log_buf);
+        std.log.err("Kiln shader compile failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
+        gl.glDeleteShader(sh);
+        return error.ShaderCompileFailed;
+    }
+    return sh;
+}
+
+fn linkWithVertexShader(allocator: std.mem.Allocator, vs: gl.GLuint, frag_src: []const u8, retrievable: bool, is_gles: bool) !gl.GLuint {
+    const fs = try compileShader(allocator, gl.GL_FRAGMENT_SHADER, frag_src, is_gles);
+    defer gl.glDeleteShader(fs);
+
+    const prog = gl.glCreateProgram();
+    if (prog == 0) return error.ProgramCreateFailed;
+    if (retrievable and @hasDecl(gl, "GL_PROGRAM_BINARY_RETRIEVABLE_HINT")) {
+        gl.glProgramParameteri(prog, gl.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, gl.GL_TRUE);
+    }
+    gl.glAttachShader(prog, vs);
+    gl.glAttachShader(prog, fs);
+    gl.glLinkProgram(prog);
+
+    var ok: gl.GLint = 0;
+    gl.glGetProgramiv(prog, gl.GL_LINK_STATUS, &ok);
+    if (ok == 0) {
+        var log_buf: [1024]u8 = undefined;
+        var log_len: gl.GLsizei = 0;
+        gl.glGetProgramInfoLog(prog, log_buf.len, &log_len, &log_buf);
+        std.log.err("Kiln program link failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
+        gl.glDeleteProgram(prog);
+        return error.ProgramLinkFailed;
+    }
+    return prog;
+}
+
+// =============================================================================
+// GLES 3.0 / GL Program Binary Disk Cache (`glProgramBinary` / `glGetProgramBinary`)
+// =============================================================================
+const CACHE_MAGIC = "KSH1";
+const CACHE_HEADER_LEN: usize = 12;
+const MAX_CACHED_BINARY_BYTES: usize = 4 * 1024 * 1024;
+
+var cache_dir_buf: [512]u8 = undefined;
+var cache_dir_len: usize = 0;
+
+pub fn setCacheDir(dir: []const u8) void {
+    const trimmed = std.mem.trimRight(u8, dir, "/");
+    if (trimmed.len == 0 or trimmed.len > cache_dir_buf.len) {
+        cache_dir_len = 0;
+        return;
+    }
+    @memcpy(cache_dir_buf[0..trimmed.len], trimmed);
+    cache_dir_len = trimmed.len;
+}
+
+pub fn cacheDir() []const u8 {
+    return cache_dir_buf[0..cache_dir_len];
+}
+
+pub fn programCacheKey(driver_sig: []const u8, vert_src: []const u8, frag_src: []const u8) u64 {
+    var h = std.hash.Wyhash.init(0x4B49_4C4E_5348_3031); // "KILNSH01"
+    h.update(driver_sig);
+    h.update(&.{0});
+    h.update(vert_src);
+    h.update(&.{0});
+    h.update(frag_src);
+    return h.final();
+}
+
+pub const DecodedBinary = struct { format: u32, bytes: []const u8 };
+
+pub fn encodeCachedBinary(allocator: std.mem.Allocator, format: u32, binary: []const u8) ![]u8 {
+    if (binary.len == 0 or binary.len > MAX_CACHED_BINARY_BYTES) return error.InvalidBinarySize;
+    const out = try allocator.alloc(u8, CACHE_HEADER_LEN + binary.len);
+    @memcpy(out[0..4], CACHE_MAGIC);
+    std.mem.writeInt(u32, out[4..8], format, .little);
+    std.mem.writeInt(u32, out[8..12], @intCast(binary.len), .little);
+    @memcpy(out[CACHE_HEADER_LEN..], binary);
+    return out;
+}
+
+pub fn decodeCachedBinary(raw: []const u8) ?DecodedBinary {
+    if (raw.len <= CACHE_HEADER_LEN) return null;
+    if (!std.mem.eql(u8, raw[0..4], CACHE_MAGIC)) return null;
+    const format = std.mem.readInt(u32, raw[4..8], .little);
+    const bin_len = std.mem.readInt(u32, raw[8..12], .little);
+    if (bin_len == 0 or bin_len > MAX_CACHED_BINARY_BYTES) return null;
+    if (raw.len != CACHE_HEADER_LEN + bin_len) return null;
+    return .{ .format = format, .bytes = raw[CACHE_HEADER_LEN..] };
+}
+
+pub const ProgramCache = struct {
+    allocator: std.mem.Allocator,
+    is_gles: bool = true,
+    enabled: bool = false,
+    dir: []const u8 = "",
+    driver_sig_buf: [384]u8 = undefined,
+    driver_sig_len: usize = 0,
+    shared_quad_vs: gl.GLuint = 0,
+    hits: usize = 0,
+    misses: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, caps: gl_mod.GlCaps) ProgramCache {
+        var self = ProgramCache{ .allocator = allocator, .is_gles = caps.is_gles };
+        const dir = cacheDir();
+        if (dir.len == 0 or !caps.has_program_binary) return self;
+
+        std.fs.makeDirAbsolute(dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return self,
+        };
+
+        var fbs = std.io.fixedBufferStream(&self.driver_sig_buf);
+        const w = fbs.writer();
+        w.print("{s}|{s}|{s}|{s}", .{
+            gl_mod.getString(gl.GL_VENDOR),
+            gl_mod.getString(gl.GL_RENDERER),
+            gl_mod.getString(gl.GL_VERSION),
+            gl_mod.getString(gl.GL_SHADING_LANGUAGE_VERSION),
+        }) catch {};
+        self.driver_sig_len = fbs.pos;
+        self.dir = dir;
+        self.enabled = self.driver_sig_len > 0;
+        return self;
+    }
+
+    pub fn deinit(self: *ProgramCache, gl_valid: bool) void {
+        if (self.shared_quad_vs != 0 and gl_valid) {
+            gl.glDeleteShader(self.shared_quad_vs);
+        }
+        self.shared_quad_vs = 0;
+    }
+
+    fn driverSig(self: *const ProgramCache) []const u8 {
+        return self.driver_sig_buf[0..self.driver_sig_len];
+    }
+
+    pub fn linkQuad(self: *ProgramCache, frag_src: []const u8) !gl.GLuint {
+        return self.linkInternal(QUAD_VERT_SRC, frag_src, true);
+    }
+
+    pub fn link(self: *ProgramCache, vert_src: []const u8, frag_src: []const u8) !gl.GLuint {
+        return self.linkInternal(vert_src, frag_src, false);
+    }
+
+    fn linkInternal(self: *ProgramCache, vert_src: []const u8, frag_src: []const u8, is_quad: bool) !gl.GLuint {
+        var path_buf: [600]u8 = undefined;
+        var cache_path: ?[]const u8 = null;
+
+        if (self.enabled) {
+            const key = programCacheKey(self.driverSig(), vert_src, frag_src);
+            if (std.fmt.bufPrint(&path_buf, "{s}/ksh1_{x:0>16}.bin", .{ self.dir, key })) |path| {
+                cache_path = path;
+                if (self.tryLoadBinary(path)) |prog| {
+                    self.hits += 1;
+                    return prog;
+                }
+            } else |_| {}
+        }
+
+        self.misses += 1;
+        const prog = if (is_quad) blk: {
+            if (self.shared_quad_vs == 0) {
+                self.shared_quad_vs = try compileShader(self.allocator, gl.GL_VERTEX_SHADER, QUAD_VERT_SRC, self.is_gles);
+            }
+            break :blk try linkWithVertexShader(self.allocator, self.shared_quad_vs, frag_src, self.enabled, self.is_gles);
+        } else blk: {
+            const vs = try compileShader(self.allocator, gl.GL_VERTEX_SHADER, vert_src, self.is_gles);
+            defer gl.glDeleteShader(vs);
+            break :blk try linkWithVertexShader(self.allocator, vs, frag_src, self.enabled, self.is_gles);
+        };
+
+        if (cache_path) |path| self.trySaveBinary(prog, path);
+        return prog;
+    }
+
+    fn tryLoadBinary(self: *ProgramCache, path: []const u8) ?gl.GLuint {
+        if (comptime !@hasDecl(gl, "glProgramBinary")) return null;
+        const file = std.fs.openFileAbsolute(path, .{}) catch return null;
+        defer file.close();
+        const raw = file.readToEndAlloc(self.allocator, CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES) catch return null;
+        defer self.allocator.free(raw);
+
+        const decoded = decodeCachedBinary(raw) orelse return null;
+        const prog = gl.glCreateProgram();
+        if (prog == 0) return null;
+        gl.glProgramBinary(prog, decoded.format, decoded.bytes.ptr, @intCast(decoded.bytes.len));
+        var ok: gl.GLint = 0;
+        gl.glGetProgramiv(prog, gl.GL_LINK_STATUS, &ok);
+        if (ok == 0) {
+            gl.glDeleteProgram(prog);
+            return null;
+        }
+        return prog;
+    }
+
+    fn trySaveBinary(self: *ProgramCache, prog: gl.GLuint, path: []const u8) void {
+        if (comptime !@hasDecl(gl, "glGetProgramBinary")) return;
+        var bin_len: gl.GLint = 0;
+        gl.glGetProgramiv(prog, gl.GL_PROGRAM_BINARY_LENGTH, &bin_len);
+        if (bin_len <= 0 or @as(usize, @intCast(bin_len)) > MAX_CACHED_BINARY_BYTES) return;
+
+        const bin_buf = self.allocator.alloc(u8, @intCast(bin_len)) catch return;
+        defer self.allocator.free(bin_buf);
+
+        var actual_len: gl.GLsizei = 0;
+        var bin_fmt: gl.GLenum = 0;
+        gl.glGetProgramBinary(prog, bin_len, &actual_len, &bin_fmt, bin_buf.ptr);
+        if (actual_len <= 0 or actual_len > bin_len) return;
+
+        const encoded = encodeCachedBinary(self.allocator, bin_fmt, bin_buf[0..@intCast(actual_len)]) catch return;
+        defer self.allocator.free(encoded);
+
+        var tmp_buf: [620]u8 = undefined;
+        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return;
+        const tmp_file = std.fs.createFileAbsolute(tmp_path, .{ .truncate = true }) catch return;
+        const wrote = tmp_file.writeAll(encoded);
+        tmp_file.close();
+        if (wrote) |_| {
+            std.fs.renameAbsolute(tmp_path, path) catch {
+                std.fs.deleteFileAbsolute(tmp_path) catch {};
+            };
+        } else |_| {
+            std.fs.deleteFileAbsolute(tmp_path) catch {};
+        }
+    }
+};
+
+test "program binary cache container round-trips and GLSL 410 adapter strips ES precision" {
+    const encoded = try encodeCachedBinary(std.testing.allocator, 0x8E21, "binary-payload");
+    defer std.testing.allocator.free(encoded);
+    const decoded = decodeCachedBinary(encoded).?;
+    try std.testing.expectEqual(@as(u32, 0x8E21), decoded.format);
+    try std.testing.expectEqualStrings("binary-payload", decoded.bytes);
+
+    const adapted = try adaptGlsl(std.testing.allocator, TEXT_FRAG_SRC, false);
+    defer if (adapted.owned) std.testing.allocator.free(adapted.text);
+    try std.testing.expect(std.mem.startsWith(u8, adapted.text, "#version 410 core\n"));
+    try std.testing.expect(std.mem.indexOf(u8, adapted.text, "precision mediump") == null);
+}

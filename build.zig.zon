@@ -1,0 +1,19 @@
+.{
+    .name = .kiln,
+    .version = "0.1.0",
+    .fingerprint = 0xe92737454e8eb7f5,
+    .minimum_zig_version = "0.14.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "deps",
+        "tools",
+        "assets",
+        "examples",
+        "LICENSE",
+        "README.md",
+        "ARCHITECTURE.md",
+    },
+}

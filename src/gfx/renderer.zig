@@ -1,0 +1,1026 @@
+//! Unified instanced GLES3 / OpenGL 4.1 Core renderer for Clay render commands and
+//! two-phase custom multi-pass GPU viewports (`GpuViewport`).
+const std = @import("std");
+const gl_mod = @import("gl.zig");
+const gl = gl_mod.c;
+const shaders = @import("shaders.zig");
+const textures_mod = @import("textures.zig");
+const viewport_mod = @import("viewport.zig");
+const text_mod = @import("../text/atlas.zig");
+const clay_mod = @import("../layout/clay.zig");
+const clay = clay_mod.c;
+const custom = @import("../layout/custom.zig");
+const semantics_mod = @import("../layout/semantics.zig");
+
+const SCISSOR_STACK_MAX: usize = 32;
+const FRAME_RING_SLOTS: usize = 3;
+const TEXT_QUADS_PER_WINDOW = @as(usize, std.math.maxInt(u16)) / 4;
+
+const SdfInstance = extern struct {
+    rect: [4]f32,
+    geometry: [4]f32,
+    radii: [4]f32,
+    color_top: [4]f32,
+    color_bottom: [4]f32,
+    border_color: [4]f32,
+    glow: [4]f32,
+    params: [2]f32,
+    fill_accent: [4]f32,
+};
+
+const Bounds = struct {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+
+    fn fromRect(r: [4]f32) Bounds {
+        return .{ .x0 = r[0], .y0 = r[1], .x1 = r[0] + r[2], .y1 = r[1] + r[3] };
+    }
+
+    fn intersects(a: Bounds, b: Bounds) bool {
+        return a.x0 < b.x1 and a.x1 > b.x0 and a.y0 < b.y1 and a.y1 > b.y0;
+    }
+
+    fn merge(a: Bounds, b: Bounds) Bounds {
+        return .{ .x0 = @min(a.x0, b.x0), .y0 = @min(a.y0, b.y0), .x1 = @max(a.x1, b.x1), .y1 = @max(a.y1, b.y1) };
+    }
+};
+
+const SdfStyle = struct {
+    col_top: [4]f32 = .{ 0, 0, 0, 0 },
+    col_bot: [4]f32 = .{ 0, 0, 0, 0 },
+    border_col: [4]f32 = .{ 0, 0, 0, 0 },
+    border_w: f32 = 0.0,
+    glow_col: [3]f32 = .{ 0, 0, 0 },
+    glow_str: f32 = 0.0,
+    glow_spread: f32 = 0.0,
+    radii: [4]f32 = .{ 0, 0, 0, 0 },
+    fill_frac: f32 = 0.0,
+    fill_accent: [4]f32 = .{ 0, 0, 0, 0 },
+};
+
+const ScrimLocs = struct {
+    uRect: gl.GLint = -1,
+    uColorA: gl.GLint = -1,
+    uColorB: gl.GLint = -1,
+    uHorizontal: gl.GLint = -1,
+};
+
+const HoleLocs = struct {
+    uRect: gl.GLint = -1,
+};
+
+const BlitLocs = struct {
+    uRect: gl.GLint = -1,
+    uBoxSize: gl.GLint = -1,
+    uRadii: gl.GLint = -1,
+    uFlipY: gl.GLint = -1,
+    uOpacity: gl.GLint = -1,
+};
+
+const PreparedViewport = struct {
+    id: u32,
+    hooks: viewport_mod.ViewportHooks,
+    ctx: viewport_mod.ViewportContext,
+    result: viewport_mod.CompositeResult,
+};
+
+const DrawSpan = struct { first: usize, end: usize };
+
+const DrawOp = union(enum) {
+    text: DrawSpan,
+    rects: DrawSpan,
+    clip: ?[4]i32,
+    scrim: struct { box: [4]f32, sg: custom.ScrimGradient },
+    hole: [4]f32,
+    viewport_idx: usize,
+    app_custom: struct { box: viewport_mod.LogicalRect, cb: custom.AppCustomDraw },
+};
+
+pub const RenderFrameParams = struct {
+    logical_w: f32,
+    logical_h: f32,
+    fb_w: i32,
+    fb_h: i32,
+    dpr: f32 = 1.0,
+    clear_color: [4]f32 = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 },
+    transparent_clear: bool = false,
+    time_secs: f64 = 0.0,
+    dt_secs: f32 = 1.0 / 60.0,
+    frame_index: u64 = 0,
+    headless: bool = false,
+    semantics: ?*semantics_mod.SemanticTree = null,
+};
+
+pub const RendererConfig = struct {
+    fb_width: i32 = 1920,
+    fb_height: i32 = 1080,
+    logical_width: f32 = 1920.0,
+    logical_height: f32 = 1080.0,
+    textures: textures_mod.Config = .{},
+    gl_generation: u32 = 1,
+};
+
+fn resolveLocs(comptime T: type, prog: gl.GLuint) T {
+    var locs: T = .{};
+    inline for (@typeInfo(T).@"struct".fields) |f| {
+        @field(locs, f.name) = gl.glGetUniformLocation(prog, f.name.ptr);
+    }
+    return locs;
+}
+
+pub const Renderer = struct {
+    allocator: std.mem.Allocator,
+    caps: gl_mod.GlCaps,
+    program_cache: shaders.ProgramCache,
+    gl_generation: u32 = 1,
+
+    fb_w: i32 = 1920,
+    fb_h: i32 = 1080,
+    logical_w: f32 = 1920.0,
+    logical_h: f32 = 1080.0,
+    uploaded_logical_w: f32 = 0.0,
+    uploaded_logical_h: f32 = 0.0,
+
+    // Built-in shader programs
+    prog_sdf_rect: gl.GLuint = 0,
+    prog_text: gl.GLuint = 0,
+    prog_scrim: gl.GLuint = 0,
+    prog_hole: gl.GLuint = 0,
+    prog_blit: gl.GLuint = 0,
+
+    loc_scrim: ScrimLocs = .{},
+    loc_hole: HoleLocs = .{},
+    loc_blit: BlitLocs = .{},
+
+    // Geometry buffers
+    quad_vao: gl.GLuint = 0,
+    quad_vbo: gl.GLuint = 0,
+    text_vaos: [FRAME_RING_SLOTS]gl.GLuint = .{0} ** FRAME_RING_SLOTS,
+    frame_vbos: [FRAME_RING_SLOTS]gl.GLuint = .{0} ** FRAME_RING_SLOTS,
+    frame_vbo_caps: [FRAME_RING_SLOTS]usize = .{0} ** FRAME_RING_SLOTS,
+    text_ebo: gl.GLuint = 0,
+    text_window_bases: [FRAME_RING_SLOTS]usize = .{0} ** FRAME_RING_SLOTS,
+    frame_ring_idx: usize = 0,
+    rect_vao: gl.GLuint = 0,
+
+    // Per-frame batch storage
+    text_verts: std.ArrayList(text_mod.ColoredVertex),
+    text_bounds: std.ArrayList(Bounds),
+    text_extent: ?Bounds = null,
+    text_batch_start: usize = 0,
+    rect_instances: std.ArrayList(SdfInstance),
+    rect_batch_start: usize = 0,
+    draw_list: std.ArrayList(DrawOp),
+    prepared_viewports: std.ArrayList(PreparedViewport),
+    active_teardowns: std.ArrayList(viewport_mod.ViewportHooks),
+
+    pending_clip: ?[4]i32 = null,
+    visible_bounds: Bounds = .{ .x0 = 0, .y0 = 0, .x1 = 1920, .y1 = 1080 },
+
+    // Cached GL state (invalidated after every custom viewport / app callback)
+    bound_program: gl.GLuint = 0,
+    bound_vao: gl.GLuint = 0,
+    bound_tex0: ?gl.GLuint = null,
+    active_unit: usize = 0,
+    blend_enabled: bool = false,
+    scissor_enabled: bool = false,
+    scissor_rect: ?[4]i32 = null,
+    main_fbo: gl.GLuint = 0,
+
+    draws: usize = 0,
+    text_draws: usize = 0,
+    has_dynamic_viewport: bool = false,
+
+    text_atlas: ?*text_mod.TextAtlas = null,
+    owns_atlas: bool = false,
+    textures: textures_mod.TextureCache,
+
+    pub fn init(allocator: std.mem.Allocator, cfg: RendererConfig, atlas_blob: ?[]const u8) !*Renderer {
+        const caps = gl_mod.GlCaps.probe();
+        var atlas: ?*text_mod.TextAtlas = null;
+        if (atlas_blob) |blob| {
+            atlas = try text_mod.TextAtlas.init(allocator, blob, .{
+                .upload = true,
+                .use_r11_eac = caps.has_r11_eac,
+            });
+        }
+        errdefer if (atlas) |a| a.deinitEx(true);
+        const r = try initWithAtlas(allocator, cfg, atlas, caps);
+        r.owns_atlas = atlas != null;
+        return r;
+    }
+
+    pub fn initWithAtlas(
+        allocator: std.mem.Allocator,
+        cfg: RendererConfig,
+        atlas: ?*text_mod.TextAtlas,
+        caps_in: ?gl_mod.GlCaps,
+    ) !*Renderer {
+        const caps = caps_in orelse gl_mod.GlCaps.probe();
+        const self = try allocator.create(Renderer);
+
+        self.* = .{
+            .allocator = allocator,
+            .caps = caps,
+            .program_cache = shaders.ProgramCache.init(allocator, caps),
+            .gl_generation = cfg.gl_generation,
+            .fb_w = @max(cfg.fb_width, 1),
+            .fb_h = @max(cfg.fb_height, 1),
+            .logical_w = @max(cfg.logical_width, 1.0),
+            .logical_h = @max(cfg.logical_height, 1.0),
+            .text_verts = std.ArrayList(text_mod.ColoredVertex).init(allocator),
+            .text_bounds = std.ArrayList(Bounds).init(allocator),
+            .rect_instances = std.ArrayList(SdfInstance).init(allocator),
+            .draw_list = std.ArrayList(DrawOp).init(allocator),
+            .prepared_viewports = std.ArrayList(PreparedViewport).init(allocator),
+            .active_teardowns = std.ArrayList(viewport_mod.ViewportHooks).init(allocator),
+            .text_atlas = atlas,
+            .owns_atlas = false,
+            .textures = textures_mod.TextureCache.init(allocator, cfg.textures, caps),
+        };
+        errdefer self.deinitEx(true);
+
+        self.prog_sdf_rect = try self.program_cache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+        self.prog_text = try self.program_cache.link(shaders.TEXT_VERT_SRC, shaders.TEXT_FRAG_SRC);
+        self.prog_scrim = try self.program_cache.linkQuad(shaders.SCRIM_FRAG_SRC);
+        self.prog_hole = try self.program_cache.linkQuad(shaders.ALPHA_HOLE_FRAG_SRC);
+        self.prog_blit = try self.program_cache.linkQuad(shaders.VIEWPORT_BLIT_FRAG_SRC);
+
+        self.cacheUniformLocations();
+        self.uploadVirtualRes(self.logical_w, self.logical_h);
+
+        // Unit quad VAO/VBO
+        const quad_verts = [_]f32{ 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1 };
+        gl.glGenVertexArrays(1, &self.quad_vao);
+        gl.glGenBuffers(1, &self.quad_vbo);
+        gl.glBindVertexArray(self.quad_vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.quad_vbo);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(quad_verts)), &quad_verts, gl.GL_STATIC_DRAW);
+        gl.glEnableVertexAttribArray(0);
+        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, 2 * @sizeOf(f32), null);
+
+        // Triple-buffered frame VBO ring + indexed text VAOs
+        gl.glGenVertexArrays(FRAME_RING_SLOTS, &self.text_vaos);
+        gl.glGenBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
+        gl.glGenBuffers(1, &self.text_ebo);
+        const indices = try allocator.alloc(u16, TEXT_QUADS_PER_WINDOW * 6);
+        defer allocator.free(indices);
+        for (0..TEXT_QUADS_PER_WINDOW) |i| {
+            const v: u16 = @intCast(i * 4);
+            indices[i * 6 ..][0..6].* = .{ v, v + 1, v + 2, v, v + 2, v + 3 };
+        }
+        for (0..FRAME_RING_SLOTS) |slot| {
+            gl.glBindVertexArray(self.text_vaos[slot]);
+            gl.glBindBuffer(gl.GL_ELEMENT_ARRAY_BUFFER, self.text_ebo);
+            if (slot == 0) gl.glBufferData(gl.GL_ELEMENT_ARRAY_BUFFER, @intCast(indices.len * @sizeOf(u16)), indices.ptr, gl.GL_STATIC_DRAW);
+            for (0..3) |attr| gl.glEnableVertexAttribArray(@intCast(attr));
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+            self.setTextWindow(slot, 0);
+        }
+        initInstanceVao(SdfInstance, &self.rect_vao, self.caps.separate_vertex_bindings);
+        gl.glBindVertexArray(0);
+
+        var saved_fbo: gl.GLint = 0;
+        gl.glGetIntegerv(gl.GL_DRAW_FRAMEBUFFER_BINDING, &saved_fbo);
+        self.main_fbo = @bitCast(saved_fbo);
+        self.restoreBaselineGlState();
+        return self;
+    }
+
+    pub fn glContextValid(self: *const Renderer) bool {
+        if (self.prog_sdf_rect == 0) return false;
+        return gl.glIsProgram(self.prog_sdf_rect) == gl.GL_TRUE;
+    }
+
+    pub fn setMainFbo(self: *Renderer, fbo: gl.GLuint) void {
+        self.main_fbo = fbo;
+    }
+
+    pub fn deinit(self: *Renderer) void {
+        self.deinitEx(self.glContextValid());
+    }
+
+    pub fn deinitEx(self: *Renderer, gl_valid: bool) void {
+        for (self.active_teardowns.items) |hooks| {
+            if (hooks.teardown) |td| td(hooks.ctx, gl_valid);
+        }
+        self.active_teardowns.deinit();
+
+        if (gl_valid) {
+            for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit }) |p| {
+                if (p != 0) gl.glDeleteProgram(p);
+            }
+            if (self.quad_vao != 0) gl.glDeleteVertexArrays(1, &self.quad_vao);
+            if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
+            if (self.text_vaos[0] != 0) gl.glDeleteVertexArrays(FRAME_RING_SLOTS, &self.text_vaos);
+            if (self.frame_vbos[0] != 0) gl.glDeleteBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
+            if (self.text_ebo != 0) gl.glDeleteBuffers(1, &self.text_ebo);
+            if (self.rect_vao != 0) gl.glDeleteVertexArrays(1, &self.rect_vao);
+        }
+        self.program_cache.deinit(gl_valid);
+        self.textures.deinitEx(gl_valid);
+        if (self.owns_atlas) {
+            if (self.text_atlas) |a| a.deinitEx(gl_valid);
+        }
+        self.text_verts.deinit();
+        self.text_bounds.deinit();
+        self.rect_instances.deinit();
+        self.draw_list.deinit();
+        self.prepared_viewports.deinit();
+        self.allocator.destroy(self);
+    }
+
+    /// Invalidates all cached GL bindings after a consumer viewport hook runs arbitrary GL calls.
+    pub fn invalidateGlState(self: *Renderer) void {
+        self.bound_program = 0;
+        self.bound_vao = 0;
+        self.bound_tex0 = null;
+        self.active_unit = std.math.maxInt(usize);
+        self.blend_enabled = false;
+        self.scissor_enabled = false;
+        self.scissor_rect = null;
+    }
+
+    fn restoreBaselineGlState(self: *Renderer) void {
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
+        gl.glViewport(0, 0, self.fb_w, self.fb_h);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glDisable(gl.GL_CULL_FACE);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glEnable(gl.GL_BLEND);
+        gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+        self.invalidateGlState();
+        self.active_unit = 0;
+        self.blend_enabled = true;
+    }
+
+    /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
+    /// with normalized `[0..1, 0..1]` UV coordinates.
+    pub fn routeViewportInput(
+        self: *const Renderer,
+        kind: @TypeOf(@as(viewport_mod.ViewportInput, undefined).kind),
+        logical_x: f32,
+        logical_y: f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+    ) bool {
+        var i = self.prepared_viewports.items.len;
+        while (i > 0) {
+            i -= 1;
+            const vp = self.prepared_viewports.items[i];
+            if (vp.hooks.on_input) |handler| {
+                if (viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y)) |uv| {
+                    if (handler(vp.hooks.ctx, .{
+                        .kind = kind,
+                        .uv = uv,
+                        .delta = delta,
+                        .button = button,
+                        .modifiers = modifiers,
+                    })) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn clear(self: *Renderer, clear_color: [4]f32, transparent_clear: bool) void {
+        self.draws = 0;
+        self.text_draws = 0;
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
+        gl.glViewport(0, 0, self.fb_w, self.fb_h);
+        self.setScissor(false);
+        if (transparent_clear) {
+            gl.glClearColor(0.0, 0.0, 0.0, 0.0);
+        } else {
+            gl.glClearColor(clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
+        }
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    }
+
+    /// Full frame execution:
+    /// 1. Phase 1: run all `GpuViewport.prepare()` offscreen passes before touching `main_fbo`.
+    /// 2. Clear `main_fbo` and build instanced SDF / text / custom draw batches.
+    /// 3. Upload single triple-buffered frame VBO and submit in exact Clay paint order.
+    pub fn render(self: *Renderer, cmds: clay.Clay_RenderCommandArray, params: RenderFrameParams) void {
+        self.fb_w = @max(params.fb_w, 1);
+        self.fb_h = @max(params.fb_h, 1);
+        self.logical_w = @max(params.logical_w, 1.0);
+        self.logical_h = @max(params.logical_h, 1.0);
+        if (self.logical_w != self.uploaded_logical_w or self.logical_h != self.uploaded_logical_h) {
+            self.uploadVirtualRes(self.logical_w, self.logical_h);
+        }
+
+        self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
+        self.text_verts.clearRetainingCapacity();
+        self.text_bounds.clearRetainingCapacity();
+        self.text_extent = null;
+        self.rect_instances.clearRetainingCapacity();
+        self.draw_list.clearRetainingCapacity();
+        self.prepared_viewports.clearRetainingCapacity();
+        self.text_batch_start = 0;
+        self.rect_batch_start = 0;
+        self.pending_clip = null;
+        self.has_dynamic_viewport = false;
+        self.visible_bounds = .{ .x0 = 0, .y0 = 0, .x1 = self.logical_w, .y1 = self.logical_h };
+        self.textures.nextFrame();
+
+        const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
+        const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
+
+        // Phase 1: Execute all custom GpuViewport offscreen passes before clearing main_fbo.
+        self.prepareViewports(list, params);
+
+        // Phase 2: Clear main_fbo and accumulate paint-order commands.
+        self.restoreBaselineGlState();
+        self.clear(params.clear_color, params.transparent_clear);
+        self.setBlend(true);
+
+        var scissor_stack: [SCISSOR_STACK_MAX][4]f32 = undefined;
+        var scissor_depth: usize = 0;
+        var scissor_excess: usize = 0;
+        var next_vp_idx: usize = 0;
+
+        for (list) |*cmd| {
+            const bb = cmd.boundingBox;
+            switch (cmd.commandType) {
+                clay.CLAY_RENDER_COMMAND_TYPE_RECTANGLE => {
+                    const rd = cmd.renderData.rectangle;
+                    const col = normColor(rd.backgroundColor);
+                    if (col[3] > 0.002) {
+                        self.drawSdfRect(bb, .{
+                            .col_top = col,
+                            .col_bot = col,
+                            .radii = .{ rd.cornerRadius.topLeft, rd.cornerRadius.topRight, rd.cornerRadius.bottomRight, rd.cornerRadius.bottomLeft },
+                        });
+                    }
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_BORDER => {
+                    const bd = cmd.renderData.border;
+                    const bw: f32 = @floatFromInt(@max(bd.width.left, @max(bd.width.top, @max(bd.width.right, bd.width.bottom))));
+                    if (bw > 0.0 and bd.color.a / 255.0 > 0.001) {
+                        self.drawSdfRect(bb, .{
+                            .border_col = normColor(bd.color),
+                            .border_w = bw,
+                            .radii = .{ bd.cornerRadius.topLeft, bd.cornerRadius.topRight, bd.cornerRadius.bottomRight, bd.cornerRadius.bottomLeft },
+                        });
+                    }
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_TEXT => {
+                    const td = cmd.renderData.text;
+                    const slen: usize = if (td.stringContents.length > 0) @intCast(td.stringContents.length) else 0;
+                    if (slen > 0 and td.stringContents.chars != null) {
+                        self.drawText(
+                            td.stringContents.chars[0..slen],
+                            bb.x,
+                            bb.y,
+                            bb.height,
+                            td.fontId,
+                            td.fontSize,
+                            td.letterSpacing,
+                            normColor(td.textColor),
+                        );
+                    }
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
+                    var r = [4]f32{ bb.x, bb.y, bb.x + bb.width, bb.y + bb.height };
+                    if (scissor_depth > 0) {
+                        const top = scissor_stack[scissor_depth - 1];
+                        r = .{ @max(r[0], top[0]), @max(r[1], top[1]), @min(r[2], top[2]), @min(r[3], top[3]) };
+                    }
+                    if (scissor_depth < scissor_stack.len) {
+                        scissor_stack[scissor_depth] = r;
+                        scissor_depth += 1;
+                    } else {
+                        scissor_excess += 1;
+                    }
+                    self.queueScissor(r);
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => {
+                    if (scissor_excess > 0) {
+                        scissor_excess -= 1;
+                        if (scissor_depth > 0) self.queueScissor(scissor_stack[scissor_depth - 1]);
+                        continue;
+                    }
+                    if (scissor_depth > 0) scissor_depth -= 1;
+                    if (scissor_depth > 0) {
+                        self.queueScissor(scissor_stack[scissor_depth - 1]);
+                    } else {
+                        self.queueClip(null);
+                    }
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
+                    if (cmd.renderData.custom.customData) |raw_ptr| {
+                        const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
+                        self.queueCustom(bb, elem, &next_vp_idx);
+                    }
+                },
+                else => {},
+            }
+        }
+        self.flushBatches();
+        self.submitFrame(true);
+        self.setScissor(false);
+    }
+
+    /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
+    pub fn replayStable(self: *Renderer, clear_color: [4]f32) void {
+        self.clear(clear_color, false);
+        self.setBlend(true);
+        self.submitFrame(false);
+        self.setScissor(false);
+    }
+
+    fn prepareViewports(self: *Renderer, list: []const clay.Clay_RenderCommand, params: RenderFrameParams) void {
+        var scissor_stack: [SCISSOR_STACK_MAX][4]f32 = undefined;
+        var scissor_depth: usize = 0;
+
+        for (list) |*cmd| {
+            const bb = cmd.boundingBox;
+            switch (cmd.commandType) {
+                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
+                    var r = [4]f32{ bb.x, bb.y, bb.x + bb.width, bb.y + bb.height };
+                    if (scissor_depth > 0) {
+                        const top = scissor_stack[scissor_depth - 1];
+                        r = .{ @max(r[0], top[0]), @max(r[1], top[1]), @min(r[2], top[2]), @min(r[3], top[3]) };
+                    }
+                    if (scissor_depth < scissor_stack.len) {
+                        scissor_stack[scissor_depth] = r;
+                        scissor_depth += 1;
+                    }
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => {
+                    if (scissor_depth > 0) scissor_depth -= 1;
+                },
+                clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
+                    const raw_ptr = cmd.renderData.custom.customData orelse continue;
+                    const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
+                    if (elem.kind != .gpu_viewport) continue;
+
+                    const gv = elem.payload.gpu_viewport;
+                    if (gv.retention == .dynamic) self.has_dynamic_viewport = true;
+                    self.registerTeardown(gv.hooks);
+
+                    const phys = self.logicalToPixelRect(.{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height });
+                    const clip_px: ?viewport_mod.PixelRect = if (scissor_depth > 0) blk: {
+                        const r = scissor_stack[scissor_depth - 1];
+                        break :blk self.logicalToPixelRect(.{ .x = r[0], .y = r[1], .w = @max(0.0, r[2] - r[0]), .h = @max(0.0, r[3] - r[1]) });
+                    } else null;
+
+                    const vp_ctx = viewport_mod.ViewportContext{
+                        .logical = .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height },
+                        .physical = phys,
+                        .clip = clip_px,
+                        .fb_width = self.fb_w,
+                        .fb_height = self.fb_h,
+                        .dpr = params.dpr,
+                        .main_fbo = self.main_fbo,
+                        .time_secs = params.time_secs,
+                        .dt_secs = params.dt_secs,
+                        .frame_index = params.frame_index,
+                        .gl_generation = self.gl_generation,
+                        .headless = params.headless,
+                        .caps = self.caps,
+                        .program_cache = &self.program_cache,
+                    };
+
+                    const result = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
+                    self.restoreBaselineGlState();
+
+                    if (params.semantics) |sem| {
+                        if (gv.hooks.describe) |desc_fn| {
+                            var writer = semantics_mod.SemanticWriter{
+                                .tree = sem,
+                                .clip_bounds = .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height },
+                            };
+                            desc_fn(gv.hooks.ctx, vp_ctx, &writer);
+                        }
+                    }
+
+                    self.prepared_viewports.append(.{
+                        .id = gv.id,
+                        .hooks = gv.hooks,
+                        .ctx = vp_ctx,
+                        .result = result,
+                    }) catch {};
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn registerTeardown(self: *Renderer, hooks: viewport_mod.ViewportHooks) void {
+        if (hooks.teardown == null) return;
+        for (self.active_teardowns.items) |existing| {
+            if (existing.ctx == hooks.ctx and existing.teardown == hooks.teardown) return;
+        }
+        self.active_teardowns.append(hooks) catch {};
+    }
+
+    fn logicalToPixelRect(self: *const Renderer, r: viewport_mod.LogicalRect) viewport_mod.PixelRect {
+        const vw: f32 = @floatFromInt(self.fb_w);
+        const vh: f32 = @floatFromInt(self.fb_h);
+        const sx = vw / self.logical_w;
+        const sy = vh / self.logical_h;
+        const x0 = std.math.clamp(@floor(r.x * sx), 0.0, vw);
+        const x1 = std.math.clamp(@ceil((r.x + r.w) * sx), 0.0, vw);
+        const top = std.math.clamp(@floor(r.y * sy), 0.0, vh);
+        const bottom = std.math.clamp(@ceil((r.y + r.h) * sy), 0.0, vh);
+        return .{
+            .x = @intFromFloat(x0),
+            .y = @intFromFloat(vh - bottom),
+            .w = @intFromFloat(@max(x1 - x0, 0.0)),
+            .h = @intFromFloat(@max(bottom - top, 0.0)),
+        };
+    }
+
+    fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
+        switch (elem.kind) {
+            .sdf_rect => {
+                const p = elem.payload.sdf_rect;
+                self.drawSdfRect(bb, .{
+                    .col_top = p.fill_top,
+                    .col_bot = p.fill_bottom,
+                    .border_col = p.border_color,
+                    .border_w = p.border_width,
+                    .glow_col = p.glow_color,
+                    .glow_str = p.glow_strength,
+                    .glow_spread = p.glow_spread,
+                    .radii = p.corner_radii,
+                    .fill_frac = p.fill_fraction,
+                    .fill_accent = p.fill_accent,
+                });
+            },
+            .scrim => self.queueDraw(.{ .scrim = .{ .box = .{ bb.x, bb.y, bb.width, bb.height }, .sg = elem.payload.scrim } }),
+            .alpha_hole => if (elem.payload.alpha_hole.active) self.queueDraw(.{ .hole = .{ bb.x, bb.y, bb.width, bb.height } }),
+            .gpu_viewport => {
+                const idx = next_vp_idx.*;
+                next_vp_idx.* += 1;
+                if (idx < self.prepared_viewports.items.len) {
+                    self.queueDraw(.{ .viewport_idx = idx });
+                }
+            },
+            .app_custom => self.queueDraw(.{ .app_custom = .{
+                .box = .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height },
+                .cb = elem.payload.app_custom,
+            } }),
+        }
+    }
+
+    fn queueScissor(self: *Renderer, r: [4]f32) void {
+        const px = self.logicalToPixelRect(.{ .x = r[0], .y = r[1], .w = @max(0.0, r[2] - r[0]), .h = @max(0.0, r[3] - r[1]) });
+        self.queueClip(.{ px.x, px.y, px.w, px.h });
+    }
+
+    fn queueClip(self: *Renderer, rect: ?[4]i32) void {
+        if (std.meta.eql(self.pending_clip, rect)) return;
+        self.queueDraw(.{ .clip = rect });
+        self.pending_clip = rect;
+        const vw: f32 = @floatFromInt(self.fb_w);
+        const vh: f32 = @floatFromInt(self.fb_h);
+        self.visible_bounds = if (rect) |r| .{
+            .x0 = @as(f32, @floatFromInt(r[0])) * (self.logical_w / vw),
+            .x1 = @as(f32, @floatFromInt(r[0] + r[2])) * (self.logical_w / vw),
+            .y0 = @as(f32, @floatFromInt(self.fb_h - r[1] - r[3])) * (self.logical_h / vh),
+            .y1 = @as(f32, @floatFromInt(self.fb_h - r[1])) * (self.logical_h / vh),
+        } else .{ .x0 = 0, .y0 = 0, .x1 = self.logical_w, .y1 = self.logical_h };
+    }
+
+    fn queueDraw(self: *Renderer, op: DrawOp) void {
+        self.flushBatches();
+        self.draw_list.append(op) catch {};
+    }
+
+    fn drawSdfRect(self: *Renderer, bb: clay.Clay_BoundingBox, s: SdfStyle) void {
+        const margin: f32 = if (s.glow_str > 0.001) @max(s.glow_spread, 4.0) else 1.5;
+        const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
+        const bounds = Bounds.fromRect(rect);
+        if (self.isClipped(bounds)) return;
+        if (self.overlapsText(bounds)) self.flushBatches();
+        self.rect_instances.append(.{
+            .rect = rect,
+            .geometry = .{ bb.width, bb.height, margin, s.border_w },
+            .radii = s.radii,
+            .color_top = s.col_top,
+            .color_bottom = s.col_bot,
+            .border_color = s.border_col,
+            .glow = .{ s.glow_col[0], s.glow_col[1], s.glow_col[2], s.glow_str },
+            .params = .{ s.glow_spread, s.fill_frac },
+            .fill_accent = s.fill_accent,
+        }) catch {};
+    }
+
+    fn drawText(
+        self: *Renderer,
+        str: []const u8,
+        x: f32,
+        y: f32,
+        box_h: f32,
+        font_id: u16,
+        font_size: u16,
+        letter_spacing: u16,
+        color: [4]f32,
+    ) void {
+        const atlas = self.text_atlas orelse return;
+        const first = self.text_verts.items.len;
+        atlas.appendColoredQuads(&self.text_verts, str, x, y, box_h, font_id, font_size, letter_spacing, color);
+        var bounds: ?Bounds = null;
+        const verts = self.text_verts.items;
+        var i = first;
+        while (i < verts.len) : (i += 4) {
+            const a = verts[i].pos;
+            const b = verts[i + 2].pos;
+            const quad: Bounds = .{ .x0 = a[0], .y0 = a[1], .x1 = b[0], .y1 = b[1] };
+            bounds = if (bounds) |old| old.merge(quad) else quad;
+        }
+        const ink = bounds orelse return;
+        if (self.isClipped(ink)) {
+            self.text_verts.shrinkRetainingCapacity(first);
+            return;
+        }
+        self.text_bounds.append(ink) catch {
+            self.flushBatches();
+            return;
+        };
+        self.text_extent = if (self.text_extent) |old| old.merge(ink) else ink;
+    }
+
+    fn isClipped(self: *const Renderer, bounds: Bounds) bool {
+        const vis = self.visible_bounds;
+        return vis.x0 >= vis.x1 or vis.y0 >= vis.y1 or !vis.intersects(bounds);
+    }
+
+    fn overlapsText(self: *const Renderer, bounds: Bounds) bool {
+        const extent = self.text_extent orelse return false;
+        if (!bounds.intersects(extent)) return false;
+        for (self.text_bounds.items) |ink| {
+            if (bounds.intersects(ink)) return true;
+        }
+        return false;
+    }
+
+    fn flushBatches(self: *Renderer) void {
+        const rect_end = self.rect_instances.items.len;
+        if (self.rect_batch_start != rect_end) {
+            self.draw_list.append(.{ .rects = .{ .first = self.rect_batch_start, .end = rect_end } }) catch {};
+            self.rect_batch_start = rect_end;
+        }
+        const text_end = self.text_verts.items.len;
+        if (self.text_batch_start != text_end) {
+            self.draw_list.append(.{ .text = .{ .first = self.text_batch_start / 4, .end = text_end / 4 } }) catch {};
+            self.text_batch_start = text_end;
+        }
+        self.text_bounds.clearRetainingCapacity();
+        self.text_extent = null;
+    }
+
+    fn submitFrame(self: *Renderer, upload: bool) void {
+        const slot = self.frame_ring_idx;
+        const text_bytes = std.mem.sliceAsBytes(self.text_verts.items);
+        const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
+        const rect_base = text_bytes.len;
+        const byte_count = rect_base + rect_bytes.len;
+
+        if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+        if (upload and byte_count != 0) {
+            const cap = &self.frame_vbo_caps[slot];
+            if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
+            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
+            const flags = gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT;
+            const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(byte_count), flags);
+            var uploaded = false;
+            if (mapped) |ptr| {
+                const dst: [*]u8 = @ptrCast(ptr);
+                if (text_bytes.len != 0) @memcpy(dst[0..rect_base], text_bytes);
+                if (rect_bytes.len != 0) @memcpy(dst[rect_base..byte_count], rect_bytes);
+                uploaded = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER) == gl.GL_TRUE;
+            }
+            if (!uploaded) {
+                if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
+                if (text_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(text_bytes.len), text_bytes.ptr);
+                if (rect_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(rect_base), @intCast(rect_bytes.len), rect_bytes.ptr);
+            }
+        }
+
+        var active_clip: ?[4]i32 = null;
+        for (self.draw_list.items) |op| switch (op) {
+            .text => |s| self.submitText(s.first, s.end),
+            .rects => |s| self.submitRects(rect_base, s),
+            .clip => |r| {
+                active_clip = r;
+                self.setClip(r);
+            },
+            .scrim => |sc| {
+                self.useProgram(self.prog_scrim);
+                self.bindVao(self.quad_vao);
+                setLoc4f(self.loc_scrim.uRect, sc.box[0], sc.box[1], sc.box[2], sc.box[3]);
+                setLoc4f(self.loc_scrim.uColorA, sc.sg.color_top[0], sc.sg.color_top[1], sc.sg.color_top[2], sc.sg.color_top[3]);
+                setLoc4f(self.loc_scrim.uColorB, sc.sg.color_bottom[0], sc.sg.color_bottom[1], sc.sg.color_bottom[2], sc.sg.color_bottom[3]);
+                setLoc1f(self.loc_scrim.uHorizontal, if (sc.sg.horizontal) 1.0 else 0.0);
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+                self.draws += 1;
+            },
+            .hole => |box| {
+                self.setBlend(false);
+                self.useProgram(self.prog_hole);
+                self.bindVao(self.quad_vao);
+                setLoc4f(self.loc_hole.uRect, box[0], box[1], box[2], box[3]);
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+                self.draws += 1;
+                self.setBlend(true);
+            },
+            .viewport_idx => |vp_i| {
+                const vp = self.prepared_viewports.items[vp_i];
+                switch (vp.result) {
+                    .skip => {},
+                    .texture => |tex| {
+                        if (tex.tex_id == 0) continue;
+                        if (tex.premultiplied) {
+                            gl.glBlendFuncSeparate(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+                        }
+                        self.useProgram(self.prog_blit);
+                        self.bindVao(self.quad_vao);
+                        self.bindTexture0(tex.tex_id);
+                        setLoc4f(self.loc_blit.uRect, vp.ctx.logical.x, vp.ctx.logical.y, vp.ctx.logical.w, vp.ctx.logical.h);
+                        setLoc2f(self.loc_blit.uBoxSize, vp.ctx.logical.w, vp.ctx.logical.h);
+                        setLoc4f(self.loc_blit.uRadii, tex.corner_radius[0], tex.corner_radius[1], tex.corner_radius[2], tex.corner_radius[3]);
+                        setLoc1f(self.loc_blit.uFlipY, if (tex.uv_flip_y) 1.0 else 0.0);
+                        setLoc1f(self.loc_blit.uOpacity, tex.opacity);
+                        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+                        self.draws += 1;
+                        if (tex.premultiplied) {
+                            gl.glBlendFuncSeparate(gl.GL_SRC_ALPHA, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+                        }
+                    },
+                    .direct_draw => {
+                        if (vp.hooks.composite) |comp_fn| {
+                            comp_fn(vp.hooks.ctx, vp.ctx);
+                            self.restoreBaselineGlState();
+                            self.setClip(active_clip);
+                            if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+                            self.draws += 1;
+                        }
+                    },
+                }
+            },
+            .app_custom => |ac| {
+                ac.cb.draw(ac.cb.ctx, ac.box);
+                self.restoreBaselineGlState();
+                self.setClip(active_clip);
+                if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+                self.draws += 1;
+            },
+        };
+    }
+
+    fn submitRects(self: *Renderer, byte_base: usize, span: DrawSpan) void {
+        self.useProgram(self.prog_sdf_rect);
+        self.bindVao(self.rect_vao);
+        const stride = @sizeOf(SdfInstance);
+        const offset = byte_base + span.first * stride;
+        if (self.caps.separate_vertex_bindings and @hasDecl(gl, "glBindVertexBuffer")) {
+            gl.glBindVertexBuffer(0, self.frame_vbos[self.frame_ring_idx], @intCast(offset), stride);
+        } else {
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[self.frame_ring_idx]);
+            inline for (@typeInfo(SdfInstance).@"struct".fields, 0..) |field, attr| {
+                gl.glVertexAttribPointer(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset + @offsetOf(SdfInstance, field.name)));
+            }
+        }
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(span.end - span.first));
+        self.draws += 1;
+    }
+
+    fn setTextWindow(self: *Renderer, slot: usize, first_quad: usize) void {
+        const stride = @sizeOf(text_mod.ColoredVertex);
+        const offset = first_quad * 4 * stride;
+        gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset));
+        gl.glVertexAttribPointer(1, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset + @offsetOf(text_mod.ColoredVertex, "uv")));
+        gl.glVertexAttribPointer(2, 4, gl.GL_UNSIGNED_BYTE, gl.GL_TRUE, stride, @ptrFromInt(offset + @offsetOf(text_mod.ColoredVertex, "color")));
+        self.text_window_bases[slot] = first_quad;
+    }
+
+    fn submitText(self: *Renderer, first: usize, end: usize) void {
+        const atlas = self.text_atlas orelse return;
+        const slot = self.frame_ring_idx;
+        self.useProgram(self.prog_text);
+        self.bindVao(self.text_vaos[slot]);
+        self.bindTexture0(atlas.tex_id);
+        var quad = first;
+        while (quad < end) {
+            const base = quad - quad % TEXT_QUADS_PER_WINDOW;
+            if (self.text_window_bases[slot] != base) {
+                gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+                self.setTextWindow(slot, base);
+            }
+            const stop = @min(end, base + TEXT_QUADS_PER_WINDOW);
+            gl.glDrawElements(gl.GL_TRIANGLES, @intCast((stop - quad) * 6), gl.GL_UNSIGNED_SHORT, @ptrFromInt((quad - base) * 6 * @sizeOf(u16)));
+            self.draws += 1;
+            self.text_draws += 1;
+            quad = stop;
+        }
+    }
+
+    fn useProgram(self: *Renderer, program: gl.GLuint) void {
+        if (self.bound_program == program) return;
+        gl.glUseProgram(program);
+        self.bound_program = program;
+    }
+
+    fn bindVao(self: *Renderer, vao: gl.GLuint) void {
+        if (self.bound_vao == vao) return;
+        gl.glBindVertexArray(vao);
+        self.bound_vao = vao;
+    }
+
+    fn bindTexture0(self: *Renderer, tex: gl.GLuint) void {
+        if (self.active_unit != 0) {
+            gl.glActiveTexture(gl.GL_TEXTURE0);
+            self.active_unit = 0;
+        }
+        if (self.bound_tex0 == tex) return;
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+        self.bound_tex0 = tex;
+    }
+
+    fn setBlend(self: *Renderer, enabled: bool) void {
+        if (self.blend_enabled == enabled) return;
+        if (enabled) gl.glEnable(gl.GL_BLEND) else gl.glDisable(gl.GL_BLEND);
+        self.blend_enabled = enabled;
+    }
+
+    fn setScissor(self: *Renderer, enabled: bool) void {
+        if (self.scissor_enabled == enabled) return;
+        if (enabled) gl.glEnable(gl.GL_SCISSOR_TEST) else gl.glDisable(gl.GL_SCISSOR_TEST);
+        self.scissor_enabled = enabled;
+    }
+
+    fn setClip(self: *Renderer, clip: ?[4]i32) void {
+        self.setScissor(clip != null);
+        if (clip) |rect| {
+            if (!std.meta.eql(self.scissor_rect, clip)) {
+                gl.glScissor(rect[0], rect[1], rect[2], rect[3]);
+                self.scissor_rect = rect;
+            }
+        }
+    }
+
+    fn cacheUniformLocations(self: *Renderer) void {
+        self.loc_scrim = resolveLocs(ScrimLocs, self.prog_scrim);
+        self.loc_hole = resolveLocs(HoleLocs, self.prog_hole);
+        self.loc_blit = resolveLocs(BlitLocs, self.prog_blit);
+        gl.glUseProgram(self.prog_text);
+        setLoc1i(gl.glGetUniformLocation(self.prog_text, "uAtlas"), 0);
+        gl.glUseProgram(self.prog_blit);
+        setLoc1i(gl.glGetUniformLocation(self.prog_blit, "uTex"), 0);
+        gl.glUseProgram(0);
+    }
+
+    fn uploadVirtualRes(self: *Renderer, w: f32, h: f32) void {
+        for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit }) |p| {
+            gl.glUseProgram(p);
+            setLoc2f(gl.glGetUniformLocation(p, "uVirtualRes"), w, h);
+        }
+        gl.glUseProgram(0);
+        self.bound_program = 0;
+        self.uploaded_logical_w = w;
+        self.uploaded_logical_h = h;
+    }
+};
+
+fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
+    gl.glGenVertexArrays(1, vao);
+    gl.glBindVertexArray(vao.*);
+    inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
+        gl.glEnableVertexAttribArray(attr);
+        if (separate_bindings and @hasDecl(gl, "glVertexAttribFormat")) {
+            gl.glVertexAttribFormat(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, @offsetOf(Instance, field.name));
+            gl.glVertexAttribBinding(attr, 0);
+        } else gl.glVertexAttribDivisor(attr, 1);
+    }
+    if (separate_bindings and @hasDecl(gl, "glVertexBindingDivisor")) gl.glVertexBindingDivisor(0, 1);
+}
+
+fn normColor(c: clay.Clay_Color) [4]f32 {
+    return .{
+        std.math.clamp(c.r / 255.0, 0.0, 1.0),
+        std.math.clamp(c.g / 255.0, 0.0, 1.0),
+        std.math.clamp(c.b / 255.0, 0.0, 1.0),
+        std.math.clamp(c.a / 255.0, 0.0, 1.0),
+    };
+}
+
+fn setLoc1i(loc: gl.GLint, v: i32) void {
+    if (loc >= 0) gl.glUniform1i(loc, v);
+}
+fn setLoc1f(loc: gl.GLint, v: f32) void {
+    if (loc >= 0) gl.glUniform1f(loc, v);
+}
+fn setLoc2f(loc: gl.GLint, a: f32, b: f32) void {
+    if (loc >= 0) gl.glUniform2f(loc, a, b);
+}
+fn setLoc4f(loc: gl.GLint, a: f32, b: f32, c: f32, d: f32) void {
+    if (loc >= 0) gl.glUniform4f(loc, a, b, c, d);
+}
