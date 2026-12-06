@@ -135,8 +135,34 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_atlas_tests.step);
 
     // -------------------------------------------------------------------------
-    // 4. `kiln-demo` — Interactive SDL3 + Headless EGL + Multi-Pass RGBA16F Viewport Demo
+    // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
     // -------------------------------------------------------------------------
+    const headless_opts = b.addOptions();
+    headless_opts.addOption(bool, "enable_sdl3", false);
+
+    const headless_verify = b.addExecutable(.{
+        .name = "kiln-headless-verify",
+        .root_source_file = b.path("examples/demo_viewport.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    headless_verify.root_module.addImport("kiln", kiln_mod);
+    headless_verify.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    headless_verify.root_module.addOptions("build_options", headless_opts);
+    linkHeadless(headless_verify, target);
+    b.installArtifact(headless_verify);
+
+    const run_verify = b.addRunArtifact(headless_verify);
+    run_verify.addArg("--verify-headless");
+    const verify_step = b.step("test-headless", "Run end-to-end headless EGL/CGL GPU, multi-pass viewport, semantic act/seek, and 4K PBO checks");
+    verify_step.dependOn(&run_verify.step);
+
+    // -------------------------------------------------------------------------
+    // 5. `kiln-demo` — Interactive SDL3 + Headless Multi-Pass RGBA16F Viewport Demo
+    // -------------------------------------------------------------------------
+    const desktop_opts = b.addOptions();
+    desktop_opts.addOption(bool, "enable_sdl3", true);
+
     const demo = b.addExecutable(.{
         .name = "kiln-demo",
         .root_source_file = b.path("examples/demo_viewport.zig"),
@@ -145,37 +171,48 @@ pub fn build(b: *std.Build) void {
     });
     demo.root_module.addImport("kiln", kiln_mod);
     demo.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    demo.root_module.addOptions("build_options", desktop_opts);
     linkDesktop(demo, target);
-    b.installArtifact(demo);
+
+    const install_demo = b.addInstallArtifact(demo, .{});
+    const build_demo_step = b.step("build-demo", "Build interactive SDL3 kiln-demo binary");
+    build_demo_step.dependOn(&install_demo.step);
 
     const run_demo = b.addRunArtifact(demo);
-    run_demo.step.dependOn(b.getInstallStep());
+    run_demo.step.dependOn(&install_demo.step);
     if (b.args) |args| run_demo.addArgs(args);
-    const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --headless, or --ndjson)");
+    const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --verify-headless, or --ndjson)");
     demo_step.dependOn(&run_demo.step);
-
-    // -------------------------------------------------------------------------
-    // 5. `zig build test-headless` — Real EGL GPU verification (multi-pass RGBA16F + semantic act/seek + 4K + PBO)
-    // -------------------------------------------------------------------------
-    const run_verify = b.addRunArtifact(demo);
-    run_verify.addArg("--verify-headless");
-    const verify_step = b.step("test-headless", "Run end-to-end headless EGL GPU, multi-pass viewport, semantic act/seek, and 4K PBO checks");
-    verify_step.dependOn(&run_verify.step);
 }
 
-pub fn linkHeadless(step: *std.Build.Step.Compile) void {
+fn dirExists(path: []const u8) bool {
+    var d = std.fs.openDirAbsolute(path, .{}) catch return false;
+    d.close();
+    return true;
+}
+
+pub fn linkHeadless(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
     step.linkLibC();
-    step.linkSystemLibrary("EGL");
-    step.linkSystemLibrary("GLESv2");
-    step.linkSystemLibrary("m");
+    if (target.result.os.tag == .macos) {
+        step.linkFramework("OpenGL");
+    } else {
+        step.linkSystemLibrary("EGL");
+        step.linkSystemLibrary("GLESv2");
+        step.linkSystemLibrary("m");
+    }
 }
 
 pub fn linkDesktop(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
     step.linkLibC();
-    step.linkSystemLibrary("SDL3");
     if (target.result.os.tag == .macos) {
+        if (dirExists("/opt/homebrew/include")) step.addSystemIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
+        if (dirExists("/opt/homebrew/lib")) step.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+        if (dirExists("/usr/local/include")) step.addSystemIncludePath(.{ .cwd_relative = "/usr/local/include" });
+        if (dirExists("/usr/local/lib")) step.addLibraryPath(.{ .cwd_relative = "/usr/local/lib" });
+        step.linkSystemLibrary("SDL3");
         step.linkFramework("OpenGL");
     } else {
+        step.linkSystemLibrary("SDL3");
         step.linkSystemLibrary("EGL");
         step.linkSystemLibrary("GLESv2");
         step.linkSystemLibrary("m");

@@ -210,9 +210,13 @@ pub const TextureCache = struct {
             const aniso = @min(opts.anisotropy, self.caps.max_anisotropy);
             gl.glTexParameterf(gl.GL_TEXTURE_2D, gl_mod.GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
         }
-        gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), gl.GL_RGBA8, width, height);
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
-        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+        if (comptime @hasDecl(gl, "glTexStorage2D")) {
+            gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), gl.GL_RGBA8, width, height);
+            gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+        } else {
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+        }
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
         if (levels > 1) gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
 
@@ -247,6 +251,7 @@ pub const TextureCache = struct {
         data: []const u8,
         heavy_evict_first: bool,
     ) !TexRef {
+        if (comptime !@hasDecl(gl, "glTexStorage2D")) return error.UnsupportedCompressedFormat;
         if (key.len == 0) return error.EmptyTextureKey;
         if (!self.caps.has_etc2_rgb8) return error.UnsupportedCompressedFormat;
         const expected = etc2ByteCount(width, height, levels) orelse return error.InvalidTextureSize;

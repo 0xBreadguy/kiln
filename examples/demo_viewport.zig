@@ -6,6 +6,7 @@
 //! - Deterministic headless EGL `snapshot / act / seek / resize / export_frame` (1080p & 4K) + PBO `ReadbackRing`
 //! - Interactive 60 fps SDL3 desktop host with 4 Hz idle pacing
 const std = @import("std");
+const build_options = @import("build_options");
 const kiln = @import("kiln");
 const gl_mod = kiln.gfx.gl;
 const gl = gl_mod.c;
@@ -598,5 +599,9 @@ pub fn main() !void {
             return;
         }
     }
-    try runInteractive(allocator);
+    if (comptime build_options.enable_sdl3) {
+        try runInteractive(allocator);
+    } else {
+        try verifyHeadless(allocator);
+    }
 }

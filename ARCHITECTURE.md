@@ -1,6 +1,6 @@
 # Kiln Architecture & v0.1 Extraction Plan
 
-**Kiln** is a standalone **Zig (0.14.1) + Clay (v0.14) + Instanced GLES3/OpenGL micro-engine** extracted from the native GPU UI stack battle-tested in Velvet (`media-engine/client-tv/engine`, read-only reference) and co-designed with **Dolly** (`/home/elden/.t3/projects/dolly`) under the Rule of Two.
+**Kiln** is a standalone **Zig (0.14.1) + Clay (v0.14) + Instanced GLES3/OpenGL micro-engine** extracted from the native GPU UI stack battle-tested in Velvet (`client-tv/engine`, read-only reference) and co-designed with **Dolly** (`../dolly`) under the Rule of Two.
 
 > **Rule of Two boundary:** Velvet is reference-only until Kiln v0.1 proves itself on Dolly via a local `build.zig.zon` path dependency. Do not modify Velvet during v0.1.
 
@@ -8,7 +8,7 @@
 
 ## 1. Extraction Inventory (Velvet `client-tv/engine` → Kiln)
 
-Audited `/home/elden/.t3/projects/media-engine/client-tv/engine` (45.7k LOC total). Pure engine infrastructure is ~6.3k LOC (~14%); the remaining ~39.4k LOC is Velvet domain state, TV screens, webOS Wasm ABI, and media fixtures.
+Audited Velvet's `client-tv/engine` (45.7k LOC total). Pure engine infrastructure is ~6.3k LOC (~14%); the remaining ~39.4k LOC is Velvet domain state, TV screens, webOS Wasm ABI, and media fixtures.
 
 ### 1.1 Extract to Kiln Core
 
@@ -173,7 +173,7 @@ After every `prepare()` and `composite()` invocation, Kiln unconditionally:
 
 ## 3. Headless Virtual-Clock & Semantic `snapshot / act / seek` Contract (`kiln.headless`)
 
-Addresses the `<canvas>`/GL agent observability gap identified in `crumb-coding/projects/agent-headless-loop-catalog.md`, combining `velvet-sim`'s pixel-exact EGL capture with `anomalyco/rune` + `vercel-labs/tui`-style semantic inspection and deterministic time.
+Addresses the `<canvas>`/GL agent observability gap by combining pixel-exact headless GPU capture with semantic element inspection and deterministic virtual time.
 
 ### 3.1 Deterministic Virtual Clock
 - **Exact rational frame stepping:** `fps_num / fps_den` (e.g. `60/1`, `24000/1001`) tracks `frame_index: u64` and `time_ns: u64` without floating-point accumulation drift—critical for Dolly's frame-by-frame 4K video export.

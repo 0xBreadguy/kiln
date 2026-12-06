@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (x86_64, Mesa EGL + SDL3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install Mesa EGL / GLES3 and SDL3 deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-utils
+
+      - name: Unit tests & KLA1 atlas bake (Debug)
+        run: zig build test
+
+      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test
+
+      - name: Headless EGL GPU verification (Debug, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build test-headless
+
+      - name: Headless EGL GPU verification (ReleaseFast, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build -Doptimize=ReleaseFast test-headless
+
+  macos:
+    name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Install SDL3 via Homebrew
+        run: brew install sdl3
+
+      - name: Unit tests & KLA1 atlas bake (Debug)
+        run: zig build test
+
+      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test
+
+      - name: Headless CGL GPU verification (Debug)
+        run: zig build test-headless
+
+      - name: Headless CGL GPU verification (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test-headless
+
+      - name: Build interactive SDL3 demo (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast build-demo
