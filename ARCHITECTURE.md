@@ -1,4 +1,4 @@
-# Kiln Architecture (`v0.4.0`)
+# Kiln Architecture (`v0.4.2`)
 
 Reference for Kiln's package structure, module split, layout and renderer contracts, `KLA1` font pipeline, and headless verification protocol.
 
@@ -30,6 +30,7 @@ kiln/
 │   ├── motion.zig                   # Spring, SmoothFloat, SmoothRgb, Fade, Tween, Rgb
 │   ├── loop.zig                     # FramePacer, FrameStatus, FrameTelemetry (4 Hz idle pacing)
 │   ├── pool.zig                     # Shared persistent worker pool (PNG, readback, EAC-R11, LZ4)
+│   ├── tmp_name.zig                 # TLS-free pid/sequence/timestamp temp-file suffixes (Android API < 29 safe)
 │   ├── layout/
 │   │   ├── clay.zig                 # LayoutContext, frame scratch arena, Clay builders
 │   │   ├── custom.zig               # Tagged-union CustomElement payloads + Image descriptor
@@ -65,7 +66,7 @@ kiln/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
-│   └── android_smoke.zig            # Android NDK PIC static-lib smoke probe (`zig build smoke-android`)
+│   └── android_smoke.zig            # Android NDK PIC static-lib smoke + GPU-path TLS probe (`zig build smoke-android`)
 └── examples/
     ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
     ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay

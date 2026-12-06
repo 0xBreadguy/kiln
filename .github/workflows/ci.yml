@@ -96,7 +96,7 @@ jobs:
         with:
           version: 0.14.1
 
-      - name: Build, link (-shared -z defs), and inspect TLS / float ABI (aarch64 + armv7a)
+      - name: Build, link (-shared -z defs + GLESv3), and inspect TLS / float ABI (aarch64 + armv7a)
         run: |
           set -euo pipefail
           ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
@@ -111,11 +111,13 @@ jobs:
             lib="$(realpath zig-out/lib/libkiln_android_smoke.a)"
             so="$PWD/zig-out/libkiln_android_smoke_${clang_target}.so"
             "$tc/clang" --target="$clang_target" -shared -Wl,-z,defs -o "$so" \
-              -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm
+              -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm -lGLESv3 -lEGL
 
-            local dyn all objs clay_obj clay_sections so_segments clay_undef
+            local dyn all objs obj obj_sections obj_relocs clay_obj so_segments so_dynsyms clay_undef
             dyn=$("$tc/llvm-nm" -D --defined-only "$so")
             grep -q ' T kiln_android_smoke_probe$' <<<"$dyn" || { echo "::error::$target: kiln_android_smoke_probe not exported"; exit 1; }
+            # The renderer probe keeps the GPU path (ProgramCache disk cache, atlas, render) in the gate.
+            grep -q ' T kiln_android_smoke_render$' <<<"$dyn" || { echo "::error::$target: kiln_android_smoke_render not exported"; exit 1; }
             all=$("$tc/llvm-nm" "$so")
             grep -qE '__emutls_v\.Clay__currentContext|__emutls_get_address' <<<"$all" || { echo "::error::$target: Clay__currentContext is not emulated TLS"; exit 1; }
 
@@ -123,12 +125,29 @@ jobs:
             (cd "$objs" && "$tc/llvm-ar" x "$lib")
             clay_obj="$(find "$objs" -name '*clay_impl*.o' -print -quit)"
             [ -n "$clay_obj" ] || { echo "::error::$target: clay_impl object missing from archive"; ls "$objs"; exit 1; }
+            # Every archive object (Clay C and Zig): bionic only supports ELF TLS from API 29, and
+            # Zig 0.14.1 lowers Zig `threadlocal`s (e.g. std.Thread.getCurrentId) to native TLS.
             # Capture tool output first: `tool | grep -q` under pipefail can SIGPIPE and hide a hit.
-            clay_sections=$("$tc/llvm-readelf" -SW "$clay_obj")
-            if grep -qE '\.t(data|bss)' <<<"$clay_sections"; then echo "::error::$target: native TLS section in Clay object"; exit 1; fi
+            for obj in "$objs"/*.o; do
+              obj_sections=$("$tc/llvm-readelf" -SW "$obj")
+              if grep -qE '\.t(data|bss)' <<<"$obj_sections"; then
+                echo "::error::$target: native TLS section in $(basename "$obj")"
+                "$tc/llvm-readelf" -sW "$obj" | grep ' TLS ' || true
+                exit 1
+              fi
+              obj_relocs=$("$tc/llvm-readelf" -rW "$obj")
+              if grep -q 'TLS' <<<"$obj_relocs"; then
+                echo "::error::$target: TLS relocations in $(basename "$obj")"
+                grep 'TLS' <<<"$obj_relocs" || true
+                exit 1
+              fi
+            done
             # bionic < API 29 refuses to load a shared object with a PT_TLS segment.
             so_segments=$("$tc/llvm-readelf" -lW "$so")
             if grep -q ' TLS ' <<<"$so_segments"; then echo "::error::$target: PT_TLS segment in shared object"; exit 1; fi
+            # __tls_get_addr is absent from the API 28 libc stub (present from API 29).
+            so_dynsyms=$("$tc/llvm-readelf" --dyn-syms -W "$so")
+            if grep -q '__tls_get_addr' <<<"$so_dynsyms"; then echo "::error::$target: __tls_get_addr import in shared object"; exit 1; fi
             if [ "$arm32" = 1 ]; then
               clay_undef=$("$tc/llvm-nm" -u "$clay_obj")
               if grep -qE '__aeabi_f(add|sub|mul|div|cmp)' <<<"$clay_undef"; then

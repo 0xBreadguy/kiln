@@ -3,6 +3,7 @@
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
+const tmp_name = @import("../tmp_name.zig");
 
 pub const QUAD_VERT_SRC =
     \\#version 300 es
@@ -622,8 +623,9 @@ pub const ProgramCache = struct {
         defer self.allocator.free(encoded);
 
         var tmp_buf: [640]u8 = undefined;
-        const tid = std.Thread.getCurrentId();
-        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.tmp", .{ path, tid, std.time.nanoTimestamp() }) catch return;
+        // TLS-free: `std.Thread.getCurrentId()` would pull native ELF TLS into Android API < 29 builds.
+        const sfx = tmp_name.next();
+        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ path, sfx.pid, sfx.seq, sfx.ns }) catch return;
         const tmp_file = std.fs.createFileAbsolute(tmp_path, .{ .truncate = true }) catch return;
         const wrote = tmp_file.writeAll(encoded);
         tmp_file.close();
