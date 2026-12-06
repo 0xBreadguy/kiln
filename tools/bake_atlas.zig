@@ -50,11 +50,88 @@ fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
     return .{ .path = path, .sizes = try sizes.toOwnedSlice() };
 }
 
-/// Pre-validates SFNT header, table directory, and core table bounds (`head`, `hhea`, `maxp`,
-/// `cmap`, `hmtx`, `loca`, `glyf`/`CFF `) against `blob.len` before handing bytes to length-unaware
-/// `stbtt_InitFont`. Rejects truncated or out-of-range SFNT files deterministically.
+/// Validates a `cmap` subtable against `cm_len` for all formats understood by `stbtt_FindGlyphIndex`.
+fn validateCmapSubtable(blob: []const u8, cm_off: usize, cm_len: usize, sub_off: usize) !void {
+    const hdr_end = std.math.add(usize, sub_off, 4) catch return error.InvalidFontFile;
+    if (hdr_end > cm_len) return error.InvalidFontFile;
+    const base = cm_off + sub_off;
+    const fmt = std.mem.readInt(u16, blob[base..][0..2], .big);
+    switch (fmt) {
+        0 => {
+            const bytes: usize = std.mem.readInt(u16, blob[base + 2 ..][0..2], .big);
+            if (bytes < 6) return error.InvalidFontFile;
+            const end = std.math.add(usize, sub_off, bytes) catch return error.InvalidFontFile;
+            if (end > cm_len) return error.InvalidFontFile;
+        },
+        4 => {
+            const min_hdr = std.math.add(usize, sub_off, 14) catch return error.InvalidFontFile;
+            if (min_hdr > cm_len) return error.InvalidFontFile;
+            const seg_count_x2: usize = std.mem.readInt(u16, blob[base + 6 ..][0..2], .big);
+            if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return error.InvalidFontFile;
+            const segcount = seg_count_x2 >> 1;
+            const fixed_bytes = std.math.add(usize, 16, segcount * 8) catch return error.InvalidFontFile;
+            const fixed_end = std.math.add(usize, sub_off, fixed_bytes) catch return error.InvalidFontFile;
+            if (fixed_end > cm_len) return error.InvalidFontFile;
+
+            var sr: usize = std.mem.readInt(u16, blob[base + 8 ..][0..2], .big) >> 1;
+            const entry_selector: usize = std.mem.readInt(u16, blob[base + 10 ..][0..2], .big);
+            const range_shift: usize = std.mem.readInt(u16, blob[base + 12 ..][0..2], .big) >> 1;
+            if (range_shift >= segcount or entry_selector > 16) return error.InvalidFontFile;
+            var hi = range_shift;
+            for (0..entry_selector) |_| {
+                sr >>= 1;
+                if (sr == 0) return error.InvalidFontFile;
+                hi += sr;
+                if (hi >= segcount) return error.InvalidFontFile;
+            }
+
+            const end_off = base + 14;
+            const start_off = end_off + segcount * 2 + 2;
+            const range_off = start_off + segcount * 4;
+            for (0..segcount) |s| {
+                const last = std.mem.readInt(u16, blob[end_off + s * 2 ..][0..2], .big);
+                const start = std.mem.readInt(u16, blob[start_off + s * 2 ..][0..2], .big);
+                if (start > last) return error.InvalidFontFile;
+                const id_range_off: usize = std.mem.readInt(u16, blob[range_off + s * 2 ..][0..2], .big);
+                if (id_range_off != 0) {
+                    const entry_rel = sub_off + 14 + segcount * 6 + 2 + s * 2;
+                    const span = @as(usize, last - start) * 2;
+                    const max_end = std.math.add(
+                        usize,
+                        std.math.add(usize, entry_rel, id_range_off) catch return error.InvalidFontFile,
+                        std.math.add(usize, span, 2) catch return error.InvalidFontFile,
+                    ) catch return error.InvalidFontFile;
+                    if (max_end > cm_len) return error.InvalidFontFile;
+                }
+            }
+        },
+        6 => {
+            const min_hdr = std.math.add(usize, sub_off, 10) catch return error.InvalidFontFile;
+            if (min_hdr > cm_len) return error.InvalidFontFile;
+            const count: usize = std.mem.readInt(u16, blob[base + 8 ..][0..2], .big);
+            const end = std.math.add(usize, min_hdr, count * 2) catch return error.InvalidFontFile;
+            if (end > cm_len) return error.InvalidFontFile;
+        },
+        12, 13 => {
+            const min_hdr = std.math.add(usize, sub_off, 16) catch return error.InvalidFontFile;
+            if (min_hdr > cm_len) return error.InvalidFontFile;
+            const ngroups: usize = std.mem.readInt(u32, blob[base + 12 ..][0..4], .big);
+            if (ngroups > std.math.maxInt(i32)) return error.InvalidFontFile;
+            const grp_bytes = std.math.mul(usize, ngroups, 12) catch return error.InvalidFontFile;
+            const end = std.math.add(usize, min_hdr, grp_bytes) catch return error.InvalidFontFile;
+            if (end > cm_len) return error.InvalidFontFile;
+        },
+        else => return error.InvalidFontFile,
+    }
+}
+
+/// Pre-validates SFNT header, unique table directory tags, core table bounds (`head`, `hhea`,
+/// `maxp`, `cmap` formats 0/4/6/12/13, `hmtx`, `loca` monotonicity/containment in `glyf`,
+/// `kern`) against `blob.len` before handing bytes to length-unaware `stbtt_InitFont`.
+/// Note: CFF/GPOS bytecode internals inside `stb_truetype` remain length-unbounded; untrusted
+/// third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
 fn validateSfntBounds(blob: []const u8) !void {
-    if (blob.len < 12) return error.InvalidFontFile;
+    if (blob.len < 12 or blob.len > std.math.maxInt(i32)) return error.InvalidFontFile;
     const sfnt_ver = std.mem.readInt(u32, blob[0..4], .big);
     const valid_ver = sfnt_ver == 0x00010000 or
         std.mem.eql(u8, blob[0..4], "OTTO") or
@@ -68,6 +145,7 @@ fn validateSfntBounds(blob: []const u8) !void {
     if (dir_end > blob.len) return error.InvalidFontFile;
 
     const TableSlice = struct { off: usize, len: usize };
+    var seen_tags: [256][4]u8 = undefined;
     var head: ?TableSlice = null;
     var hhea: ?TableSlice = null;
     var maxp: ?TableSlice = null;
@@ -76,16 +154,23 @@ fn validateSfntBounds(blob: []const u8) !void {
     var loca: ?TableSlice = null;
     var glyf: ?TableSlice = null;
     var cff: ?TableSlice = null;
+    var kern_tbl: ?TableSlice = null;
 
     for (0..num_tables) |i| {
         const rec = blob[12 + i * 16 ..][0..16];
-        const tag = rec[0..4];
+        const tag = rec[0..4].*;
+        // Reject duplicate SFNT table tags so an earlier unvalidated record cannot shadow a later one.
+        for (seen_tags[0..i]) |prev| {
+            if (std.mem.eql(u8, &prev, &tag)) return error.InvalidFontFile;
+        }
+        seen_tags[i] = tag;
+
         const off: usize = std.mem.readInt(u32, rec[8..12], .big);
         const len: usize = std.mem.readInt(u32, rec[12..16], .big);
         const end = std.math.add(usize, off, len) catch return error.InvalidFontFile;
         if (end > blob.len) return error.InvalidFontFile;
         const ts = TableSlice{ .off = off, .len = len };
-        if (std.mem.eql(u8, tag, "head")) head = ts else if (std.mem.eql(u8, tag, "hhea")) hhea = ts else if (std.mem.eql(u8, tag, "maxp")) maxp = ts else if (std.mem.eql(u8, tag, "cmap")) cmap = ts else if (std.mem.eql(u8, tag, "hmtx")) hmtx = ts else if (std.mem.eql(u8, tag, "loca")) loca = ts else if (std.mem.eql(u8, tag, "glyf")) glyf = ts else if (std.mem.eql(u8, tag, "CFF ")) cff = ts;
+        if (std.mem.eql(u8, &tag, "head")) head = ts else if (std.mem.eql(u8, &tag, "hhea")) hhea = ts else if (std.mem.eql(u8, &tag, "maxp")) maxp = ts else if (std.mem.eql(u8, &tag, "cmap")) cmap = ts else if (std.mem.eql(u8, &tag, "hmtx")) hmtx = ts else if (std.mem.eql(u8, &tag, "loca")) loca = ts else if (std.mem.eql(u8, &tag, "glyf")) glyf = ts else if (std.mem.eql(u8, &tag, "CFF ")) cff = ts else if (std.mem.eql(u8, &tag, "kern")) kern_tbl = ts;
     }
 
     const h = head orelse return error.InvalidFontFile;
@@ -103,24 +188,71 @@ fn validateSfntBounds(blob: []const u8) !void {
     const min_hmtx = num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2;
     if (hm.len < min_hmtx) return error.InvalidFontFile;
 
-    // Validate cmap encoding directory and subtable offsets lie inside `cmap`.
+    // Validate cmap encoding directory and every subtable stbtt_InitFont can select.
     const cmap_tables: usize = std.mem.readInt(u16, blob[cm.off + 2 ..][0..2], .big);
     const cmap_dir_end = std.math.add(usize, 4, try std.math.mul(usize, cmap_tables, 8)) catch return error.InvalidFontFile;
     if (cmap_dir_end > cm.len) return error.InvalidFontFile;
+    var selected_sub: ?usize = null;
+    var symbol_sub: ?usize = null;
     for (0..cmap_tables) |ci| {
-        const sub_off: usize = std.mem.readInt(u32, blob[cm.off + 4 + ci * 8 + 4 ..][0..4], .big);
-        if (sub_off + 4 > cm.len) return error.InvalidFontFile;
+        const rec_off = cm.off + 4 + ci * 8;
+        const platform_id = std.mem.readInt(u16, blob[rec_off..][0..2], .big);
+        const encoding_id = std.mem.readInt(u16, blob[rec_off + 2 ..][0..2], .big);
+        const sub_off: usize = std.mem.readInt(u32, blob[rec_off + 4 ..][0..4], .big);
+        const sub_hdr_end = std.math.add(usize, sub_off, 4) catch return error.InvalidFontFile;
+        if (sub_hdr_end > cm.len) return error.InvalidFontFile;
+        if (platform_id == 3 and (encoding_id == 1 or encoding_id == 10)) {
+            selected_sub = sub_off;
+        } else if (platform_id == 3 and encoding_id == 0) {
+            symbol_sub = sub_off;
+        } else if (platform_id == 0) {
+            selected_sub = sub_off;
+        }
     }
+    const active_cmap_sub = selected_sub orelse symbol_sub orelse return error.InvalidFontFile;
+    try validateCmapSubtable(blob, cm.off, cm.len, active_cmap_sub);
 
-    if (glyf != null) {
+    if (glyf) |gl| {
         const lc = loca orelse return error.InvalidFontFile;
         const idx_fmt = std.mem.readInt(i16, blob[h.off + 50 ..][0..2], .big);
         const entry_sz: usize = if (idx_fmt == 0) 2 else if (idx_fmt == 1) 4 else return error.InvalidFontFile;
         const need_loca = std.math.mul(usize, num_glyphs + 1, entry_sz) catch return error.InvalidFontFile;
         if (lc.len < need_loca) return error.InvalidFontFile;
+        // Validate monotonicity and containment of every `loca` entry inside `glyf`.
+        var prev_off: usize = 0;
+        for (0..num_glyphs + 1) |gi| {
+            const g_off: usize = if (idx_fmt == 0)
+                @as(usize, std.mem.readInt(u16, blob[lc.off + gi * 2 ..][0..2], .big)) * 2
+            else
+                std.mem.readInt(u32, blob[lc.off + gi * 4 ..][0..4], .big);
+            if (g_off > gl.len or (gi > 0 and g_off < prev_off)) return error.InvalidFontFile;
+            prev_off = g_off;
+        }
     } else if (cff == null) {
         return error.InvalidFontFile;
     }
+
+    // Validate OpenType format-0 `kern` subtable bounds if `stbtt__GetGlyphKernInfoAdvance` will read it.
+    if (kern_tbl) |kr| {
+        if (kr.len < 4) return error.InvalidFontFile;
+        const n_tables = std.mem.readInt(u16, blob[kr.off + 2 ..][0..2], .big);
+        if (n_tables >= 1) {
+            if (kr.len < 10) return error.InvalidFontFile;
+            const coverage = std.mem.readInt(u16, blob[kr.off + 8 ..][0..2], .big);
+            if (coverage == 1) {
+                if (kr.len < 18) return error.InvalidFontFile;
+                const n_pairs: usize = std.mem.readInt(u16, blob[kr.off + 10 ..][0..2], .big);
+                const need_kern = std.math.add(usize, 18, n_pairs * 6) catch return error.InvalidFontFile;
+                if (need_kern > kr.len) return error.InvalidFontFile;
+            }
+        }
+    }
+}
+
+fn findGlyphIndexChecked(info: *const stb.stbtt_fontinfo, cp: c_int) !c_int {
+    const gid = stb.stbtt_FindGlyphIndex(info, cp);
+    if (gid < 0 or gid >= info.numGlyphs) return error.InvalidFontFile;
+    return gid;
 }
 
 pub fn main() !void {
@@ -169,8 +301,18 @@ pub fn main() !void {
         }
     }
 
-    if (out_path == null or fonts.items.len == 0 or atlas_w % 4 != 0 or max_h % 8 != 0) {
+    if (out_path == null or
+        fonts.items.len == 0 or
+        fonts.items.len > atlas_mod.MAX_FONTS or
+        atlas_w < 4 or atlas_w > atlas_mod.MAX_ATLAS_DIM or atlas_w % 4 != 0 or
+        max_h < 8 or max_h > atlas_mod.MAX_ATLAS_DIM or max_h % 8 != 0)
+    {
         std.debug.print("usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] --font <path.ttf>:<sz1,sz2,...> ...\n", .{});
+        std.debug.print("limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256\n", .{
+            atlas_mod.MAX_ATLAS_DIM,
+            atlas_mod.MAX_ATLAS_DIM,
+            atlas_mod.MAX_FONTS,
+        });
         return error.InvalidArguments;
     }
 
@@ -195,7 +337,7 @@ pub fn main() !void {
         var is_mono = true;
         var first_adv: c_int = -1;
         for (0..atlas_mod.ASCII_COUNT) |gi| {
-            const gid = stb.stbtt_FindGlyphIndex(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + gi));
+            const gid = try findGlyphIndexChecked(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + gi));
             var raw_adv: c_int = 0;
             var raw_lsb: c_int = 0;
             stb.stbtt_GetGlyphHMetrics(&infos[fi], gid, &raw_adv, &raw_lsb);
@@ -219,6 +361,7 @@ pub fn main() !void {
             0;
 
         for (f.sizes) |px| {
+            if (specs.items.len >= 256) return error.InvalidArguments;
             try specs.append(.{ .font_id = @intCast(fi), .px = px });
         }
     }
@@ -227,7 +370,7 @@ pub fn main() !void {
     const kern = try allocator.alloc([KERN_N * KERN_N]i16, font_count);
     for (0..font_count) |fi| {
         var ids: [KERN_N]c_int = undefined;
-        for (0..KERN_N) |a| ids[a] = stb.stbtt_FindGlyphIndex(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + a));
+        for (0..KERN_N) |a| ids[a] = try findGlyphIndexChecked(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + a));
         for (0..KERN_N) |a| {
             for (0..KERN_N) |b| {
                 const k: c_int = if (a == 0 or b == 0 or ids[a] == 0 or ids[b] == 0)
@@ -272,7 +415,7 @@ pub fn main() !void {
         };
         for (0..GLYPHS_PER_FACE) |gi| {
             const cp = atlas_mod.codepointForIndex(gi);
-            var glyph_id = stb.stbtt_FindGlyphIndex(info, @intCast(cp));
+            var glyph_id = try findGlyphIndexChecked(info, @intCast(cp));
             if (glyph_id == 0) {
                 if (cp == 0xAD) {
                     // Missing soft hyphen: emit an invisible zero-advance glyph instead of '?'.
@@ -280,7 +423,7 @@ pub fn main() !void {
                     continue;
                 }
                 if (cp != 0xA0) missing_glyphs += 1;
-                glyph_id = stb.stbtt_FindGlyphIndex(info, if (cp == 0xA0) ' ' else '?');
+                glyph_id = try findGlyphIndexChecked(info, if (cp == 0xA0) ' ' else '?');
             }
             var adv: c_int = 0;
             var lsb: c_int = 0;
@@ -416,6 +559,7 @@ pub fn main() !void {
     }
 
     const atlas_height = std.mem.alignForward(usize, used_rows + 1, 8);
+    if (atlas_height > max_h or atlas_height > atlas_mod.MAX_ATLAS_DIM) return error.AtlasOverflow;
     const bitmap = try allocator.alloc(u8, atlas_w * atlas_height);
     @memset(bitmap, 0);
     for (rects.items) |r| {

@@ -512,14 +512,14 @@ pub fn decodeImage(eac: []const u8, out_r8: []u8, width: usize, height: usize) !
 
 pub fn measureQuality(orig_r8: []const u8, decoded_r8: []const u8) QualityStats {
     std.debug.assert(orig_r8.len == decoded_r8.len);
-    var sq_sum: u64 = 0;
+    var sq_sum: u128 = 0;
     var max_err: u8 = 0;
     var zero_leaks: usize = 0;
     for (orig_r8, decoded_r8) |a, b| {
         if (a == 0 and b != 0) zero_leaks += 1;
         const diff: u8 = if (a >= b) a - b else b - a;
         if (diff > max_err) max_err = diff;
-        sq_sum += @as(u64, diff) * @as(u64, diff);
+        sq_sum += @as(u128, diff) * @as(u128, diff);
     }
     const rmse = std.math.sqrt(@as(f64, @floatFromInt(sq_sum)) / @as(f64, @floatFromInt(@max(1, orig_r8.len))));
     return .{ .rmse = rmse, .max_err = max_err, .zero_leaks = zero_leaks };
@@ -564,7 +564,7 @@ pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         return stream.toOwnedSlice();
     }
 
-    const num_chunks = (raw.len + CHUNK_CAPACITY - 1) / CHUNK_CAPACITY;
+    const num_chunks = try std.math.divCeil(usize, raw.len, CHUNK_CAPACITY);
     const results = try allocator.alloc(StreamChunkRes, num_chunks);
     defer allocator.free(results);
     for (results) |*r| r.* = .{ .packed_bytes = std.ArrayList(u8).init(std.heap.c_allocator) };
@@ -584,7 +584,9 @@ pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var total_size: usize = 8;
     for (results) |*r| {
         if (r.err) |e| return e;
-        total_size += 8 + r.packed_bytes.items.len;
+        if (r.packed_bytes.items.len > std.math.maxInt(u32) or r.raw_len > std.math.maxInt(u32)) return error.OutOfMemory;
+        const chunk_wire = std.math.add(usize, 8, r.packed_bytes.items.len) catch return error.OutOfMemory;
+        total_size = std.math.add(usize, total_size, chunk_wire) catch return error.OutOfMemory;
     }
 
     var stream = try std.ArrayList(u8).initCapacity(allocator, total_size);

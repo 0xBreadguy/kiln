@@ -572,7 +572,9 @@ pub const Cursor = struct {
     }
 
     pub fn real32(self: *Cursor) Error!?f32 {
-        return if (try self.real()) |f| @as(f32, @floatCast(f)) else null;
+        const f = (try self.real()) orelse return null;
+        const v: f32 = @floatCast(f);
+        return if (std.math.isFinite(v)) v else null;
     }
 
     pub fn rgbByte(self: *Cursor) Error!?u8 {
@@ -692,4 +694,12 @@ test "json_cursor parses schema fields, skips unknown nested objects, decodes su
     try std.testing.expectEqual(@as(?Field, .op), try long_cur.field(Field, &lobj));
     var tiny_buf: [8]u8 = undefined;
     try std.testing.expectError(error.StringTooLong, (try long_cur.text()).view(&tiny_buf));
+
+    // Finite f64 values that overflow f32 must return null instead of +/-inf
+    var inf_cur = Cursor{ .a = std.testing.allocator, .rest = "{\"value\":1e100}" };
+    try std.testing.expect(try inf_cur.begin('{'));
+    var iobj = Object{};
+    defer iobj.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?Field, .value), try inf_cur.field(Field, &iobj));
+    try std.testing.expectEqual(@as(?f32, null), try inf_cur.real32());
 }
