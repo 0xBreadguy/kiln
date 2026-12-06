@@ -77,7 +77,6 @@ inline fn computePalette(base: i32, step: i32, table_idx: usize) V8i {
 /// Zero-multiply `@Vector(16, i16)` L1-min across all 8 palette entries, squaring once at the end.
 inline fn evalError16(
     targets_s: V16s,
-    zero_mask: V16b,
     has_zero: bool,
     base: i32,
     step: i32,
@@ -89,13 +88,11 @@ inline fn evalError16(
     const pal: [8]i16 = @min(@max(raw_p, @as(V8s, @splat(0))), @as(V8s, @splat(2047)));
     if (has_zero and pal[3] != 0) return std.math.maxInt(u32);
 
+    // When `has_zero`, `pal[3] == 0` guarantees `|pal[3] - 0| == 0` for every zero pixel automatically.
     var best: V16s = @bitCast(@abs(@as(V16s, @splat(pal[0])) - targets_s));
     inline for (1..8) |k| {
         const d: V16s = @bitCast(@abs(@as(V16s, @splat(pal[k])) - targets_s));
         best = @min(best, d);
-    }
-    if (has_zero) {
-        best = @select(i16, zero_mask, @as(V16s, @splat(0)), best);
     }
     const even = @shuffle(i16, best, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
     const odd = @shuffle(i16, best, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
@@ -188,40 +185,53 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     var best_table: u4 = 0;
     var local_idx: [16]u3 = undefined;
 
-    // Fast closed-form analytical pre-seed across 4 diverse tables to set a tight upper bound
-    // immediately (which lets exact lower-bound pruning skip most hopeless (table, mult) pairs
-    // and exits immediately on crisp/2-value glyph edges).
+    // Stage 1: Fast 4-table narrow pass with structural SSE escape hatch.
+    // Covers 4 maximally diverse modifier spreads (wide-asym, skewed, sparse-low, uniform) over
+    // ideal_m +/- 1. Any block achieving <= 1.59/255 RMSE (11-bit SSE <= 2600) exits immediately;
+    // harder high-contrast blocks fall through to the full 16-table exact-pruned search below.
     const fast_tables = [_]usize{ 0, 4, 8, 15 };
+    const fast_mult_min: i32 = if (!has_zero and (max_px - min_px) <= 6) 0 else 1;
     for (fast_tables) |ti| {
         const tbl = MODIFIER_TABLE[ti];
         const mod_span = tbl[7] - tbl[3];
-        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), if (has_zero) @as(i32, 1) else @as(i32, 0), 15);
-        const step: i32 = if (ideal_m == 0) 1 else ideal_m * 8;
-        const max_b: i32 = if (has_zero) std.math.clamp(@divFloor(-tbl[3] * step - 4, 8), 0, 255) else 255;
-        const span_mid = @divTrunc((min_t - tbl[3] * step) + (max_t - tbl[7] * step), 2);
-        const b0 = if (has_zero) max_b else std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_b);
-        const e0 = evalError16(targets_s, zero_mask, has_zero, b0, step, ti);
-        if (e0 < best_err) {
-            best_err = e0;
-            best_base = @intCast(b0);
-            best_mult = @intCast(ideal_m);
-            best_table = @intCast(ti);
-        }
-        if (has_zero) {
-            const b1 = std.math.clamp(@divTrunc(max_t - tbl[7] * step - 4, 8), 0, max_b);
+        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), fast_mult_min, 15);
+        for ([_]i32{ ideal_m, ideal_m - 1, ideal_m + 1 }) |m| {
+            if (m < fast_mult_min or m > 15) continue;
+            const step: i32 = if (m == 0) 1 else m * 8;
+            const max_b: i32 = if (has_zero) std.math.clamp(@divFloor(-tbl[3] * step - 4, 8), 0, 255) else 255;
+            const span_mid = @divTrunc((min_t - tbl[3] * step) + (max_t - tbl[7] * step), 2);
+            const b0 = if (has_zero) max_b else std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_b);
+            const e0 = evalError16(targets_s, has_zero, b0, step, ti);
+            if (e0 < best_err) {
+                best_err = e0;
+                best_base = @intCast(b0);
+                best_mult = @intCast(m);
+                best_table = @intCast(ti);
+                if (best_err <= 512) {
+                    computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                    return packBlock(best_base, best_mult, best_table, &local_idx);
+                }
+            }
+            const b1 = if (has_zero)
+                std.math.clamp(@divTrunc(max_t - tbl[7] * step - 4, 8), 0, max_b)
+            else
+                std.math.clamp(@divTrunc(mean_t - 4, 8), 0, max_b);
             if (b1 != b0) {
-                const e1 = evalError16(targets_s, zero_mask, has_zero, b1, step, ti);
+                const e1 = evalError16(targets_s, has_zero, b1, step, ti);
                 if (e1 < best_err) {
                     best_err = e1;
                     best_base = @intCast(b1);
-                    best_mult = @intCast(ideal_m);
+                    best_mult = @intCast(m);
                     best_table = @intCast(ti);
+                    if (best_err <= 512) {
+                        computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                        return packBlock(best_base, best_mult, best_table, &local_idx);
+                    }
                 }
             }
         }
     }
-    // Early-exit when fast closed-form already achieves < 0.75/255 RMSE (11-bit SSE <= 512)
-    if (best_err <= 512) {
+    if (best_err <= 2200) {
         const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
         computeIndices(targets_v, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
         return packBlock(best_base, best_mult, best_table, &local_idx);
@@ -291,7 +301,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                     tested[tested_len] = b;
                     tested_len += 1;
 
-                    const e = evalError16(targets_s, zero_mask, has_zero, b, step, table_idx);
+                    const e = evalError16(targets_s, has_zero, b, step, table_idx);
                     if (e < best_local_err) {
                         best_local_err = e;
                         best_local_base = b;
@@ -310,8 +320,8 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                         }
                     }
 
-                    // Skip hopeless (table, mult) pairs whose seed error is >4x the best block error.
-                    if (best_local_err > best_err *| 4) continue;
+                    // Skip non-competitive (table, mult) pairs (>2x best error) before residual refinement.
+                    if (best_local_err > best_err *| 2) continue;
 
                     computeIndices(targets_v, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
                     var sum_res: i64 = 0;
@@ -344,7 +354,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                         tested[tested_len] = b;
                         tested_len += 1;
 
-                        const e = evalError16(targets_s, zero_mask, has_zero, b, step, table_idx);
+                        const e = evalError16(targets_s, has_zero, b, step, table_idx);
                         if (e < best_err) {
                             best_err = e;
                             best_base = @intCast(b);
