@@ -53,7 +53,7 @@ pub const HeadlessDriver = struct {
     clear_color: [4]f32,
     app: AppCallbacks,
     settled: bool = false,
-    output_dir_fd: ?std.fs.Dir = null,
+    output_dir_fd: std.fs.Dir,
 
     fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
         if (width <= 0 or height <= 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) {
@@ -65,17 +65,23 @@ pub const HeadlessDriver = struct {
         return dpr;
     }
 
-    pub fn init(allocator: std.mem.Allocator, cfg: SessionConfig, atlas_blob: ?[]const u8, app: AppCallbacks) !HeadlessDriver {
-        const safe_dpr = try validateViewport(cfg.width, cfg.height, cfg.dpr);
-        // Pin trusted output directory as an open FD at init so pathname swaps cannot escape it.
-        var out_dir_fd: ?std.fs.Dir = if (cfg.output_dir) |d|
-            if (std.fs.path.isAbsolute(d))
+    /// Opens and pins the output directory as a real OS directory descriptor at initialization
+    /// (including `"."` when `output_dir == null`) so later `chdir()` or pathname swaps cannot
+    /// relocate or escape the capture jail.
+    pub fn pinOutputDir(output_dir: ?[]const u8) !std.fs.Dir {
+        if (output_dir) |d| {
+            return if (std.fs.path.isAbsolute(d))
                 try std.fs.openDirAbsolute(d, .{ .no_follow = true })
             else
-                try std.fs.cwd().openDir(d, .{ .no_follow = true })
-        else
-            null;
-        errdefer if (out_dir_fd) |*fd| fd.close();
+                try std.fs.cwd().openDir(d, .{ .no_follow = true });
+        }
+        return try std.fs.cwd().openDir(".", .{ .no_follow = true });
+    }
+
+    pub fn init(allocator: std.mem.Allocator, cfg: SessionConfig, atlas_blob: ?[]const u8, app: AppCallbacks) !HeadlessDriver {
+        const safe_dpr = try validateViewport(cfg.width, cfg.height, cfg.dpr);
+        var out_dir_fd = try pinOutputDir(cfg.output_dir);
+        errdefer out_dir_fd.close();
 
         var egl_ctx = try egl_mod.EglHeadless.init(.{ .width = cfg.width, .height = cfg.height });
         errdefer egl_ctx.deinit();
@@ -120,7 +126,7 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn deinit(self: *HeadlessDriver) void {
-        if (self.output_dir_fd) |*fd| fd.close();
+        self.output_dir_fd.close();
         self.semantics.deinit();
         self.layout_ctx.deinit();
         self.renderer.deinit();
@@ -188,12 +194,10 @@ pub const HeadlessDriver = struct {
         self.pacer.invalidate();
     }
 
-    /// Captures the current framebuffer to a validated relative path inside the pinned `output_dir` FD
-    /// (default `.`), walking every directory segment with `no_follow = true` and writing via an
-    /// exclusive temp file + atomic rename.
+    /// Captures the current framebuffer to a validated relative path inside the pinned `output_dir_fd`,
+    /// walking every directory segment with `no_follow = true` and writing via an exclusive temp file + atomic rename.
     pub fn capturePng(self: *HeadlessDriver, rel_path: []const u8) !void {
-        const base = self.output_dir_fd orelse std.fs.cwd();
-        try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, base, rel_path);
+        try png_mod.captureFramebufferPngInDir(self.allocator, self.egl.fbo, self.egl.width, self.egl.height, self.output_dir_fd, rel_path);
     }
 
     pub fn probePixel(self: *const HeadlessDriver, x: i32, y: i32) [4]u8 {
@@ -491,4 +495,34 @@ pub const HeadlessDriver = struct {
 
 fn writeErr(writer: anytype, code: []const u8) !void {
     try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{code});
+}
+
+test "pinOutputDir pins null default CWD against subsequent chdir" {
+    var orig_cwd = try std.fs.cwd().openDir(".", .{});
+    defer {
+        orig_cwd.setAsCwd() catch {};
+        orig_cwd.close();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("dir_a");
+    try tmp.dir.makeDir("dir_b");
+    var dir_a = try tmp.dir.openDir("dir_a", .{});
+    defer dir_a.close();
+    var dir_b = try tmp.dir.openDir("dir_b", .{});
+    defer dir_b.close();
+
+    try dir_a.setAsCwd();
+    var pinned = try HeadlessDriver.pinOutputDir(null);
+    defer pinned.close();
+
+    // Relocate process CWD after pinning; writes must still land inside dir_a, never dir_b.
+    try dir_b.setAsCwd();
+    try png_mod.writeBytesAtomicInDir(pinned, "captured.png", "PNG");
+
+    const landed = try dir_a.readFileAlloc(std.testing.allocator, "captured.png", 64);
+    defer std.testing.allocator.free(landed);
+    try std.testing.expectEqualStrings("PNG", landed);
+    try std.testing.expectError(error.FileNotFound, dir_b.openFile("captured.png", .{}));
 }

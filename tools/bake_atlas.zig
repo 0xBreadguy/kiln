@@ -128,8 +128,8 @@ fn validateCmapSubtable(blob: []const u8, cm_off: usize, cm_len: usize, sub_off:
 /// Pre-validates SFNT header, unique table directory tags, core table bounds (`head`, `hhea`,
 /// `maxp`, `cmap` formats 0/4/6/12/13, `hmtx`, `loca` monotonicity/containment in `glyf`,
 /// `kern`) against `blob.len` before handing bytes to length-unaware `stbtt_InitFont`.
-/// Note: CFF/GPOS bytecode internals inside `stb_truetype` remain length-unbounded; untrusted
-/// third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
+/// Note: `glyf`/composite glyph bodies and CFF/GPOS internals inside `stb_truetype` remain
+/// length-unbounded; untrusted third-party fonts must be pre-sanitized with OTS or baked in a sandbox.
 fn validateSfntBounds(blob: []const u8) !void {
     if (blob.len < 12 or blob.len > std.math.maxInt(i32)) return error.InvalidFontFile;
     const sfnt_ver = std.mem.readInt(u32, blob[0..4], .big);

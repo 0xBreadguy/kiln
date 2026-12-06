@@ -59,4 +59,6 @@ test {
     _ = gfx.textures;
     _ = gfx.viewport;
     _ = headless.clock;
+    _ = headless.png;
+    _ = headless.driver;
 }
