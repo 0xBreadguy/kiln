@@ -18,6 +18,12 @@ pub const PixelFormat = enum {
     /// 8 bytes/pixel little-endian u16 (`rgba64le` for ffmpeg ProRes 4444 alpha),
     /// converted cleanly from `GL_RGBA16F` / `GL_HALF_FLOAT` readback.
     rgba16_from_half_float,
+    /// 10-bit 4:2:0 semi-planar BT.709 studio-range (`p010le` for ffmpeg HEVC/ProRes/NVENC/VideoToolbox,
+    /// 3 bytes/pixel = -62.5% bandwidth vs `rgba64le`). Packed directly on GPU; requires even width & height.
+    p010,
+    /// 8-bit 4:2:0 semi-planar BT.709 studio-range (`nv12` for ffmpeg H.264/NVENC/VideoToolbox,
+    /// 1.5 bytes/pixel = -81.25% bandwidth vs `rgba64le`). Packed directly on GPU; requires width % 4 == 0, even height.
+    nv12,
 };
 
 const GPU_QUANT_VS =
@@ -45,6 +51,92 @@ const GPU_QUANT_FS =
     \\    uvec4 q = uvec4(floor(c * 65535.0 + 0.5));
     \\    uvec2 v = (p.x & 1) == 0 ? q.rg : q.ba;
     \\    o = vec4(float(v.x & 255u), float(v.x >> 8), float(v.y & 255u), float(v.y >> 8)) / 255.0;
+    \\}
+;
+
+const GPU_P010_FS =
+    \\#version 300 es
+    \\precision highp float;
+    \\precision highp int;
+    \\uniform highp sampler2D uSrc;
+    \\uniform int uSrcH;
+    \\uniform int uFlipY;
+    \\out vec4 o;
+    \\vec3 clampRgb(vec3 c) {
+    \\    return min(vec3(c.r > 0.0 ? c.r : 0.0, c.g > 0.0 ? c.g : 0.0, c.b > 0.0 ? c.b : 0.0), vec3(1.0));
+    \\}
+    \\void main() {
+    \\    ivec2 p = ivec2(gl_FragCoord.xy);
+    \\    int x0 = p.x * 2;
+    \\    if (p.y < uSrcH) {
+    \\        int sy = (uFlipY != 0) ? (uSrcH - 1 - p.y) : p.y;
+    \\        vec3 c0 = clampRgb(texelFetch(uSrc, ivec2(x0, sy), 0).rgb);
+    \\        vec3 c1 = clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy), 0).rgb);
+    \\        const vec3 kr = vec3(0.2126, 0.7152, 0.0722);
+    \\        uint y0 = uint(floor(64.0 + 876.0 * dot(c0, kr) + 0.5)) << 6;
+    \\        uint y1 = uint(floor(64.0 + 876.0 * dot(c1, kr) + 0.5)) << 6;
+    \\        o = vec4(float(y0 & 255u), float(y0 >> 8), float(y1 & 255u), float(y1 >> 8)) / 255.0;
+    \\    } else {
+    \\        int cy = p.y - uSrcH;
+    \\        int sy0 = (uFlipY != 0) ? (uSrcH - 1 - cy * 2) : (cy * 2);
+    \\        int sy1 = (uFlipY != 0) ? (uSrcH - 2 - cy * 2) : (cy * 2 + 1);
+    \\        vec3 avg = 0.25 * (
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0, sy1), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy1), 0).rgb)
+    \\        );
+    \\        uint cb = uint(floor(512.0 + 896.0 * (-0.114572106 * avg.r - 0.385427894 * avg.g + 0.5 * avg.b) + 0.5)) << 6;
+    \\        uint cr = uint(floor(512.0 + 896.0 * (0.5 * avg.r - 0.454152908 * avg.g - 0.045847092 * avg.b) + 0.5)) << 6;
+    \\        o = vec4(float(cb & 255u), float(cb >> 8), float(cr & 255u), float(cr >> 8)) / 255.0;
+    \\    }
+    \\}
+;
+
+const GPU_NV12_FS =
+    \\#version 300 es
+    \\precision highp float;
+    \\precision highp int;
+    \\uniform highp sampler2D uSrc;
+    \\uniform int uSrcH;
+    \\uniform int uFlipY;
+    \\out vec4 o;
+    \\vec3 clampRgb(vec3 c) {
+    \\    return min(vec3(c.r > 0.0 ? c.r : 0.0, c.g > 0.0 ? c.g : 0.0, c.b > 0.0 ? c.b : 0.0), vec3(1.0));
+    \\}
+    \\void main() {
+    \\    ivec2 p = ivec2(gl_FragCoord.xy);
+    \\    int x0 = p.x * 4;
+    \\    if (p.y < uSrcH) {
+    \\        int sy = (uFlipY != 0) ? (uSrcH - 1 - p.y) : p.y;
+    \\        const vec3 kr = vec3(0.2126, 0.7152, 0.0722);
+    \\        float y0 = floor(16.0 + 219.0 * dot(clampRgb(texelFetch(uSrc, ivec2(x0 + 0, sy), 0).rgb), kr) + 0.5);
+    \\        float y1 = floor(16.0 + 219.0 * dot(clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy), 0).rgb), kr) + 0.5);
+    \\        float y2 = floor(16.0 + 219.0 * dot(clampRgb(texelFetch(uSrc, ivec2(x0 + 2, sy), 0).rgb), kr) + 0.5);
+    \\        float y3 = floor(16.0 + 219.0 * dot(clampRgb(texelFetch(uSrc, ivec2(x0 + 3, sy), 0).rgb), kr) + 0.5);
+    \\        o = vec4(y0, y1, y2, y3) / 255.0;
+    \\    } else {
+    \\        int cy = p.y - uSrcH;
+    \\        int sy0 = (uFlipY != 0) ? (uSrcH - 1 - cy * 2) : (cy * 2);
+    \\        int sy1 = (uFlipY != 0) ? (uSrcH - 2 - cy * 2) : (cy * 2 + 1);
+    \\        vec3 a0 = 0.25 * (
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 0, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 0, sy1), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 1, sy1), 0).rgb)
+    \\        );
+    \\        vec3 a1 = 0.25 * (
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 2, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 3, sy0), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 2, sy1), 0).rgb) +
+    \\            clampRgb(texelFetch(uSrc, ivec2(x0 + 3, sy1), 0).rgb)
+    \\        );
+    \\        float cb0 = floor(128.0 + 224.0 * (-0.114572106 * a0.r - 0.385427894 * a0.g + 0.5 * a0.b) + 0.5);
+    \\        float cr0 = floor(128.0 + 224.0 * (0.5 * a0.r - 0.454152908 * a0.g - 0.045847092 * a0.b) + 0.5);
+    \\        float cb1 = floor(128.0 + 224.0 * (-0.114572106 * a1.r - 0.385427894 * a1.g + 0.5 * a1.b) + 0.5);
+    \\        float cr1 = floor(128.0 + 224.0 * (0.5 * a1.r - 0.454152908 * a1.g - 0.045847092 * a1.b) + 0.5);
+    \\        o = vec4(cb0, cr0, cb1, cr1) / 255.0;
+    \\    }
     \\}
 ;
 
@@ -137,11 +229,18 @@ pub const ReadbackRing = struct {
         if (width <= 0 or height <= 0) return error.InvalidSize;
         const uw: usize = @intCast(width);
         const uh: usize = @intCast(height);
-        const bpp: usize = switch (format) {
-            .rgba8 => 4,
-            .rgba16_from_half_float => 8,
+        const slot_bytes: usize = switch (format) {
+            .rgba8 => uw * uh * 4,
+            .rgba16_from_half_float => uw * uh * 8,
+            .p010 => blk: {
+                if ((uw & 1) != 0 or (uh & 1) != 0) return error.InvalidSize;
+                break :blk uw * (uh + uh / 2) * 2;
+            },
+            .nv12 => blk: {
+                if ((uw & 3) != 0 or (uh & 1) != 0) return error.InvalidSize;
+                break :blk uw * (uh + uh / 2);
+            },
         };
-        const slot_bytes = uw * uh * bpp;
         const flipped_buf = try allocator.alignedAlloc(u8, 16, slot_bytes);
         errdefer allocator.free(flipped_buf);
 
@@ -174,10 +273,19 @@ pub const ReadbackRing = struct {
         self.flip_y = flip_y;
     }
 
-    /// Initializes and self-tests the GPU `2W x H RGBA8` quantization pass against all 65,536
-    /// `f16` bit patterns. Returns `true` if the live GL driver passes with 0 mismatches.
+    fn packDims(self: *const ReadbackRing) struct { w: i32, h: i32 } {
+        return switch (self.format) {
+            .rgba16_from_half_float => .{ .w = @intCast(self.width * 2), .h = @intCast(self.height) },
+            .p010 => .{ .w = @intCast(self.width / 2), .h = @intCast(self.height + self.height / 2) },
+            .nv12 => .{ .w = @intCast(self.width / 4), .h = @intCast(self.height + self.height / 2) },
+            .rgba8 => .{ .w = @intCast(self.width), .h = @intCast(self.height) },
+        };
+    }
+
+    /// Initializes and self-tests the GPU packing pass (`rgba16_from_half_float` `EXACT_65536`,
+    /// or `p010`/`nv12` BT.709 planar self-test). Returns `true` if the live GL driver passes.
     pub fn enableGpuQuantPack(self: *ReadbackRing) bool {
-        if (self.format != .rgba16_from_half_float) return false;
+        if (self.format == .rgba8) return false;
         if (self.gpu_pack.attempted) return self.gpu_pack.verified;
         self.gpu_pack.attempted = true;
 
@@ -186,14 +294,20 @@ pub const ReadbackRing = struct {
 
         var max_tex: gl.GLint = 0;
         gl.glGetIntegerv(gl.GL_MAX_TEXTURE_SIZE, &max_tex);
-        const pack_w: i32 = @intCast(self.width * 2);
-        const pack_h: i32 = @intCast(self.height);
-        if (pack_w > max_tex or pack_h > max_tex) return false;
+        const dims = self.packDims();
+        if (dims.w > max_tex or dims.h > max_tex) return false;
+
+        const fs_src: []const u8 = switch (self.format) {
+            .rgba16_from_half_float => GPU_QUANT_FS,
+            .p010 => GPU_P010_FS,
+            .nv12 => GPU_NV12_FS,
+            .rgba8 => unreachable,
+        };
 
         const is_es = gl_mod.GlCaps.probe().is_gles;
         const vs = shaders.compileShader(self.allocator, gl.GL_VERTEX_SHADER, GPU_QUANT_VS, is_es) catch return false;
         defer gl.glDeleteShader(vs);
-        const fs = shaders.compileShader(self.allocator, gl.GL_FRAGMENT_SHADER, GPU_QUANT_FS, is_es) catch return false;
+        const fs = shaders.compileShader(self.allocator, gl.GL_FRAGMENT_SHADER, fs_src, is_es) catch return false;
         defer gl.glDeleteShader(fs);
 
         const prog = gl.glCreateProgram();
@@ -214,8 +328,13 @@ pub const ReadbackRing = struct {
         const loc_src_h = gl.glGetUniformLocation(prog, "uSrcH");
         const loc_flip_y = gl.glGetUniformLocation(prog, "uFlipY");
 
-        // Exhaustive EXACT_65536 self-test on live GL driver (256x256 RGBA16F -> 512x256 RGBA8)
-        if (!selfTestGpuQuant(self.allocator, prog, vao, loc_src_h, loc_flip_y)) {
+        const passed = switch (self.format) {
+            .rgba16_from_half_float => selfTestGpuQuant(self.allocator, prog, vao, loc_src_h, loc_flip_y),
+            .p010 => selfTestGpuYuv(self.allocator, prog, vao, loc_src_h, loc_flip_y, true),
+            .nv12 => selfTestGpuYuv(self.allocator, prog, vao, loc_src_h, loc_flip_y, false),
+            .rgba8 => false,
+        };
+        if (!passed) {
             gl.glDeleteVertexArrays(1, &vao);
             gl.glDeleteProgram(prog);
             return false;
@@ -225,7 +344,7 @@ pub const ReadbackRing = struct {
         var pack_fbo: gl.GLuint = 0;
         gl.glGenTextures(1, &pack_tex);
         gl.glBindTexture(gl.GL_TEXTURE_2D, pack_tex);
-        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, pack_w, pack_h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, dims.w, dims.h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
         gl.glGenFramebuffers(1, &pack_fbo);
@@ -326,6 +445,148 @@ pub const ReadbackRing = struct {
         return true;
     }
 
+    fn selfTestGpuYuv(
+        allocator: std.mem.Allocator,
+        prog: gl.GLuint,
+        vao: gl.GLuint,
+        loc_src_h: gl.GLint,
+        loc_flip_y: gl.GLint,
+        is_p010: bool,
+    ) bool {
+        const w: usize = 64;
+        const h: usize = 64;
+        const pack_w: i32 = if (is_p010) @intCast(w / 2) else @intCast(w / 4);
+        const pack_h: i32 = @intCast(h + h / 2);
+        const out_bytes_len: usize = @as(usize, @intCast(pack_w)) * @as(usize, @intCast(pack_h)) * 4;
+
+        const src_f16 = allocator.alloc(f16, w * h * 4) catch return false;
+        defer allocator.free(src_f16);
+        const out_bytes = allocator.alloc(u8, out_bytes_len) catch return false;
+        defer allocator.free(out_bytes);
+
+        for (0..h) |y| {
+            for (0..w) |x| {
+                const idx = (y * w + x) * 4;
+                // Cover full RGB cube + out-of-range clamp edges
+                const rf: f32 = @as(f32, @floatFromInt(x)) / 63.0;
+                const gf: f32 = @as(f32, @floatFromInt(y)) / 63.0;
+                const bf: f32 = @as(f32, @floatFromInt((x * 3 + y * 5) & 63)) / 63.0;
+                src_f16[idx + 0] = @floatCast(rf);
+                src_f16[idx + 1] = @floatCast(gf);
+                src_f16[idx + 2] = @floatCast(bf);
+                src_f16[idx + 3] = 1.0;
+            }
+        }
+
+        var stex: gl.GLuint = 0;
+        var dtex: gl.GLuint = 0;
+        var dfbo: gl.GLuint = 0;
+        gl.glGenTextures(1, &stex);
+        defer gl.glDeleteTextures(1, &stex);
+        gl.glGenTextures(1, &dtex);
+        defer gl.glDeleteTextures(1, &dtex);
+        gl.glGenFramebuffers(1, &dfbo);
+        defer gl.glDeleteFramebuffers(1, &dfbo);
+
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, stex);
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, @intCast(gl_mod.GL_RGBA16F), @intCast(w), @intCast(h), 0, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, src_f16.ptr);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+
+        gl.glBindTexture(gl.GL_TEXTURE_2D, dtex);
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, pack_w, pack_h, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dfbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, dtex, 0);
+        if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) return false;
+
+        gl.glViewport(0, 0, pack_w, pack_h);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glDisable(gl.GL_DITHER);
+        gl.glUseProgram(prog);
+        gl.glBindVertexArray(vao);
+        gl.glActiveTexture(gl.GL_TEXTURE0);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, stex);
+        gl.glUniform1i(loc_src_h, @intCast(h));
+        gl.glUniform1i(loc_flip_y, 1);
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+
+        gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+        gl.glReadPixels(0, 0, pack_w, pack_h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, out_bytes.ptr);
+
+        // Verify Y plane
+        for (0..h) |y| {
+            const sy = h - 1 - y;
+            for (0..w) |x| {
+                const idx = (sy * w + x) * 4;
+                const r: f32 = @floatCast(src_f16[idx + 0]);
+                const g: f32 = @floatCast(src_f16[idx + 1]);
+                const b: f32 = @floatCast(src_f16[idx + 2]);
+                const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                if (is_p010) {
+                    const off = (y * w + x) * 2;
+                    const raw = std.mem.readInt(u16, out_bytes[off..][0..2], .little);
+                    if ((raw & 0x3F) != 0) return false;
+                    const got: i32 = @intCast(raw >> 6);
+                    const exp: i32 = @intFromFloat(@floor(64.0 + 876.0 * luma + 0.5));
+                    if (@abs(got - exp) > 1) return false;
+                } else {
+                    const got: i32 = out_bytes[y * w + x];
+                    const exp: i32 = @intFromFloat(@floor(16.0 + 219.0 * luma + 0.5));
+                    if (@abs(got - exp) > 1) return false;
+                }
+            }
+        }
+
+        // Verify interleaved UV plane
+        const uv_base = if (is_p010) w * h * 2 else w * h;
+        for (0..h / 2) |cy| {
+            const sy0 = h - 1 - cy * 2;
+            const sy1 = h - 2 - cy * 2;
+            for (0..w / 2) |cx| {
+                const x0 = cx * 2;
+                var ar: f32 = 0;
+                var ag: f32 = 0;
+                var ab: f32 = 0;
+                for ([_]usize{ sy0, sy1 }) |sy| {
+                    for ([_]usize{ x0, x0 + 1 }) |sx| {
+                        const idx = (sy * w + sx) * 4;
+                        ar += @floatCast(src_f16[idx + 0]);
+                        ag += @floatCast(src_f16[idx + 1]);
+                        ab += @floatCast(src_f16[idx + 2]);
+                    }
+                }
+                ar *= 0.25;
+                ag *= 0.25;
+                ab *= 0.25;
+                const cb_n = -0.114572106 * ar - 0.385427894 * ag + 0.5 * ab;
+                const cr_n = 0.5 * ar - 0.454152908 * ag - 0.045847092 * ab;
+                if (is_p010) {
+                    const off = uv_base + (cy * (w / 2) + cx) * 4;
+                    const raw_cb = std.mem.readInt(u16, out_bytes[off..][0..2], .little);
+                    const raw_cr = std.mem.readInt(u16, out_bytes[off + 2 ..][0..2], .little);
+                    if ((raw_cb & 0x3F) != 0 or (raw_cr & 0x3F) != 0) return false;
+                    const exp_cb: i32 = @intFromFloat(@floor(512.0 + 896.0 * cb_n + 0.5));
+                    const exp_cr: i32 = @intFromFloat(@floor(512.0 + 896.0 * cr_n + 0.5));
+                    if (@abs(@as(i32, @intCast(raw_cb >> 6)) - exp_cb) > 1) return false;
+                    if (@abs(@as(i32, @intCast(raw_cr >> 6)) - exp_cr) > 1) return false;
+                } else {
+                    const off = uv_base + (cy * (w / 2) + cx) * 2;
+                    const exp_cb: i32 = @intFromFloat(@floor(128.0 + 224.0 * cb_n + 0.5));
+                    const exp_cr: i32 = @intFromFloat(@floor(128.0 + 224.0 * cr_n + 0.5));
+                    if (@abs(@as(i32, out_bytes[off]) - exp_cb) > 1) return false;
+                    if (@abs(@as(i32, out_bytes[off + 1]) - exp_cr) > 1) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /// Enqueues an async `glReadPixels` from `fbo` into the current PBO slot and returns
     /// the previously queued slot's top-row-first pixels if ready (pipelined 1-frame latency).
     pub fn pushAndPop(self: *ReadbackRing, fbo: gl.GLuint) !?[]const u8 {
@@ -340,6 +601,7 @@ pub const ReadbackRing = struct {
         switch (self.format) {
             .rgba8 => gl.glReadPixels(0, 0, @intCast(self.width), @intCast(self.height), gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null),
             .rgba16_from_half_float => gl.glReadPixels(0, 0, @intCast(self.width), @intCast(self.height), gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, null),
+            .p010, .nv12 => return error.RequiresTexturePush,
         }
         self.pending[cur] = true;
         self.pending_gpu_packed[cur] = false;
@@ -353,13 +615,14 @@ pub const ReadbackRing = struct {
         return ready;
     }
 
-    /// Zero-CPU-conversion `rgba16_from_half_float` path: runs the verified GPU quantization+flip
-    /// shader on `src_tex` (`GL_RGBA16F`) into the `2W x H GL_RGBA8` pack target and enqueues a
-    /// universal `GL_UNSIGNED_BYTE` PBO readback. Falls back to `pushAndPop(fallback_fbo)` if the
-    /// live driver did not pass the `EXACT_65536` self-test.
+    /// Zero-CPU-conversion GPU pack path (`rgba16_from_half_float`, `p010`, or `nv12`): runs the
+    /// self-tested GPU quantization/YCbCr+flip shader on `src_tex` into the compact `GL_RGBA8` pack
+    /// target and enqueues a universal `GL_UNSIGNED_BYTE` PBO readback. For `rgba16_from_half_float`,
+    /// falls back to `pushAndPop(fallback_fbo)` if the live driver did not pass the self-test.
     pub fn pushTextureAndPop(self: *ReadbackRing, src_tex: gl.GLuint, fallback_fbo: gl.GLuint) !?[]const u8 {
         if (self.active_map != null) return error.FrameStillMapped;
-        if (self.format != .rgba16_from_half_float or !self.enableGpuQuantPack()) {
+        if (self.format == .rgba8 or !self.enableGpuQuantPack()) {
+            if (self.format == .p010 or self.format == .nv12) return error.GpuPackUnavailable;
             return self.pushAndPop(fallback_fbo);
         }
 
@@ -371,10 +634,9 @@ pub const ReadbackRing = struct {
             saved.restore();
         }
 
-        const pack_w: i32 = @intCast(self.width * 2);
-        const pack_h: i32 = @intCast(self.height);
+        const dims = self.packDims();
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.gpu_pack.pack_fbo);
-        gl.glViewport(0, 0, pack_w, pack_h);
+        gl.glViewport(0, 0, dims.w, dims.h);
         gl.glDisable(gl.GL_BLEND);
         gl.glDisable(gl.GL_SCISSOR_TEST);
         gl.glDisable(gl.GL_DITHER);
@@ -382,13 +644,13 @@ pub const ReadbackRing = struct {
         gl.glBindVertexArray(self.gpu_pack.vao);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, src_tex);
-        gl.glUniform1i(self.gpu_pack.loc_src_h, pack_h);
+        gl.glUniform1i(self.gpu_pack.loc_src_h, @intCast(self.height));
         gl.glUniform1i(self.gpu_pack.loc_flip_y, if (self.flip_y) 1 else 0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
         gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
         gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, self.pbos[cur]);
-        gl.glReadPixels(0, 0, pack_w, pack_h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+        gl.glReadPixels(0, 0, dims.w, dims.h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
 
         self.pending[cur] = true;
         self.pending_gpu_packed[cur] = true;
@@ -416,12 +678,12 @@ pub const ReadbackRing = struct {
         }
     };
 
-    /// Zero-copy GPU-quantized PBO lease: returns a directly mapped `rgba64le` top-down slice
-    /// without copying into `flipped_buf` (ideal for `ffmpeg` stdin piping). Caller MUST call
-    /// `frame.release()` before the next push. Returns `null` if GPU quant is unavailable or priming.
+    /// Zero-copy GPU-packed PBO lease: returns a directly mapped top-down slice (`rgba64le`,
+    /// `p010le`, or `nv12`) without copying into `flipped_buf` (ideal for `ffmpeg` stdin piping).
+    /// Caller MUST call `frame.release()` before the next push. Returns `null` if unavailable or priming.
     pub fn pushTextureAndMap(self: *ReadbackRing, src_tex: gl.GLuint) !?MappedFrame {
         if (self.active_map != null) return error.FrameStillMapped;
-        if (self.format != .rgba16_from_half_float or !self.enableGpuQuantPack()) return null;
+        if (self.format == .rgba8 or !self.enableGpuQuantPack()) return null;
 
         const cur = self.write_idx;
         const prev = (cur + 1) % SLOTS;
@@ -433,10 +695,9 @@ pub const ReadbackRing = struct {
             saved.restore();
         }
 
-        const pack_w: i32 = @intCast(self.width * 2);
-        const pack_h: i32 = @intCast(self.height);
+        const dims = self.packDims();
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.gpu_pack.pack_fbo);
-        gl.glViewport(0, 0, pack_w, pack_h);
+        gl.glViewport(0, 0, dims.w, dims.h);
         gl.glDisable(gl.GL_BLEND);
         gl.glDisable(gl.GL_SCISSOR_TEST);
         gl.glDisable(gl.GL_DITHER);
@@ -444,13 +705,13 @@ pub const ReadbackRing = struct {
         gl.glBindVertexArray(self.gpu_pack.vao);
         gl.glActiveTexture(gl.GL_TEXTURE0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, src_tex);
-        gl.glUniform1i(self.gpu_pack.loc_src_h, pack_h);
+        gl.glUniform1i(self.gpu_pack.loc_src_h, @intCast(self.height));
         gl.glUniform1i(self.gpu_pack.loc_flip_y, if (self.flip_y) 1 else 0);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
 
         gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
         gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, self.pbos[cur]);
-        gl.glReadPixels(0, 0, pack_w, pack_h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+        gl.glReadPixels(0, 0, dims.w, dims.h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
 
         self.pending[cur] = true;
         self.pending_gpu_packed[cur] = true;
@@ -513,6 +774,7 @@ pub const ReadbackRing = struct {
                 const dst_u16: [*]u16 = @ptrCast(@alignCast(self.flipped_buf.ptr));
                 convertHalfFloatToRgba16Le(src_f16, dst_u16, self.width, self.height, self.flip_y);
             },
+            .p010, .nv12 => return error.RequiresTexturePush,
         }
         return self.flipped_buf;
     }

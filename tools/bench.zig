@@ -169,12 +169,53 @@ fn benchReadback4k(allocator: std.mem.Allocator) !void {
         }
         _ = try ring.flushLast();
 
+        // GPU encoder-native P010 (10-bit 4:2:0, -62.5% BW) and NV12 (8-bit 4:2:0, -81.25% BW)
+        var p010_ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .p010);
+        defer p010_ring.deinit();
+        if (!p010_ring.enableGpuQuantPack()) return error.GpuP010SelfTestFailed;
+        var p010_samples: [12]u64 = undefined;
+        _ = try p010_ring.pushTextureAndMap(hdr_fbo.color_tex);
+        for (&p010_samples) |*s| {
+            var t = try std.time.Timer.start();
+            const f = (try p010_ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+            std.mem.doNotOptimizeAway(f.bytes[0]);
+            f.release();
+            s.* = t.read();
+        }
+        _ = try p010_ring.flushLast();
+
+        var nv12_ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .nv12);
+        defer nv12_ring.deinit();
+        if (!nv12_ring.enableGpuQuantPack()) return error.GpuNv12SelfTestFailed;
+        var nv12_samples: [12]u64 = undefined;
+        _ = try nv12_ring.pushTextureAndMap(hdr_fbo.color_tex);
+        for (&nv12_samples) |*s| {
+            var t = try std.time.Timer.start();
+            const f = (try nv12_ring.pushTextureAndMap(hdr_fbo.color_tex)).?;
+            std.mem.doNotOptimizeAway(f.bytes[0]);
+            f.release();
+            s.* = t.read();
+        }
+        _ = try nv12_ring.flushLast();
+
         std.debug.print(
-            "[bench:readback_4k_pbo] cpu_pbo={d:.2} ms/frame | gpu_quant_zerocopy={d:.2} ms/frame (0.00 ms CPU conv) | gate=GPU_EXACT_65536\n",
-            .{ nsToMs(medianNs(&cpu_pbo_samples)), nsToMs(medianNs(&gpu_pbo_samples)) },
+            "[bench:readback_4k_pbo] cpu_pbo={d:.2} ms | rgba16_gpu={d:.2} ms | p010_gpu={d:.2} ms (-62.5% BW) | nv12_gpu={d:.2} ms (-81.3% BW) | gate=GPU_EXACT_65536+BT709\n",
+            .{
+                nsToMs(medianNs(&cpu_pbo_samples)),
+                nsToMs(medianNs(&gpu_pbo_samples)),
+                nsToMs(medianNs(&p010_samples)),
+                nsToMs(medianNs(&nv12_samples)),
+            },
         );
     } else {
-        std.debug.print("[bench:readback_gpu] {d}x{d} gpu_quant_verified={} | gate=OK\n", .{ gw, gh, gpu_ok });
+        var p010_ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .p010);
+        defer p010_ring.deinit();
+        const p010_ok = p010_ring.enableGpuQuantPack();
+        var nv12_ring = try kiln.headless.readback.ReadbackRing.init(allocator, gw, gh, .nv12);
+        defer nv12_ring.deinit();
+        const nv12_ok = nv12_ring.enableGpuQuantPack();
+        if (!p010_ok or !nv12_ok) return error.GpuYuvSelfTestFailed;
+        std.debug.print("[bench:readback_gpu] {d}x{d} rgba16={} p010={} nv12={} | gate=OK\n", .{ gw, gh, gpu_ok, p010_ok, nv12_ok });
     }
 }
 
