@@ -15,6 +15,9 @@ Thanks for looking at contributing to Kiln. Keep changes focused, verified, and 
 Run the checks that cover your change before opening a pull request:
 
 ```bash
+# Formatting check
+zig fmt --check build.zig build.zig.zon src tools examples
+
 # Pure-CPU unit tests (native + libc-free kiln-core) and KLA1 baked-atlas tests
 zig build test
 zig build -Doptimize=ReleaseFast test

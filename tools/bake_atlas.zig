@@ -547,7 +547,7 @@ pub fn main() !void {
             for (dy -| 1..@min(parent.h, bottom + 1)) |y| {
                 const p = parent.pixels[y * parent.w ..][0..parent.w];
                 if (y < dy or y >= bottom) {
-                    if (std.mem.indexOfNone(u8, p[dx -| 1 .. @min(parent.w, right + 1)], &.{0}) != null) continue :candidates;
+                    if (std.mem.indexOfNone(u8, p[dx -| 1..@min(parent.w, right + 1)], &.{0}) != null) continue :candidates;
                 } else {
                     if ((dx != 0 and p[dx - 1] != 0) or (right != parent.w and p[right] != 0)) continue :candidates;
                     if (!std.mem.eql(u8, p[dx..right], r.pixels[(y - dy) * r.w ..][0..r.w])) continue :candidates;
