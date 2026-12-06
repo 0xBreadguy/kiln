@@ -12,7 +12,6 @@ const builtin = @import("builtin");
 const lz4 = @import("lz4.zig");
 const eac_r11 = @import("eac_r11.zig");
 const gl_mod = @import("../gfx/gl.zig");
-const gl = gl_mod.c;
 const clay = @import("../layout/clay.zig").c;
 
 pub const DEFAULT_ATLAS_W: usize = 2048;
@@ -352,7 +351,7 @@ pub const InitOptions = struct {
 pub const TextAtlas = struct {
     allocator: std.mem.Allocator,
     source_blob: []const u8,
-    tex_id: gl.GLuint = 0,
+    tex_id: if (builtin.is_test) u32 else gl_mod.c.GLuint = 0,
     font_count: usize,
     faces: []BakedFace,
     kern: [][KERN_N * KERN_N]i16,
@@ -418,6 +417,7 @@ pub const TextAtlas = struct {
     /// and immediately frees the transient CPU buffer so decoded pixels never stay in RSS.
     pub fn uploadGl(self: *TextAtlas, use_r11_eac: bool) !void {
         if (comptime builtin.is_test) return;
+        const gl = gl_mod.c;
 
         var inflate_timer: ?std.time.Timer = std.time.Timer.start() catch null;
         const parsed = try parseAtlasBlob(self.source_blob);
@@ -463,6 +463,7 @@ pub const TextAtlas = struct {
 
     pub fn deinitEx(self: *TextAtlas, gl_valid: bool) void {
         if (comptime !builtin.is_test) {
+            const gl = gl_mod.c;
             if (self.tex_id != 0 and gl_valid) gl.glDeleteTextures(1, &self.tex_id);
         }
         self.tex_id = 0;
