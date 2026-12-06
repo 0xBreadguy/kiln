@@ -4,7 +4,7 @@ Thanks for looking at contributing to Kiln. Keep changes focused, verified, and 
 
 ## Prerequisites
 
-- **Zig `0.14.1`** (exact version pinned in [build.zig.zon](build.zig.zon) and CI).
+- **Zig `0.17.1`** (exact version pinned in [build.zig.zon](build.zig.zon) and CI).
 - **Linux headless builds:** system Mesa EGL / GLESv2 (`libegl1-mesa-dev`, `libgles2-mesa-dev`, `libgl1-mesa-dri`).
 - **macOS builds:** built-in `OpenGL.framework` (no extra deps for headless).
 - **Interactive desktop demo (`zig build demo` / `build-demo`):** `SDL3`.

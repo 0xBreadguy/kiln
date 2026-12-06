@@ -1,4 +1,4 @@
-# Kiln Architecture (`v0.4.0`)
+# Kiln Architecture (`v0.5.0`)
 
 Reference for Kiln's package structure, module split, layout and renderer contracts, `KLA1` font pipeline, and headless verification protocol.
 
@@ -9,7 +9,7 @@ Reference for Kiln's package structure, module split, layout and renderer contra
 ```text
 kiln/
 ├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
-├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.14.1)
+├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.17.1)
 ├── LICENSE
 ├── README.md
 ├── ARCHITECTURE.md
@@ -29,7 +29,7 @@ kiln/
 │   ├── core.zig                     # Freestanding `kiln-core` module entrypoint (libc/thread/OS-free)
 │   ├── motion.zig                   # Spring, SmoothFloat, SmoothRgb, Fade, Tween, Rgb
 │   ├── loop.zig                     # FramePacer, FrameStatus, FrameTelemetry (4 Hz idle pacing)
-│   ├── pool.zig                     # Shared persistent worker pool (PNG, readback, EAC-R11, LZ4)
+│   ├── pool.zig                     # Shared persistent futex worker pool (PNG, readback, EAC-R11, LZ4)
 │   ├── layout/
 │   │   ├── clay.zig                 # LayoutContext, frame scratch arena, Clay builders
 │   │   ├── custom.zig               # Tagged-union CustomElement payloads + Image descriptor
@@ -105,7 +105,7 @@ Patched Clay behaviors and C shims:
 
 ### Tagged-Union `CustomElement` and `Image` (`src/layout/custom.zig`)
 
-Custom render payloads use a tagged union (`union(CustomKind)`) rather than a bare union to avoid a Zig 0.14.1 `ReleaseFast` miscompilation on comptime-constant bare-union literals inside structs.
+Custom render payloads use a tagged union (`union(CustomKind)`) rather than a bare union for unambiguous discriminant layout and optimizer safety.
 
 | `CustomKind` variant | Payload type | Purpose |
 | --- | --- | --- |
@@ -318,7 +318,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 ### Output Path Confinement
 
-All `png` paths accepted by `snapshot` and `export_frame` are confined to `SessionConfig.output_dir` (default `null` = current working directory, opened and pinned as an OS directory descriptor at `HeadlessDriver.init()` via `pinOutputDir()` with `no_follow = true` so subsequent `chdir` calls cannot relocate the jail).
+All `png` paths accepted by `snapshot` and `export_frame` are confined to `SessionConfig.output_dir` (default `null` = current working directory, opened and pinned as an OS directory descriptor at `HeadlessDriver.init()` via `pinOutputDir()` with `follow_symlinks = false` so subsequent `chdir` calls cannot relocate the jail).
 
 `validateSafeRelativePath()` and `writeBytesAtomicInDir()` reject empty or >512-byte paths, absolute paths, `.` / `..` / empty segments, backslashes, `:` drive prefixes, NUL bytes, and intermediate directory symlinks with `error.UnsafeOutputPath` (`{"ok":false,"error":"UnsafeOutputPath"}`). Valid writes create an exclusive sibling temp file and atomically rename it into place.
 
@@ -331,7 +331,7 @@ Practical rules for keeping Kiln consumers on the fast path, plus the intentiona
 ### Staying on the Fast Path
 
 1. **Use retained replay whenever layout hasn't changed (`replayStable` / `replayPatched`):**
-   - Full Clay layout + VBO rebuild on a 1,200-command screen costs ~`200–250 µs` on CPU. When geometry is unchanged, gate on `renderer.retainedFrameValid()` and call `replayStable()`, or update active selection/hover/progress bars in place with `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()` (~`3–6 µs` CPU, zero layout, partial `glBufferSubData` upload).
+   - Full Clay layout + VBO rebuild on a 1,200-command screen costs ~`113 µs` on Apple M4 Pro (up to ~`250 µs` on x86 laptops). When geometry is unchanged, gate on `renderer.retainedFrameValid()` and call `replayStable()`, or update active selection/hover/progress bars in place with `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()` (~`3–6 µs` CPU, zero layout, partial `glBufferSubData` upload).
    - Avoid mutating `Renderer.textures` (uploading, removing, or evicting) during frames you expect to replay: any `TextureCache` mutation increments `revision_counter` and invalidates retained replay for image-bearing frames.
 2. **Use `.keyed` retention on `GpuViewport` when offscreen scenes aren't animating every frame:**
    - `.dynamic` re-runs `prepare()` every frame and disables retained replay (`hasDynamicContent() == true`). Use `.retention = .{ .keyed = state_hash }` returning `.texture` so Kiln caches the resolved texture and skips offscreen passes during idle/UI-only edits.

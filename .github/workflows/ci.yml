@@ -16,10 +16,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
 
       - name: Check formatting (zig fmt)
         run: zig fmt --check build.zig build.zig.zon src tools examples
@@ -59,10 +59,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
           use-cache: false
 
       - name: Build kiln-core wasm smoke (mvp + generic+simd128)
@@ -91,10 +91,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
 
       - name: Build, link (-shared -z defs), and inspect TLS / float ABI (aarch64 + armv7a)
         run: |
@@ -150,10 +150,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Zig 0.14.1
+      - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
 
       - name: Install SDL3 via Homebrew
         env:

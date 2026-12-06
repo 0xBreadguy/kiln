@@ -8,30 +8,30 @@
 
 [![CI](https://github.com/0xBreadguy/kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/0xBreadguy/kiln/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/0xBreadguy/kiln?style=flat-square)](https://github.com/0xBreadguy/kiln/releases)
-![Zig 0.14.1](https://img.shields.io/badge/zig-0.14.1-f7a41d?style=flat-square)
+![Zig 0.17.1](https://img.shields.io/badge/zig-0.17.1-f7a41d?style=flat-square)
 ![GLES 3.x / OpenGL 4.1](https://img.shields.io/badge/gpu-GLES3%20%2F%20GL4.1-3b82f6?style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-Kiln is a standalone **Zig 0.14.1 + Clay v0.14 + instanced GLES3/OpenGL UI micro-engine** engineered for both tiny binaries and bare-metal speed.
+Kiln is a standalone **Zig 0.17.1 + Clay v0.14 + instanced GLES3/OpenGL UI micro-engine** engineered for both tiny binaries and bare-metal speed.
 
-It's built for apps that want sub-millisecond UI frames, single-digit draw calls, small binaries (~1.3 MB stripped with embedded fonts; 83 KiB for freestanding `kiln-core` wasm), and deterministic headless verification — without pulling in Chromium, Flutter, or a heavy runtime.
+It's built for apps that want sub-millisecond UI frames, single-digit draw calls, small binaries (~1.2 MB stripped with embedded fonts; 78 KiB for freestanding `kiln-core` wasm), and deterministic headless verification — without pulling in Chromium, Flutter, or a heavy runtime.
 
 ## Performance
 
-Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build -Doptimize=ReleaseFast bench` (measured below in `ReleaseFast` on Linux `x86_64`, Intel Core Ultra 7 155H + RTX 4050 GLES 3.2):
+Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build -Doptimize=ReleaseFast bench` (measured below in `ReleaseFast`, 5-run medians on macOS `arm64`, Apple M4 Pro + OpenGL 4.1 Core via CGL):
 
 | Workload | Result | Gate |
 | --- | --- | --- |
-| Dense UI — 400-clip timeline (1,200+ commands) | **254 µs/frame** (layout 158 µs, render 97 µs, **5 draws**) | Pixel + semantic OK |
-| Retained dirty-patch replay (`replayPatched`) | **6.2 µs/frame** (**41×** vs full rebuild, **5 draws**) | Pixel-identical |
-| Batchable `CustomPass` — 400 cards (rect + pass + text) | **136 µs/frame** (**3 draws**, 1 pass draw, **3.6 µs** replay) | Pixel-identical |
-| Instanced image lane — 256 images / 16 textures | **57 µs/frame** (render 18 µs, **3 draws**, **4.2 µs** replay) | Bit-exact |
-| 4K HDR PBO readback (`NV12` / `P010` GPU pack) | **1.80 ms** (`NV12`, −81% BW) / **2.78 ms** (`P010`, −62.5% BW) | `GPU_EXACT_65536+BT709` |
-| 4K `RGBA16F → RGBA16LE` CPU conversion (SIMD + pool) | **1.69–1.79 ms** (**74–78 GB/s**) | `EXACT_65536` |
-| 4K PNG encode (pure-Zig SIMD + parallel / 10% damage stream) | **4.28 ms** (1.94 GPix/s) / **1.66 ms** (**5.00 GPix/s**, 806 KiB) | `BIT_EXACT` |
-| `KLA1` font atlas bake (`2048×432`, 3 fonts / 13 faces) | **7.60 ms** EAC-R11 + **0.81 ms** LZ4 (291 KiB) | `rmse=0.503`, `zero_leaks=0` |
+| Dense UI — 400-clip timeline (1,200+ commands) | **112.7 µs/frame** (layout 71.5 µs, render 40.2 µs, **5 draws**) | Pixel + semantic OK |
+| Retained dirty-patch replay (`replayPatched`) | **432.0 µs/frame** (**0.3×** vs rebuild on CGL flush-bound readback, **5 draws**) | Pixel-identical |
+| Batchable `CustomPass` — 400 cards (rect + pass + text) | **62.6 µs/frame** (**3 draws**, 1 pass draw, **3.3 µs** replay) | Pixel-identical |
+| Instanced image lane — 256 images / 16 textures | **32.4 µs/frame** (render 10.9 µs, **3 draws**, **5.3 µs** replay) | Bit-exact |
+| 4K HDR PBO readback (`NV12` / `P010` GPU pack) | **0.61 ms** (`NV12`, −81.3% BW) / **0.76 ms** (`P010`, −62.5% BW) | `GPU_EXACT_65536+BT709` |
+| 4K `RGBA16F → RGBA16LE` CPU conversion (SIMD + pool) | **0.53–0.61 ms** (**217–249 GB/s**) | `EXACT_65536` |
+| 4K PNG encode (pure-Zig SIMD + parallel / 10% damage stream) | **2.36 ms** (3.52 GPix/s) / **0.51 ms** (**16.16 GPix/s**, 806 KiB) | `BIT_EXACT` |
+| `KLA1` font atlas bake (`2048×432`, 3 fonts / 13 faces) | **4.21 ms** EAC-R11 + **0.22 ms** LZ4 (291 KiB) | `rmse=0.503`, `zero_leaks=0` |
 
-**Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GLES3 renderer, headless EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **1.3 MB** in `ReleaseFast`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **83 KiB** (`simd128`) / **106 KiB** (`mvp`).
+**Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GL renderer, headless CGL/EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **1.22 MB** (**1.16 MiB**) in `ReleaseFast` on macOS `arm64`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **78 KiB** (`simd128`) / **103 KiB** (`mvp`).
 
 See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-performance-guidelines--design-trade-offs) for practical tips on staying on Kiln's fast paths (`replayPatched`, `.keyed` viewports, `CustomPass`, font subsetting) and its intentional design trade-offs.
 
@@ -58,7 +58,7 @@ A few highlights worth calling out:
 
 ## Quick start
 
-Requires **Zig `0.14.1`**. Headless builds use system `EGL` / `GLESv2` on Linux or built-in `OpenGL.framework` on macOS. Interactive desktop builds also require `SDL3`.
+Requires **Zig `0.17.1`**. Headless builds use system `EGL` / `GLESv2` on Linux or built-in `OpenGL.framework` on macOS. Interactive desktop builds also require `SDL3`.
 
 ```bash
 # Pure-CPU unit tests (native + libc-free kiln-core) and KLA1 baked-atlas round-trip tests
@@ -94,7 +94,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v0.4.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v0.5.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -137,7 +137,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 wasm.root_module.addImport("kiln-core", kiln_dep.module("kiln-core"));
 ```
 
-**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig 0.14.1 emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
+**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
 
