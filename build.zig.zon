@@ -1,6 +1,6 @@
 .{
     .name = .kiln,
-    .version = "0.2.0",
+    .version = "0.3.0",
     .fingerprint = 0xe92737454e8eb7f5,
     .minimum_zig_version = "0.14.1",
     .dependencies = .{},
