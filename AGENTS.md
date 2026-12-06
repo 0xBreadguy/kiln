@@ -14,6 +14,9 @@ Kiln is a standalone **Zig `0.14.1` + patched Clay v0.14 + instanced GLES3 / Ope
 Run the checks relevant to your change before finishing (all require Zig `0.14.1`):
 
 ```bash
+# Formatting check
+zig fmt --check build.zig build.zig.zon src tools examples
+
 # Pure-CPU native + libc-free kiln-core + KLA1 baked-atlas tests
 zig build test
 zig build -Doptimize=ReleaseFast test

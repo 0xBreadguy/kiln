@@ -21,6 +21,9 @@ jobs:
         with:
           version: 0.14.1
 
+      - name: Check formatting (zig fmt)
+        run: zig fmt --check build.zig build.zig.zon src tools examples
+
       - name: Install Mesa EGL / GLES3 deps
         run: |
           sudo apt-get update

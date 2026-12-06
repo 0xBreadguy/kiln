@@ -52,11 +52,10 @@ pub const EglHeadless = struct {
     pub fn init(cfg: Config) !EglHeadless {
         if (comptime is_macos) {
             const accel_attrs = [_]cgl.CGLPixelFormatAttribute{
-                cgl.kCGLPFAOpenGLProfile,      cgl.kCGLOGLPVersion_3_2_Core,
-                cgl.kCGLPFAColorSize,          24,
-                cgl.kCGLPFAAlphaSize,          8,
-                cgl.kCGLPFAAccelerated,
-                cgl.kCGLPFAAllowOfflineRenderers,
+                cgl.kCGLPFAOpenGLProfile, cgl.kCGLOGLPVersion_3_2_Core,
+                cgl.kCGLPFAColorSize,     24,
+                cgl.kCGLPFAAlphaSize,     8,
+                cgl.kCGLPFAAccelerated,   cgl.kCGLPFAAllowOfflineRenderers,
                 0,
             };
             const fallback_attrs = [_]cgl.CGLPixelFormatAttribute{
