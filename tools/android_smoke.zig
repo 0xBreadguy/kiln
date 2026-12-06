@@ -9,7 +9,7 @@ const clay = kiln.layout.clay;
 
 pub const ALL_OK: u32 = 0x7;
 
-/// TLS-free panic handler. Zig 0.14.1 lowers Zig `threadlocal`s to native ELF TLS on Android
+/// TLS-free panic handler. Zig lowers Zig `threadlocal`s to native ELF TLS on Android
 /// (no emutls), and the default panic handler touches `std.debug.panic_stage`; bionic before
 /// API 29 cannot load a shared object with a PT_TLS segment. Aborting gives a SIGABRT tombstone.
 pub const panic = std.debug.FullPanic(androidPanic);
