@@ -620,10 +620,16 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+    const filter: ?[]const u8 = if (args.len > 1) args[1] else null;
+
     std.debug.print("=== Kiln Auto-Research Benchmark Suite (ReleaseFast) ===\n", .{});
-    try benchReadback4k(allocator);
-    try benchEacR11Bake(allocator);
-    try benchPngSize(allocator, "1080p", 1920, 1080, 5);
-    try benchPngSize(allocator, "4k", 3840, 2160, 3);
-    try benchDenseUiAndKeyedVp(allocator);
+    if (filter == null or std.mem.eql(u8, filter.?, "readback")) try benchReadback4k(allocator);
+    if (filter == null or std.mem.eql(u8, filter.?, "eac")) try benchEacR11Bake(allocator);
+    if (filter == null or std.mem.eql(u8, filter.?, "png")) {
+        try benchPngSize(allocator, "1080p", 1920, 1080, 5);
+        try benchPngSize(allocator, "4k", 3840, 2160, 3);
+    }
+    if (filter == null or std.mem.eql(u8, filter.?, "ui")) try benchDenseUiAndKeyedVp(allocator);
 }

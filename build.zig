@@ -210,6 +210,7 @@ pub fn build(b: *std.Build) void {
     linkHeadless(bench_exe, target);
 
     const run_bench = b.addRunArtifact(bench_exe);
+    if (b.args) |args| run_bench.addArgs(args);
     const bench_step = b.step("bench", "Run ReleaseFast Auto-Research benchmark & correctness suite");
     bench_step.dependOn(&run_bench.step);
 }
