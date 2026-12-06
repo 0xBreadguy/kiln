@@ -19,6 +19,7 @@ const motion = kiln.motion;
 const host_types = kiln.host.types;
 
 const DEMO_ATLAS = @embedFile("demo_atlas");
+const gpu_checks_renderer = @import("gpu_checks_renderer.zig");
 
 const FULLSCREEN_VERT =
     \\#version 300 es
@@ -413,6 +414,7 @@ const DemoApp = struct {
 };
 
 fn verifyHeadless(allocator: std.mem.Allocator) !void {
+    try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
     var app = DemoApp{};
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
         .width = 1280,

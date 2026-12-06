@@ -3,6 +3,7 @@
 //! IMPORTANT GUARDRAIL: Keep `payload` a tagged union (`union(CustomKind)`):
 //! Zig 0.14.1 `ReleaseFast` miscompiles comptime-constant bare-union literals inside structs.
 const viewport = @import("../gfx/viewport.zig");
+const pass_mod = @import("../gfx/pass.zig");
 
 pub const CustomKind = enum(u8) {
     sdf_rect,
@@ -10,6 +11,7 @@ pub const CustomKind = enum(u8) {
     alpha_hole,
     gpu_viewport,
     app_custom,
+    pass,
 };
 
 pub const CustomElement = struct {
@@ -20,6 +22,7 @@ pub const CustomElement = struct {
         alpha_hole: AlphaHole,
         gpu_viewport: viewport.GpuViewport,
         app_custom: AppCustomDraw,
+        pass: CustomPassRef,
     },
 
     pub fn sdfRect(v: SdfRect) CustomElement {
@@ -40,6 +43,13 @@ pub const CustomElement = struct {
 
     pub fn appCustom(v: AppCustomDraw) CustomElement {
         return .{ .kind = .app_custom, .payload = .{ .app_custom = v } };
+    }
+
+    /// Batchable custom pass element: Kiln calls `p.emit` for this element in paint order and
+    /// merges its `queuePassInstance` output with other elements that use the same `p`.
+    /// `p` must outlive the retained frame; `data` must stay valid until `render()` returns.
+    pub fn customPass(p: *const pass_mod.CustomPass, data: ?*const anyopaque) CustomElement {
+        return .{ .kind = .pass, .payload = .{ .pass = .{ .pass = p, .data = data } } };
     }
 };
 
@@ -68,7 +78,27 @@ pub const AlphaHole = struct {
 };
 
 /// Escape hatch for consumer-defined 2D paint-order callbacks (Kiln restores GL state after).
+/// Costs one draw call and one GL state reset per element; prefer `CustomPassRef` for anything
+/// that repeats.
 pub const AppCustomDraw = struct {
     ctx: *anyopaque,
     draw: *const fn (ctx: *anyopaque, box: viewport.LogicalRect) void,
+};
+
+/// Payload for `CustomKind.pass`: a batchable `CustomPass` plus an optional per-element pointer
+/// handed back to `CustomPass.emit`.
+pub const CustomPassRef = struct {
+    pass: *const pass_mod.CustomPass,
+    data: ?*const anyopaque = null,
+};
+
+/// Image description for Clay image elements (`.image = .{ .imageData = layout.allocCustom(Image{...}) }`)
+/// and `Renderer.queueImage`. `key` names a texture already uploaded to `Renderer.textures`;
+/// an unknown key draws nothing.
+pub const Image = struct {
+    key: []const u8,
+    /// Texture sub-rect `(u0, v0, u1, v1)`; v = 0 is the first uploaded row (top).
+    uv: [4]f32 = .{ 0, 0, 1, 1 },
+    /// True when the texture's RGB is already multiplied by its alpha.
+    premultiplied: bool = false,
 };

@@ -41,6 +41,33 @@ fn withDither(comptime body: []const u8) []const u8 {
     return head ++ DITHER_GLSL ++ body;
 }
 
+/// Signed distance to an axis-aligned rounded box centred on the origin, shared by Kiln's SDF
+/// rect, viewport blit, and image shaders and exported so consumer `CustomPass` / `GpuViewport`
+/// shaders can match Kiln's edges exactly.
+///
+/// - `p`: fragment position relative to the box centre, in logical px.
+/// - `b`: box half-size in logical px.
+/// - `r`: per-corner radii `(tl, tr, br, bl)`, each clamped to `min(b.x, b.y)`.
+///
+/// Returns `d < 0` inside and `d > 0` outside. Kiln's edge convention is a 1.1 px anti-aliasing
+/// band centred on the edge: `coverage = 1.0 - smoothstep(-0.55, 0.55, d)`. Use the same band in
+/// consumer shaders so custom-pass shapes butt up against built-in rects without a seam.
+///
+/// The text is a complete GLSL ES 3.00 function ending in a newline: splice it into a fragment
+/// shader after the `precision` statement (`"...precision highp float;\n" ++ SD_ROUNDED_BOX_GLSL ++ ...`).
+pub const SD_ROUNDED_BOX_GLSL =
+    \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
+    \\    highp float rad = 0.0;
+    \\    if (any(notEqual(r, vec4(0.0)))) {
+    \\        highp float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
+    \\        rad = min(corner, min(b.x, b.y));
+    \\    }
+    \\    highp vec2 q = abs(p) - b + vec2(rad);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
+    \\}
+    \\
+;
+
 const SDF_VARYINGS =
     \\VARYING highp vec2 vLocalPx;
     \\flat VARYING highp vec4 vGeometry;
@@ -97,15 +124,8 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\
     \\out vec4 fragColor;
     \\
-    \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
-    \\    highp float rad = 0.0;
-    \\    if (any(notEqual(r, vec4(0.0)))) {
-    \\        highp float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
-    \\        rad = min(corner, min(b.x, b.y));
-    \\    }
-    \\    highp vec2 q = abs(p) - b + vec2(rad);
-    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
-    \\}
+    \\
+++ SD_ROUNDED_BOX_GLSL ++
     \\
     \\void main() {
     \\    highp vec2 halfSize = uBoxSize * 0.5;
@@ -242,15 +262,8 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\
     \\out vec4 fragColor;
     \\
-    \\float sdRoundedBox(vec2 p, vec2 b, vec4 r) {
-    \\    float rad = 0.0;
-    \\    if (any(notEqual(r, vec4(0.0)))) {
-    \\        float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
-    \\        rad = min(corner, min(b.x, b.y));
-    \\    }
-    \\    vec2 q = abs(p) - b + vec2(rad);
-    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
-    \\}
+    \\
+++ SD_ROUNDED_BOX_GLSL ++
     \\
     \\void main() {
     \\    vec2 uv = vec2(vUv.x, uFlipY > 0.5 ? (1.0 - vUv.y) : vUv.y);
@@ -266,6 +279,96 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\        return;
     \\    }
     \\    fragColor = vec4(tex.rgb, a);
+    \\}
+;
+
+/// Number of texture units one instanced image draw can address (`uTex[0..8]` on GL units `1..8`;
+/// unit `0` stays reserved for the text atlas).
+pub const IMAGE_TEXTURE_SLOTS: usize = 8;
+
+/// Instanced image lane vertex shader (`ImageInstance`: rect, uv, radii, tint, aux).
+pub const IMAGE_VERT_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\layout(location = 0) in vec4 aRect;  // x, y, w, h in logical canvas space
+    \\layout(location = 1) in vec4 aUv;    // u0, v0, u1, v1
+    \\layout(location = 2) in vec4 aRadii; // tl, tr, br, bl
+    \\layout(location = 3) in vec4 aTint;  // straight-alpha RGBA8 tint
+    \\layout(location = 4) in vec4 aAux;   // x = texture slot / 255, y = premultiplied flag
+    \\
+    \\uniform vec2 uVirtualRes;
+    \\
+    \\out vec2 vUv;
+    \\out vec2 vLocalPx;
+    \\flat out vec2 vBoxSize;
+    \\flat out vec4 vRadii;
+    \\flat out vec4 vTint;
+    \\flat out vec2 vAux;
+    \\
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\
+    \\void main() {
+    \\    vec2 c = CORNER[gl_VertexID];
+    \\    vLocalPx = c * aRect.zw;
+    \\    vec2 px = aRect.xy + vLocalPx;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vUv = mix(aUv.xy, aUv.zw, c);
+    \\    vBoxSize = aRect.zw;
+    \\    vRadii = aRadii;
+    \\    vTint = aTint;
+    \\    vAux = vec2(aAux.x * 255.0, aAux.y);
+    \\}
+;
+
+/// Instanced image lane fragment shader: up to `IMAGE_TEXTURE_SLOTS` textures per draw call.
+///
+/// GLSL ES 3.00 only allows constant sampler-array indices and leaves implicit derivatives
+/// undefined inside non-uniform control flow, so the slot is selected with a constant-index
+/// `switch` and every fetch uses `textureGrad` with derivatives taken before the branch.
+/// Output is premultiplied RGBA so straight-alpha and premultiplied textures share one draw
+/// (`glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`).
+/// Rounded corners use the same 1.1 px `smoothstep(-0.55, 0.55, d)` band as the viewport blit.
+pub const IMAGE_FRAG_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\in vec2 vUv;
+    \\in vec2 vLocalPx;
+    \\flat in vec2 vBoxSize;
+    \\flat in vec4 vRadii;
+    \\flat in vec4 vTint;
+    \\flat in vec2 vAux;
+    \\
+    \\uniform sampler2D uTex[8];
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\
+++ SD_ROUNDED_BOX_GLSL ++
+    \\
+    \\void main() {
+    \\    vec2 dx = dFdx(vUv);
+    \\    vec2 dy = dFdy(vUv);
+    \\    int slot = int(vAux.x + 0.5);
+    \\    vec4 tex;
+    \\    switch (slot) {
+    \\        case 0: tex = textureGrad(uTex[0], vUv, dx, dy); break;
+    \\        case 1: tex = textureGrad(uTex[1], vUv, dx, dy); break;
+    \\        case 2: tex = textureGrad(uTex[2], vUv, dx, dy); break;
+    \\        case 3: tex = textureGrad(uTex[3], vUv, dx, dy); break;
+    \\        case 4: tex = textureGrad(uTex[4], vUv, dx, dy); break;
+    \\        case 5: tex = textureGrad(uTex[5], vUv, dx, dy); break;
+    \\        case 6: tex = textureGrad(uTex[6], vUv, dx, dy); break;
+    \\        default: tex = textureGrad(uTex[7], vUv, dx, dy); break;
+    \\    }
+    \\    if (vAux.y < 0.5) tex.rgb *= tex.a;
+    \\    float mask = 1.0;
+    \\    if (any(notEqual(vRadii, vec4(0.0)))) {
+    \\        float d = sdRoundedBox(vLocalPx - vBoxSize * 0.5, vBoxSize * 0.5, vRadii);
+    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\    }
+    \\    fragColor = tex * vec4(vTint.rgb * vTint.a, vTint.a) * mask;
     \\}
 ;
 
@@ -545,4 +648,14 @@ test "program binary cache container round-trips and GLSL 410 adapter strips ES 
     defer if (adapted.owned) std.testing.allocator.free(adapted.text);
     try std.testing.expect(std.mem.startsWith(u8, adapted.text, "#version 410 core\n"));
     try std.testing.expect(std.mem.indexOf(u8, adapted.text, "precision mediump") == null);
+}
+
+test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache key is preserved" {
+    // Refactoring the shared `SD_ROUNDED_BOX_GLSL` helper must never change this source: its bytes
+    // feed `programCacheKey` and the on-disk `glProgramBinary` cache shipped with v0.3.1.
+    try std.testing.expectEqual(@as(usize, 3310), SDF_RECT_FRAG_SRC.len);
+    try std.testing.expectEqual(@as(u64, 0xded6e3a429a8e3e6), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
+    try std.testing.expect(std.mem.indexOf(u8, SDF_RECT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+    try std.testing.expect(std.mem.indexOf(u8, VIEWPORT_BLIT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+    try std.testing.expect(std.mem.indexOf(u8, IMAGE_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
 }
