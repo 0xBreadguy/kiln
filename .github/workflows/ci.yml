@@ -46,6 +46,102 @@ jobs:
           EGL_PLATFORM: surfaceless
         run: zig build bench
 
+  wasm-core:
+    name: kiln-core (wasm32-freestanding, mvp + simd128, no libc)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build kiln-core wasm smoke (mvp + generic+simd128)
+        run: zig build smoke-core
+
+      - name: Zero imports + probe() executes for every namespace
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of process.argv.slice(1)) {
+              const mod = new WebAssembly.Module(fs.readFileSync(f));
+              const imports = WebAssembly.Module.imports(mod);
+              if (imports.length !== 0) throw new Error(`${f}: unexpected imports ${JSON.stringify(imports)}`);
+              const { probe } = new WebAssembly.Instance(mod, {}).exports;
+              for (const seed of [0, 1, 7, 12345, 0xffffffff]) {
+                const got = probe(seed) >>> 0;
+                if (got !== 0xff) throw new Error(`${f}: probe(${seed}) = 0x${got.toString(16)}, want 0xff`);
+              }
+              console.log(`${f}: 0 imports, probe() = 0xff`);
+            }
+          ' zig-out/wasm/kiln_core_smoke_mvp.wasm zig-out/wasm/kiln_core_smoke_simd128.wasm
+
+  android:
+    name: Android NDK (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-linux-android.28
+            cpu: baseline
+            clang_target: aarch64-linux-android28
+            arm32: "0"
+          - target: arm-linux-androideabi.28
+            cpu: baseline+v7a
+            clang_target: armv7a-linux-androideabi28
+            arm32: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.14.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build smoke-android static library
+        run: |
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
+          zig build smoke-android -Dtarget=${{ matrix.target }} -Dcpu=${{ matrix.cpu }} -Dandroid_ndk="$ndk"
+
+      - name: Link with NDK clang (-shared -z defs) and inspect TLS / float ABI
+        env:
+          CLANG_TARGET: ${{ matrix.clang_target }}
+          ARM32: ${{ matrix.arm32 }}
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
+          tc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          lib="$(realpath zig-out/lib/libkiln_android_smoke.a)"
+          so="$PWD/zig-out/libkiln_android_smoke.so"
+          "$tc/clang" --target="$CLANG_TARGET" -shared -Wl,-z,defs -o "$so" \
+            -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm
+
+          dyn=$("$tc/llvm-nm" -D --defined-only "$so")
+          grep -q ' T kiln_android_smoke_probe$' <<<"$dyn" || { echo "::error::kiln_android_smoke_probe not exported"; exit 1; }
+          all=$("$tc/llvm-nm" "$so")
+          grep -qE '__emutls_v\.Clay__currentContext|__emutls_get_address' <<<"$all" || { echo "::error::Clay__currentContext is not emulated TLS"; exit 1; }
+
+          objs="$(mktemp -d)"
+          (cd "$objs" && "$tc/llvm-ar" x "$lib")
+          clay_obj="$(find "$objs" -name '*clay_impl*.o' -print -quit)"
+          [ -n "$clay_obj" ] || { echo "::error::clay_impl object missing from archive"; ls "$objs"; exit 1; }
+          # Capture tool output first: `tool | grep -q` under pipefail can SIGPIPE and hide a hit.
+          clay_sections=$("$tc/llvm-readelf" -SW "$clay_obj")
+          if grep -qE '\.t(data|bss)' <<<"$clay_sections"; then echo "::error::native TLS section in Clay object"; exit 1; fi
+          # bionic < API 29 refuses to load a shared object with a PT_TLS segment.
+          so_segments=$("$tc/llvm-readelf" -lW "$so")
+          if grep -q ' TLS ' <<<"$so_segments"; then echo "::error::PT_TLS segment in shared object"; exit 1; fi
+          if [ "$ARM32" = 1 ]; then
+            clay_undef=$("$tc/llvm-nm" -u "$clay_obj")
+            if grep -qE '__aeabi_f(add|sub|mul|div|cmp)' <<<"$clay_undef"; then
+              echo "::error::Clay object uses soft-float __aeabi_f* libcalls"; exit 1
+            fi
+          fi
+          echo "OK: $so"
+          "$tc/llvm-readelf" -h "$so"
+
   macos:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15

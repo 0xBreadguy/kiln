@@ -42,8 +42,21 @@ pub fn addBakeAtlasStep(
 }
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const requested_android_api = b.option(u32, "android_api_level", "Minimum Android API level for Android targets (default: 28)");
+    const android_ndk = b.option([]const u8, "android_ndk", "Android NDK root; generates a Zig libc file for Android `smoke-android` builds (otherwise pass --libc)");
+    const target = withAndroidApiLevel(b, b.standardTargetOptions(.{}), requested_android_api);
     const optimize = b.standardOptimizeOption(.{});
+
+    // -------------------------------------------------------------------------
+    // 0. Exported `kiln-core` module: libc-free, thread-free pure Zig.
+    //    `.target`/`.optimize`/`.link_libc` stay unset so the module inherits its
+    //    importer's settings: freestanding wasm consumers set `.link_libc = false`
+    //    while native consumers link libc, without conflicting module options.
+    // -------------------------------------------------------------------------
+    const kiln_core_mod = b.addModule("kiln-core", .{
+        .root_source_file = b.path("src/core.zig"),
+    });
+    const core_import: std.Build.Module.Import = .{ .name = "kiln-core", .module = kiln_core_mod };
 
     // -------------------------------------------------------------------------
     // 1. Exported `kiln` Zig module (consumable via `build.zig.zon` path dep)
@@ -53,15 +66,11 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .imports = &.{core_import},
     });
     kiln_mod.addIncludePath(b.path("deps"));
     const clay_opt_flag: []const u8 = if (optimize == .ReleaseFast) "-O3" else "-O2";
-    kiln_mod.addCSourceFiles(.{
-        .files = &.{"deps/clay_impl.c"},
-        // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
-        // C11 enables `_Thread_local` Clay__currentContext for cross-thread LayoutContext safety.
-        .flags = &.{ "-std=c11", clay_opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
-    });
+    addClayCSource(b, kiln_mod, target, clay_opt_flag, requested_android_api);
 
     // -------------------------------------------------------------------------
     // 2. Host build-time font baker: `kiln-bake-atlas`
@@ -71,6 +80,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = .ReleaseFast,
         .link_libc = true,
+        .imports = &.{core_import},
     });
     kiln_host_mod.addIncludePath(b.path("deps"));
 
@@ -117,14 +127,21 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    unit_tests.root_module.addImport("kiln-core", kiln_core_mod);
     unit_tests.addIncludePath(b.path("deps"));
-    unit_tests.addCSourceFiles(.{
-        .files = &.{"deps/clay_impl.c"},
-        .flags = &.{ "-std=c11", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
-    });
+    addClayCSource(b, unit_tests.root_module, b.graph.host, "-O2", requested_android_api);
     unit_tests.linkLibC();
     unit_tests.linkSystemLibrary("m");
     const run_unit_tests = b.addRunArtifact(unit_tests);
+
+    // Every test moved into `kiln-core` runs from the core root, which is never
+    // linked against libc here (proves the core tests need neither libc nor Clay).
+    const core_tests = b.addTest(.{
+        .root_source_file = b.path("src/core.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_core_tests = b.addRunArtifact(core_tests);
 
     const atlas_tests = b.addTest(.{
         .root_source_file = b.path("src/text/atlas_tests.zig"),
@@ -139,6 +156,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run Kiln unit tests and KLA1 baked-atlas round-trip tests");
     test_step.dependOn(&run_unit_tests.step);
+    test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_atlas_tests.step);
 
     // -------------------------------------------------------------------------
@@ -199,12 +217,10 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = .ReleaseFast,
         .link_libc = true,
+        .imports = &.{core_import},
     });
     kiln_bench_mod.addIncludePath(b.path("deps"));
-    kiln_bench_mod.addCSourceFiles(.{
-        .files = &.{"deps/clay_impl.c"},
-        .flags = &.{ "-std=c11", "-O3", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
-    });
+    addClayCSource(b, kiln_bench_mod, target, "-O3", requested_android_api);
 
     const bench_exe = b.addExecutable(.{
         .name = "kiln-bench",
@@ -220,6 +236,179 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_bench.addArgs(args);
     const bench_step = b.step("bench", "Run ReleaseFast Auto-Research benchmark & correctness suite");
     bench_step.dependOn(&run_bench.step);
+
+    // -------------------------------------------------------------------------
+    // 7. `zig build smoke-core` — `kiln-core` on wasm32-freestanding, no libc, no imports.
+    //    With a wasm `-Dtarget` (e.g. `-Dtarget=wasm32-freestanding -Dcpu=mvp`) builds that
+    //    exact target as `kiln_core_smoke.wasm`; otherwise builds both the `mvp` and
+    //    `generic+simd128` variants into `zig-out/wasm/`.
+    // -------------------------------------------------------------------------
+    const smoke_core_step = b.step("smoke-core", "Build kiln-core for wasm32-freestanding (mvp + simd128, link_libc=false)");
+    const smoke_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSmall else optimize;
+    if (target.result.cpu.arch.isWasm()) {
+        addCoreWasmSmoke(b, smoke_core_step, kiln_core_mod, target, smoke_optimize, "kiln_core_smoke");
+    } else {
+        const variants = [_]struct { cpu: []const u8, name: []const u8 }{
+            .{ .cpu = "mvp", .name = "kiln_core_smoke_mvp" },
+            .{ .cpu = "generic+simd128", .name = "kiln_core_smoke_simd128" },
+        };
+        for (variants) |v| {
+            const query = std.Target.Query.parse(.{ .arch_os_abi = "wasm32-freestanding", .cpu_features = v.cpu }) catch
+                @panic("invalid built-in wasm smoke target");
+            addCoreWasmSmoke(b, smoke_core_step, kiln_core_mod, b.resolveTargetQuery(query), smoke_optimize, v.name);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. `zig build smoke-android` — PIC static lib for NDK `-shared -Wl,-z,defs` linking.
+    //    Bionic headers come from `-Dandroid_ndk=<ndk root>` (generated libc file) or a
+    //    caller-supplied `--libc <file>`.
+    //
+    //    Zig 0.14.1 caveat: Zig-side `threadlocal`s (std's Debug-mode `Mutex` owner id,
+    //    default panic/log handlers, `kiln.pool`) are emitted as native local-exec ELF TLS
+    //    on Android (no emutls; Zig forces PIE there), which cannot link into `-shared`
+    //    and which bionic < API 29 cannot load. The probe installs TLS-free panic/log
+    //    handlers, and `-Doptimize=Debug` (the default) maps to ReleaseSafe here so the
+    //    std mutex uses its TLS-free release implementation while keeping safety checks.
+    // -------------------------------------------------------------------------
+    const smoke_android_step = b.step("smoke-android", "Build the Android NDK smoke static library (requires an Android -Dtarget; Debug builds as ReleaseSafe)");
+    if (!target.result.abi.isAndroid()) {
+        smoke_android_step.dependOn(&b.addFail("smoke-android requires an Android -Dtarget (e.g. aarch64-linux-android.28 or arm-linux-androideabi.28 -Dcpu=baseline+v7a)").step);
+    } else {
+        const android_smoke = b.addStaticLibrary(.{
+            .name = "kiln_android_smoke",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/android_smoke.zig"),
+                .target = target,
+                .optimize = if (optimize == .Debug) .ReleaseSafe else optimize,
+                .link_libc = true,
+                .pic = true,
+                .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+            }),
+        });
+        android_smoke.linkLibC();
+        if (android_ndk) |ndk| {
+            if (androidLibcFile(b, ndk, target, effectiveAndroidApi(target, requested_android_api))) |libc_file| {
+                android_smoke.setLibCFile(libc_file);
+                smoke_android_step.dependOn(&b.addInstallArtifact(android_smoke, .{}).step);
+            } else |err| {
+                smoke_android_step.dependOn(&b.addFail(b.fmt("-Dandroid_ndk={s}: {s} (expected <ndk>/toolchains/llvm/prebuilt/<host>/sysroot)", .{ ndk, @errorName(err) })).step);
+            }
+        } else {
+            smoke_android_step.dependOn(&b.addInstallArtifact(android_smoke, .{}).step);
+        }
+    }
+}
+
+/// Resolves the Android API level for `t`: `-Dandroid_api_level`, else the level in the
+/// `-Dtarget` triple (`...-android.N`), else 28. Panics if both are given and disagree.
+fn effectiveAndroidApi(t: std.Build.ResolvedTarget, requested: ?u32) u32 {
+    const from_triple = t.query.android_api_level;
+    if (requested) |api| {
+        if (from_triple) |lvl| if (lvl != api)
+            std.debug.panic("-Dandroid_api_level={d} conflicts with the Android API level {d} in -Dtarget; pass only one", .{ api, lvl });
+        return api;
+    }
+    return from_triple orelse 28;
+}
+
+/// Pins Android targets to `effectiveAndroidApi` so Zig code, Clay, and the emitted triple
+/// all agree (Zig 0.14's own Android default is API 14). Non-Android targets pass through.
+fn withAndroidApiLevel(b: *std.Build, t: std.Build.ResolvedTarget, requested: ?u32) std.Build.ResolvedTarget {
+    if (!t.result.abi.isAndroid()) return t;
+    const api = effectiveAndroidApi(t, requested);
+    if (t.query.android_api_level == api) return t;
+    var query = t.query;
+    query.android_api_level = api;
+    return b.resolveTargetQuery(query);
+}
+
+/// Single source of truth for Clay's C flags (every module that compiles `src/root.zig`).
+fn addClayCSource(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    mod_target: std.Build.ResolvedTarget,
+    opt_flag: []const u8,
+    android_api: ?u32,
+) void {
+    var flags = std.ArrayList([]const u8).init(b.allocator);
+    // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
+    // C11 enables `_Thread_local` Clay__currentContext for cross-thread LayoutContext safety.
+    flags.appendSlice(&.{ "-std=c11", opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" }) catch @panic("OOM");
+    if (mod_target.result.abi.isAndroid()) {
+        const api = effectiveAndroidApi(mod_target, android_api);
+        flags.appendSlice(&.{
+            // Bionic only supports ELF TLS from API 29; emutls keeps `_Thread_local` portable.
+            "-femulated-tls",
+            // -U first so -D never trips -Wmacro-redefined under -Werror.
+            "-U__ANDROID_API__",
+            b.fmt("-D__ANDROID_API__={d}", .{api}),
+        }) catch @panic("OOM");
+        // armeabi-v7a: soft-float calling convention but hardware VFP instructions, instead of
+        // Zig's `androideabi` soft-float default that turns Clay layout math into __aeabi_f* calls.
+        switch (mod_target.result.cpu.arch) {
+            .arm, .thumb => flags.append("-mfloat-abi=softfp") catch @panic("OOM"),
+            else => {},
+        }
+    }
+    mod.addCSourceFiles(.{ .files = &.{"deps/clay_impl.c"}, .flags = flags.items });
+}
+
+fn addCoreWasmSmoke(
+    b: *std.Build,
+    step: *std.Build.Step,
+    core_mod: *std.Build.Module,
+    wasm_target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+) void {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/core_wasm_smoke.zig"),
+            .target = wasm_target,
+            .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{.{ .name = "kiln-core", .module = core_mod }},
+        }),
+    });
+    exe.entry = .disabled;
+    // Export only `probe` (+ memory); `rdynamic` would also leak ReleaseSafe's ubsan runtime.
+    exe.root_module.export_symbol_names = &.{"probe"};
+    step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
+}
+
+/// Generates a Zig `--libc` descriptor pointing at the NDK's bionic sysroot for `t`.
+fn androidLibcFile(b: *std.Build, ndk: []const u8, t: std.Build.ResolvedTarget, api: u32) !std.Build.LazyPath {
+    const host_tag = switch (b.graph.host.result.os.tag) {
+        .linux => "linux-x86_64",
+        .macos => "darwin-x86_64",
+        .windows => "windows-x86_64",
+        else => return error.UnsupportedNdkHost,
+    };
+    const triple = switch (t.result.cpu.arch) {
+        .aarch64 => "aarch64-linux-android",
+        .arm, .thumb => "arm-linux-androideabi",
+        .x86 => "i686-linux-android",
+        .x86_64 => "x86_64-linux-android",
+        else => return error.UnsupportedAndroidArch,
+    };
+    const ndk_abs = std.fs.path.resolve(b.allocator, &.{ndk}) catch @panic("OOM");
+    const sysroot = b.pathJoin(&.{ ndk_abs, "toolchains", "llvm", "prebuilt", host_tag, "sysroot" });
+    const crt_dir = b.pathJoin(&.{ sysroot, "usr", "lib", triple, b.fmt("{d}", .{api}) });
+    if (!dirExists(sysroot)) return error.NdkSysrootNotFound;
+    if (!dirExists(crt_dir)) return error.NdkApiLevelNotFound;
+    const contents = b.fmt(
+        \\include_dir={s}
+        \\sys_include_dir={s}
+        \\crt_dir={s}
+        \\msvc_lib_dir=
+        \\kernel32_lib_dir=
+        \\gcc_dir=
+        \\
+    , .{ b.pathJoin(&.{ sysroot, "usr", "include" }), b.pathJoin(&.{ sysroot, "usr", "include", triple }), crt_dir });
+    const wf = b.addWriteFiles();
+    return wf.add(b.fmt("android-{s}{d}.libc.txt", .{ triple, api }), contents);
 }
 
 fn dirExists(path: []const u8) bool {

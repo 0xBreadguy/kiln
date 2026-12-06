@@ -1,7 +1,7 @@
 //! Patched Clay v0.14 wrapper with ABI-safe flat text-measure trampoline,
 //! clean EGL-safe global context detach, and per-frame scratch arena.
 const std = @import("std");
-const format_mod = @import("format.zig");
+const format_mod = @import("kiln-core").layout.format;
 
 pub const c = @cImport({
     @cInclude("clay.h");
