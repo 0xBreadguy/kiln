@@ -51,7 +51,7 @@ pub fn build(b: *std.Build) void {
     });
     kiln_mod.addIncludePath(b.path("deps"));
     kiln_mod.addCSourceFiles(.{
-        .files = &.{ "deps/clay_impl.c", "deps/stb_write_impl.c" },
+        .files = &.{"deps/clay_impl.c"},
         // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
@@ -112,7 +112,7 @@ pub fn build(b: *std.Build) void {
     });
     unit_tests.addIncludePath(b.path("deps"));
     unit_tests.addCSourceFiles(.{
-        .files = &.{ "deps/clay_impl.c", "deps/stb_write_impl.c" },
+        .files = &.{"deps/clay_impl.c"},
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
     unit_tests.linkLibC();
@@ -195,7 +195,7 @@ pub fn build(b: *std.Build) void {
     });
     kiln_bench_mod.addIncludePath(b.path("deps"));
     kiln_bench_mod.addCSourceFiles(.{
-        .files = &.{ "deps/clay_impl.c", "deps/stb_write_impl.c" },
+        .files = &.{"deps/clay_impl.c"},
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
     });
 
