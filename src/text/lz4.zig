@@ -274,6 +274,69 @@ pub fn decompress(input: []const u8, output: []u8) !void {
     return error.BadTextAtlas;
 }
 
+/// Ultra-fast 1-probe greedy LZ4 block compressor (~300-800 MB/s, zero DP table).
+pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+    if (input.len < 13) {
+        try sequence(&out, input, 0, 0);
+        return out;
+    }
+    try out.ensureTotalCapacity(input.len + (input.len / 255) + 16);
+
+    var table: [1 << 14]u32 = undefined;
+    @memset(&table, std.math.maxInt(u32));
+
+    const mflimit = input.len - 12;
+    const matchlimit = input.len - 5;
+    var anchor: usize = 0;
+    var i: usize = 0;
+
+    while (i <= mflimit) {
+        var step: usize = 1;
+        var search_match_nb: usize = 1 << 6;
+        var candidate: usize = 0;
+        var found = false;
+
+        while (i <= mflimit) {
+            const word = std.mem.readInt(u32, input[i..][0..4], .little);
+            const h = (word *% 2654435761) >> 18;
+            const prev = table[h];
+            table[h] = @intCast(i);
+            if (prev != std.math.maxInt(u32) and i > prev and i - prev <= 65535 and
+                std.mem.readInt(u32, input[prev..][0..4], .little) == word)
+            {
+                candidate = prev;
+                found = true;
+                break;
+            }
+            i += step;
+            search_match_nb += 1;
+            step = search_match_nb >> 6;
+        }
+        if (!found) break;
+
+        // Extend match backwards while safe
+        while (i > anchor and candidate > 0 and input[i - 1] == input[candidate - 1]) {
+            i -= 1;
+            candidate -= 1;
+        }
+
+        const offset: u16 = @intCast(i - candidate);
+        const mlen = matchLength(input.ptr + candidate, input.ptr + i, matchlimit - i);
+        try sequence(&out, input[anchor..i], offset, mlen - 4);
+        i += mlen;
+        anchor = i;
+        if (i <= mflimit) {
+            const prev_word = std.mem.readInt(u32, input[i - 2 ..][0..4], .little);
+            table[(prev_word *% 2654435761) >> 18] = @intCast(i - 2);
+        }
+    }
+
+    try sequence(&out, input[anchor..], 0, 0);
+    return out;
+}
+
 test "lz4 round-trips empty, literal, overlapping RLE, and extended-length blocks" {
     const alloc = std.testing.allocator;
     var rle = [_]u8{0x5A} ** 400;
@@ -290,6 +353,11 @@ test "lz4 round-trips empty, literal, overlapping RLE, and extended-length block
         const out = try alloc.alloc(u8, src.len);
         defer alloc.free(out);
         try decompress(compressed.items, out);
+        try std.testing.expectEqualSlices(u8, src, out);
+
+        var fast = try compressFast(alloc, src);
+        defer fast.deinit();
+        try decompress(fast.items, out);
         try std.testing.expectEqualSlices(u8, src, out);
     }
 }

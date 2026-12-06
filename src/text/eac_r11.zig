@@ -4,9 +4,10 @@
 //! modifier decodes to exact 0, preventing GL_LINEAR gutter bleed between adjacent glyphs.
 const std = @import("std");
 const lz4 = @import("lz4.zig");
+const pool = @import("../pool.zig");
 
 pub const BLOCK_BYTES: usize = 8;
-const CHUNK_CAPACITY: usize = 256 * 1024;
+const CHUNK_CAPACITY: usize = 64 * 1024;
 
 pub const MODIFIER_TABLE = [16][8]i32{
     .{ -3, -6, -9, -15, 2, 5, 8, 14 },
@@ -44,13 +45,25 @@ inline fn u11To8(v11: i32) u8 {
 }
 
 const V8i = @Vector(8, i32);
+const V8s = @Vector(8, i16);
 const V16i = @Vector(16, i32);
+const V16s = @Vector(16, i16);
 const V16u = @Vector(16, u8);
 const V16b = @Vector(16, bool);
 
 const MODIFIER_VECS: [16]V8i = blk: {
     var arr: [16]V8i = undefined;
     for (0..16) |i| arr[i] = MODIFIER_TABLE[i];
+    break :blk arr;
+};
+
+const MODIFIER_VECS_I16: [16]V8s = blk: {
+    var arr: [16]V8s = undefined;
+    for (0..16) |i| {
+        var v: [8]i16 = undefined;
+        for (0..8) |k| v[k] = @intCast(MODIFIER_TABLE[i][k]);
+        arr[i] = v;
+    }
     break :blk arr;
 };
 
@@ -61,31 +74,34 @@ inline fn computePalette(base: i32, step: i32, table_idx: usize) V8i {
     return @min(@max(raw_p, @as(V8i, @splat(0))), @as(V8i, @splat(2047)));
 }
 
-inline fn evalErrorOnly(
-    targets_v: V16i,
+/// Zero-multiply `@Vector(16, i16)` L1-min across all 8 palette entries, squaring once at the end.
+inline fn evalError16(
+    targets_s: V16s,
     zero_mask: V16b,
     has_zero: bool,
     base: i32,
     step: i32,
     table_idx: usize,
 ) u32 {
-    const pal = computePalette(base, step, table_idx);
+    const center: V8s = @splat(@intCast(base * 8 + 4));
+    const step_v: V8s = @splat(@intCast(step));
+    const raw_p = center + MODIFIER_VECS_I16[table_idx] * step_v;
+    const pal: [8]i16 = @min(@max(raw_p, @as(V8s, @splat(0))), @as(V8s, @splat(2047)));
     if (has_zero and pal[3] != 0) return std.math.maxInt(u32);
 
-    const p0: V16i = @splat(pal[0]);
-    const d0 = p0 - targets_v;
-    var best_sq = d0 * d0;
-
+    var best: V16s = @bitCast(@abs(@as(V16s, @splat(pal[0])) - targets_s));
     inline for (1..8) |k| {
-        const pk: V16i = @splat(pal[k]);
-        const dk = pk - targets_v;
-        best_sq = @min(best_sq, dk * dk);
+        const d: V16s = @bitCast(@abs(@as(V16s, @splat(pal[k])) - targets_s));
+        best = @min(best, d);
     }
-
     if (has_zero) {
-        best_sq = @select(i32, zero_mask, @as(V16i, @splat(0)), best_sq);
+        best = @select(i16, zero_mask, @as(V16s, @splat(0)), best);
     }
-    return @intCast(@reduce(.Add, best_sq));
+    const even = @shuffle(i16, best, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+    const odd = @shuffle(i16, best, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
+    const e32: @Vector(8, i32) = even;
+    const o32: @Vector(8, i32) = odd;
+    return @intCast(@reduce(.Add, e32 * e32 + o32 * o32));
 }
 
 fn computeIndices(
@@ -149,16 +165,21 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     }
 
     var targets_arr: [16]i32 = undefined;
+    var targets_s_arr: [16]i16 = undefined;
     var sum_t: i32 = 0;
     for (0..16) |i| {
-        targets_arr[i] = u8To11(pixels[i]);
-        sum_t += targets_arr[i];
+        const t = u8To11(pixels[i]);
+        targets_arr[i] = t;
+        targets_s_arr[i] = @intCast(t);
+        sum_t += t;
     }
     const targets_v: V16i = targets_arr;
+    const targets_s: V16s = targets_s_arr;
     const zero_mask: V16b = px_v == @as(V16u, @splat(0));
     const mean_t = @divTrunc(sum_t, 16);
     const min_t = u8To11(min_px);
     const max_t = u8To11(max_px);
+    const block_span = max_t - min_t;
     const has_zero = min_px == 0;
 
     var best_err: u32 = std.math.maxInt(u32);
@@ -167,88 +188,98 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     var best_table: u4 = 0;
     var local_idx: [16]u3 = undefined;
 
+    // Fast closed-form analytical pre-seed across 4 diverse tables to set a tight upper bound
+    // immediately (which lets exact lower-bound pruning skip most hopeless (table, mult) pairs
+    // and exits immediately on crisp/2-value glyph edges).
+    const fast_tables = [_]usize{ 0, 4, 8, 15 };
+    for (fast_tables) |ti| {
+        const tbl = MODIFIER_TABLE[ti];
+        const mod_span = tbl[7] - tbl[3];
+        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), if (has_zero) @as(i32, 1) else @as(i32, 0), 15);
+        const step: i32 = if (ideal_m == 0) 1 else ideal_m * 8;
+        const max_b: i32 = if (has_zero) std.math.clamp(@divFloor(-tbl[3] * step - 4, 8), 0, 255) else 255;
+        const span_mid = @divTrunc((min_t - tbl[3] * step) + (max_t - tbl[7] * step), 2);
+        const b0 = if (has_zero) max_b else std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_b);
+        const e0 = evalError16(targets_s, zero_mask, has_zero, b0, step, ti);
+        if (e0 < best_err) {
+            best_err = e0;
+            best_base = @intCast(b0);
+            best_mult = @intCast(ideal_m);
+            best_table = @intCast(ti);
+        }
+        if (has_zero) {
+            const b1 = std.math.clamp(@divTrunc(max_t - tbl[7] * step - 4, 8), 0, max_b);
+            if (b1 != b0) {
+                const e1 = evalError16(targets_s, zero_mask, has_zero, b1, step, ti);
+                if (e1 < best_err) {
+                    best_err = e1;
+                    best_base = @intCast(b1);
+                    best_mult = @intCast(ideal_m);
+                    best_table = @intCast(ti);
+                }
+            }
+        }
+    }
+    // Early-exit when fast closed-form already achieves < 0.75/255 RMSE (11-bit SSE <= 512)
+    if (best_err <= 512) {
+        const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
+        computeIndices(targets_v, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
+        return packBlock(best_base, best_mult, best_table, &local_idx);
+    }
+
     for (0..16) |table_idx| {
         const table = MODIFIER_TABLE[table_idx];
         const min_mod = table[3];
         const max_mod = table[7];
+        const mod_span = max_mod - min_mod;
 
-        const mult_start: i32 = if (!has_zero and (max_px - min_px) <= 6) 0 else 1;
-        var mult: i32 = mult_start;
-        while (mult <= 15) : (mult += 1) {
-            const step: i32 = if (mult == 0) 1 else mult * 8;
-            const max_base_allowed: i32 = if (has_zero)
-                std.math.clamp(@divFloor(-min_mod * step - 4, 8), 0, 255)
-            else
-                255;
+        const mult_min: i32 = if (!has_zero and (max_px - min_px) <= 6) 0 else 1;
+        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), mult_min, 15);
+        const m_lo = @max(mult_min, ideal_m - 4);
+        const m_hi = @min(15, ideal_m + 4);
 
-            const span_mid = @divTrunc((min_t - min_mod * step) + (max_t - max_mod * step), 2);
-            const seeds = [_]i32{
-                std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_base_allowed),
-                std.math.clamp(@divTrunc(mean_t - 4, 8), 0, max_base_allowed),
-                std.math.clamp(@divTrunc(max_t - max_mod * step - 4, 8), 0, max_base_allowed),
-                std.math.clamp(@divTrunc(min_t - min_mod * step - 4, 8), 0, max_base_allowed),
-                max_base_allowed,
-            };
-
-            var best_local_err: u32 = std.math.maxInt(u32);
-            var best_local_base: i32 = -1;
-            var tested: [10]i32 = undefined;
-            var tested_len: usize = 0;
-
-            for (seeds) |b| {
-                var dup = false;
-                for (tested[0..tested_len]) |prev| {
-                    if (prev == b) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (dup) continue;
-                tested[tested_len] = b;
-                tested_len += 1;
-
-                const e = evalErrorOnly(targets_v, zero_mask, has_zero, b, step, table_idx);
-                if (e < best_local_err) {
-                    best_local_err = e;
-                    best_local_base = b;
-                }
-            }
-
-            if (best_local_base >= 0) {
-                if (best_local_err < best_err) {
-                    best_err = best_local_err;
-                    best_base = @intCast(best_local_base);
-                    best_mult = @intCast(mult);
-                    best_table = @intCast(table_idx);
-                    if (best_err == 0) {
-                        computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
-                        return packBlock(best_base, best_mult, best_table, &local_idx);
-                    }
-                }
-
-                // Skip hopeless (table, mult) pairs whose seed error is >4x the best block error.
-                if (best_local_err > best_err *| 4) continue;
-
-                computeIndices(targets_v, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
-                var sum_res: i64 = 0;
-                var unclamped: i64 = 0;
-                for (0..16) |i| {
-                    if (pixels[i] == 0 or pixels[i] == 255) continue;
-                    sum_res += targets_arr[i] - table[local_idx[i]] * step - 4;
-                    unclamped += 1;
-                }
-                const refined = if (unclamped > 0)
-                    std.math.clamp(@as(i32, @intCast(@divTrunc(sum_res, unclamped * 8))), 0, max_base_allowed)
+        // Zigzag outward from ideal_m so best_err drops immediately and tightens exact LB prune
+        var delta: i32 = 0;
+        while (delta <= 4) : (delta += 1) {
+            const cands = if (delta == 0) [_]i32{ ideal_m, -1 } else [_]i32{ ideal_m - delta, ideal_m + delta };
+            for (cands) |mult| {
+                if (mult < m_lo or mult > m_hi) continue;
+                const step: i32 = if (mult == 0) 1 else mult * 8;
+                const max_base_allowed: i32 = if (has_zero)
+                    std.math.clamp(@divFloor(-min_mod * step - 4, 8), 0, 255)
                 else
-                    best_local_base;
-                const probes = [_]i32{
-                    refined,
-                    std.math.clamp(refined - 1, 0, max_base_allowed),
-                    std.math.clamp(refined + 1, 0, max_base_allowed),
-                    std.math.clamp(best_local_base - 1, 0, max_base_allowed),
-                    std.math.clamp(best_local_base + 1, 0, max_base_allowed),
+                    255;
+
+                // Exact mathematical lower-bound pruning (zero quality loss)
+                const pal_span = mod_span * step;
+                if (block_span > pal_span) {
+                    const excess: u64 = @intCast(block_span - pal_span);
+                    const lb = (excess * excess) >> 1;
+                    if (lb >= best_err) continue;
+                }
+                if (has_zero) {
+                    const max_pal = @min(max_base_allowed * 8 + 4 + max_mod * step, 2047);
+                    if (max_t > max_pal) {
+                        const excess: u64 = @intCast(max_t - max_pal);
+                        if (excess * excess >= best_err) continue;
+                    }
+                }
+
+                const span_mid = @divTrunc((min_t - min_mod * step) + (max_t - max_mod * step), 2);
+                const seeds = [_]i32{
+                    std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_base_allowed),
+                    std.math.clamp(@divTrunc(mean_t - 4, 8), 0, max_base_allowed),
+                    std.math.clamp(@divTrunc(max_t - max_mod * step - 4, 8), 0, max_base_allowed),
+                    std.math.clamp(@divTrunc(min_t - min_mod * step - 4, 8), 0, max_base_allowed),
+                    max_base_allowed,
                 };
-                for (probes) |b| {
+
+                var best_local_err: u32 = std.math.maxInt(u32);
+                var best_local_base: i32 = -1;
+                var tested: [10]i32 = undefined;
+                var tested_len: usize = 0;
+
+                for (seeds) |b| {
                     var dup = false;
                     for (tested[0..tested_len]) |prev| {
                         if (prev == b) {
@@ -260,15 +291,69 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                     tested[tested_len] = b;
                     tested_len += 1;
 
-                    const e = evalErrorOnly(targets_v, zero_mask, has_zero, b, step, table_idx);
-                    if (e < best_err) {
-                        best_err = e;
-                        best_base = @intCast(b);
+                    const e = evalError16(targets_s, zero_mask, has_zero, b, step, table_idx);
+                    if (e < best_local_err) {
+                        best_local_err = e;
+                        best_local_base = b;
+                    }
+                }
+
+                if (best_local_base >= 0) {
+                    if (best_local_err < best_err) {
+                        best_err = best_local_err;
+                        best_base = @intCast(best_local_base);
                         best_mult = @intCast(mult);
                         best_table = @intCast(table_idx);
-                        if (best_err == 0) {
+                        if (best_err <= 512) {
                             computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
                             return packBlock(best_base, best_mult, best_table, &local_idx);
+                        }
+                    }
+
+                    // Skip hopeless (table, mult) pairs whose seed error is >4x the best block error.
+                    if (best_local_err > best_err *| 4) continue;
+
+                    computeIndices(targets_v, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
+                    var sum_res: i64 = 0;
+                    var unclamped: i64 = 0;
+                    for (0..16) |i| {
+                        if (pixels[i] == 0 or pixels[i] == 255) continue;
+                        sum_res += targets_arr[i] - table[local_idx[i]] * step - 4;
+                        unclamped += 1;
+                    }
+                    const refined = if (unclamped > 0)
+                        std.math.clamp(@as(i32, @intCast(@divTrunc(sum_res, unclamped * 8))), 0, max_base_allowed)
+                    else
+                        best_local_base;
+                    const probes = [_]i32{
+                        refined,
+                        std.math.clamp(refined - 1, 0, max_base_allowed),
+                        std.math.clamp(refined + 1, 0, max_base_allowed),
+                        std.math.clamp(best_local_base - 1, 0, max_base_allowed),
+                        std.math.clamp(best_local_base + 1, 0, max_base_allowed),
+                    };
+                    for (probes) |b| {
+                        var dup = false;
+                        for (tested[0..tested_len]) |prev| {
+                            if (prev == b) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) continue;
+                        tested[tested_len] = b;
+                        tested_len += 1;
+
+                        const e = evalError16(targets_s, zero_mask, has_zero, b, step, table_idx);
+                        if (e < best_err) {
+                            best_err = e;
+                            best_base = @intCast(b);
+                            best_mult = @intCast(mult);
+                            best_table = @intCast(table_idx);
+                            if (best_err <= 512) {
+                                computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                                return packBlock(best_base, best_mult, best_table, &local_idx);
+                            }
                         }
                     }
                 }
@@ -347,18 +432,20 @@ fn encodeBlockRow(
     }
 }
 
-fn encodeWorker(
+const EncodeImgJob = struct {
     r8: []const u8,
     out: []u8,
     width: usize,
     blocks_x: usize,
     blocks_y: usize,
-    next_row: *std.atomic.Value(usize),
-) void {
+    next_row: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+fn encodeImgWorker(job: *EncodeImgJob) void {
     while (true) {
-        const by = next_row.fetchAdd(1, .monotonic);
-        if (by >= blocks_y) break;
-        encodeBlockRow(r8, out, width, blocks_x, by);
+        const by = job.next_row.fetchAdd(1, .monotonic);
+        if (by >= job.blocks_y) break;
+        encodeBlockRow(job.r8, job.out, job.width, job.blocks_x, by);
     }
 }
 
@@ -372,22 +459,15 @@ pub fn encodeImage(allocator: std.mem.Allocator, r8: []const u8, width: usize, h
     const blocks_y = height / 4;
 
     if (blocks_y >= 16) {
-        const cpu_count = std.Thread.getCpuCount() catch 1;
-        const num_threads = @min(@min(cpu_count, 16), blocks_y);
-        if (num_threads > 1) {
-            var next_row = std.atomic.Value(usize).init(0);
-            var threads: [15]std.Thread = undefined;
-            var spawned: usize = 0;
-            for (1..num_threads) |_| {
-                threads[spawned] = std.Thread.spawn(.{}, encodeWorker, .{
-                    r8, out, width, blocks_x, blocks_y, &next_row,
-                }) catch break;
-                spawned += 1;
-            }
-            encodeWorker(r8, out, width, blocks_x, blocks_y, &next_row);
-            for (threads[0..spawned]) |th| th.join();
-            return out;
-        }
+        var job = EncodeImgJob{
+            .r8 = r8,
+            .out = out,
+            .width = width,
+            .blocks_x = blocks_x,
+            .blocks_y = blocks_y,
+        };
+        pool.dispatch(blocks_y - 1, &job, encodeImgWorker);
+        return out;
     }
 
     for (0..blocks_y) |by| encodeBlockRow(r8, out, width, blocks_x, by);
@@ -428,21 +508,75 @@ pub fn measureQuality(orig_r8: []const u8, decoded_r8: []const u8) QualityStats 
     return .{ .rmse = rmse, .max_err = max_err, .zero_leaks = zero_leaks };
 }
 
+const StreamChunkRes = struct {
+    packed_bytes: std.ArrayList(u8),
+    raw_len: usize = 0,
+    err: ?anyerror = null,
+};
+
+const StreamCompressJob = struct {
+    raw: []const u8,
+    num_chunks: usize,
+    next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    results: []StreamChunkRes,
+};
+
+fn compressChunkWorker(job: *StreamCompressJob) void {
+    const a = std.heap.c_allocator;
+    while (true) {
+        const ci = job.next.fetchAdd(1, .monotonic);
+        if (ci >= job.num_chunks) break;
+        const pos = ci * CHUNK_CAPACITY;
+        const end = @min(job.raw.len, pos + CHUNK_CAPACITY);
+        const chunk = job.raw[pos..end];
+        const res = &job.results[ci];
+        res.raw_len = chunk.len;
+        res.packed_bytes = lz4.compressFast(a, chunk) catch |e| {
+            res.err = e;
+            continue;
+        };
+    }
+}
+
 pub fn compressStream(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var stream = std.ArrayList(u8).init(allocator);
+    if (raw.len == 0) {
+        var stream = std.ArrayList(u8).init(allocator);
+        errdefer stream.deinit();
+        const hash = std.hash.Wyhash.hash(0, stream.items);
+        try stream.writer().writeInt(u64, hash, .little);
+        return stream.toOwnedSlice();
+    }
+
+    const num_chunks = (raw.len + CHUNK_CAPACITY - 1) / CHUNK_CAPACITY;
+    const results = try allocator.alloc(StreamChunkRes, num_chunks);
+    defer allocator.free(results);
+    for (results) |*r| r.* = .{ .packed_bytes = std.ArrayList(u8).init(std.heap.c_allocator) };
+    defer for (results) |*r| r.packed_bytes.deinit();
+
+    var job = StreamCompressJob{
+        .raw = raw,
+        .num_chunks = num_chunks,
+        .results = results,
+    };
+    if (num_chunks > 1) {
+        pool.dispatch(num_chunks - 1, &job, compressChunkWorker);
+    } else {
+        compressChunkWorker(&job);
+    }
+
+    var total_size: usize = 8;
+    for (results) |*r| {
+        if (r.err) |e| return e;
+        total_size += 8 + r.packed_bytes.items.len;
+    }
+
+    var stream = try std.ArrayList(u8).initCapacity(allocator, total_size);
     errdefer stream.deinit();
     const out = stream.writer();
-
-    var pos: usize = 0;
-    while (pos < raw.len) {
-        const end = @min(raw.len, pos + CHUNK_CAPACITY);
-        const chunk = raw[pos..end];
-        var packed_chunk = try lz4.compressDense(allocator, chunk);
-        defer packed_chunk.deinit();
-        try out.writeInt(u32, @intCast(packed_chunk.items.len), .little);
-        try out.writeInt(u32, @intCast(chunk.len), .little);
-        try out.writeAll(packed_chunk.items);
-        pos = end;
+    for (results) |*r| {
+        try out.writeInt(u32, @intCast(r.packed_bytes.items.len), .little);
+        try out.writeInt(u32, @intCast(r.raw_len), .little);
+        try out.writeAll(r.packed_bytes.items);
     }
 
     const hash = std.hash.Wyhash.hash(0, stream.items);
