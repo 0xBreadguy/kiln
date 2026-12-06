@@ -102,6 +102,12 @@ pub const HeadlessDriver = struct {
         const moving = self.app.update(self.app.ctx, dt, self.clock.timeSecs(), self.clock.frame_index);
         self.settled = !moving;
 
+        self.renderCurrent();
+        self.clock.step(1);
+    }
+
+    /// Re-layouts and renders the current frame without advancing simulation or virtual clock.
+    pub fn renderCurrent(self: *HeadlessDriver) void {
         self.layout_ctx.beginLayout();
         self.semantics.reset();
         self.app.layout(self.app.ctx, self.layout_ctx, &self.semantics);
@@ -117,12 +123,11 @@ pub const HeadlessDriver = struct {
             .dpr = self.dpr,
             .clear_color = self.clear_color,
             .time_secs = self.clock.timeSecs(),
-            .dt_secs = dt,
+            .dt_secs = self.clock.dtSecs(),
             .frame_index = self.clock.frame_index,
             .headless = true,
             .semantics = &self.semantics,
         });
-        self.clock.step(1);
     }
 
     pub fn seekFrames(self: *HeadlessDriver, frames: u64) void {
@@ -192,7 +197,7 @@ pub const HeadlessDriver = struct {
         var from_uv: [2]f32 = .{ 0.5, 0.5 };
 
         while (try cur.field(ReqField, &obj)) |f| switch (f) {
-            .op => op = (try cur.text()).view(&op_buf),
+            .op => op = try (try cur.text()).view(&op_buf),
             .png => png_path = try cur.optString(),
             .include_hidden => include_hidden = (try cur.boolean()) orelse false,
             .probe => {
@@ -211,7 +216,7 @@ pub const HeadlessDriver = struct {
                     }
                 }
             },
-            .action => action = (try cur.text()).view(&action_buf),
+            .action => action = try (try cur.text()).view(&action_buf),
             .target => target = try cur.optString(),
             .key => key_name = try cur.optString(),
             .frames => frames = try cur.uint(u64, 1_000_000),
@@ -313,15 +318,21 @@ pub const HeadlessDriver = struct {
             if (width != null and height != null) try self.resize(width.?, height.?, dpr);
             if (time_ms) |ms| self.clock.seekTimeMs(ms);
             self.stepOne();
+            const exported_frame = self.clock.frame_index;
             try self.capturePng(p);
             const render_ms = if (timer) |*t| loop_mod.FrameTelemetry.nsToMs(t.read()) else 0.0;
 
-            if (self.egl.width != prev_w or self.egl.height != prev_h or self.dpr != prev_dpr) {
+            const resized_back = self.egl.width != prev_w or self.egl.height != prev_h or self.dpr != prev_dpr;
+            if (resized_back) {
                 try self.resize(prev_w, prev_h, prev_dpr);
             }
             self.clock.seekFrame(prev_frame);
+            if (resized_back) {
+                // Re-render restored dimensions so FBO and semantic bounds stay valid for subsequent snapshots.
+                self.renderCurrent();
+            }
 
-            try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{self.clock.frame_index});
+            try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{exported_frame});
             try std.json.encodeJsonString(p, .{}, writer);
             try writer.print(",\"render_ms\":{d:.2}}}\n", .{render_ms});
             return;
@@ -380,7 +391,7 @@ pub const HeadlessDriver = struct {
         delta: [2]f32,
         button: u8,
     ) void {
-        self.layout_ctx.setPointerState(x, y, kind == .pointer_down);
+        self.layout_ctx.setPointerState(x, y, kind == .pointer_down or (kind == .pointer_move and button != 0));
         const vp_kind: @TypeOf(@as(@import("../gfx/viewport.zig").ViewportInput, undefined).kind) = switch (kind) {
             .pointer_move => .pointer_move,
             .pointer_down => .pointer_down,
@@ -400,8 +411,10 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn runStdioLoop(self: *HeadlessDriver) !void {
-        const stdin = std.io.getStdIn().reader();
-        const stdout = std.io.getStdOut().writer();
+        var br = std.io.bufferedReader(std.io.getStdIn().reader());
+        var bw = std.io.bufferedWriter(std.io.getStdOut().writer());
+        const stdin = br.reader();
+        const stdout = bw.writer();
         var line_buf = std.ArrayList(u8).init(self.allocator);
         defer line_buf.deinit();
 
@@ -411,6 +424,12 @@ pub const HeadlessDriver = struct {
                 error.EndOfStream => {
                     if (line_buf.items.len == 0) break;
                 },
+                error.StreamTooLong => {
+                    stdin.skipUntilDelimiterOrEof('\n') catch {};
+                    try stdout.writeAll("{\"ok\":false,\"error\":\"line_too_long\"}\n");
+                    try bw.flush();
+                    continue;
+                },
                 else => return err,
             };
             const trimmed = std.mem.trim(u8, line_buf.items, " \t\r\n");
@@ -418,6 +437,7 @@ pub const HeadlessDriver = struct {
             self.handleCommandJson(trimmed, stdout) catch |err| {
                 try stdout.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
             };
+            try bw.flush();
         }
     }
 };

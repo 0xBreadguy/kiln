@@ -67,6 +67,7 @@ pub const ReadbackRing = struct {
     pub fn pushAndPop(self: *ReadbackRing, fbo: gl.GLuint) !?[]const u8 {
         const cur = self.write_idx;
         const prev = (cur + 1) % SLOTS;
+        defer gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
 
         gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
         gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
@@ -83,7 +84,6 @@ pub const ReadbackRing = struct {
             ready = try self.mapAndFlip(prev);
             self.pending[prev] = false;
         }
-        gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
         return ready;
     }
 

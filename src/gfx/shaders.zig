@@ -514,8 +514,9 @@ pub const ProgramCache = struct {
         const encoded = encodeCachedBinary(self.allocator, bin_fmt, bin_buf[0..@intCast(actual_len)]) catch return;
         defer self.allocator.free(encoded);
 
-        var tmp_buf: [620]u8 = undefined;
-        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return;
+        var tmp_buf: [640]u8 = undefined;
+        const tid = std.Thread.getCurrentId();
+        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.tmp", .{ path, tid, std.time.nanoTimestamp() }) catch return;
         const tmp_file = std.fs.createFileAbsolute(tmp_path, .{ .truncate = true }) catch return;
         const wrote = tmp_file.writeAll(encoded);
         tmp_file.close();

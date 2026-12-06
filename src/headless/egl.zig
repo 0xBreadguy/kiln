@@ -137,6 +137,9 @@ pub const EglHeadless = struct {
                 egl.EGL_NONE,
             };
             const surface = egl.eglCreatePbufferSurface(display, config, &pbuf_attribs);
+            errdefer if (surface != egl.EGL_NO_SURFACE) {
+                _ = egl.eglDestroySurface(display, surface);
+            };
 
             const ctx_attribs = [_]egl.EGLint{
                 egl.EGL_CONTEXT_CLIENT_VERSION, 3,
@@ -144,15 +147,14 @@ pub const EglHeadless = struct {
             };
             const context = egl.eglCreateContext(display, config, egl.EGL_NO_CONTEXT, &ctx_attribs);
             if (context == egl.EGL_NO_CONTEXT) {
-                if (surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(display, surface);
                 return error.EglCreateContextFailed;
             }
             errdefer _ = egl.eglDestroyContext(display, context);
 
             if (egl.eglMakeCurrent(display, surface, surface, context) == egl.EGL_FALSE) {
-                if (surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(display, surface);
                 return error.EglMakeCurrentFailed;
             }
+            errdefer _ = egl.eglMakeCurrent(display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
 
             var self = EglHeadless{
                 .platform = .{

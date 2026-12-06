@@ -44,12 +44,17 @@ pub const VirtualClock = struct {
     }
 
     pub fn seekTimeMs(self: *VirtualClock, time_ms: f64) void {
-        if (time_ms <= 0.0) {
+        if (!std.math.isFinite(time_ms) or time_ms <= 0.0) {
             self.frame_index = 0;
             return;
         }
-        const exact = (time_ms / 1000.0) * @as(f64, @floatFromInt(self.fps_num)) / @as(f64, @floatFromInt(self.fps_den));
-        self.frame_index = @intFromFloat(@round(exact));
+        const exact = @round((time_ms / 1000.0) * @as(f64, @floatFromInt(self.fps_num)) / @as(f64, @floatFromInt(self.fps_den)));
+        if (!std.math.isFinite(exact) or exact <= 0.0) {
+            self.frame_index = 0;
+            return;
+        }
+        const max_safe: f64 = 1.0e15; // well below u64 max and timeNs u128 overflow
+        self.frame_index = @intFromFloat(@min(exact, max_safe));
     }
 
     pub fn frameRng(self: VirtualClock) std.Random.DefaultPrng {
@@ -69,4 +74,12 @@ test "VirtualClock rational stepping has zero drift at 60fps and 23.976fps" {
 
     c60.seekTimeMs(2500.0);
     try std.testing.expectEqual(@as(u64, 150), c60.frame_index);
+
+    // Non-finite and huge seek inputs clamp safely without UB
+    c60.seekTimeMs(std.math.nan(f64));
+    try std.testing.expectEqual(@as(u64, 0), c60.frame_index);
+    c60.seekTimeMs(std.math.inf(f64));
+    try std.testing.expectEqual(@as(u64, 0), c60.frame_index);
+    c60.seekTimeMs(1.0e300);
+    try std.testing.expect(c60.frame_index > 0);
 }

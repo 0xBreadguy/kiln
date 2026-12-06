@@ -2,7 +2,7 @@
 //! strings; decode escaped strings into their final destination on demand.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-pub const Error = Allocator.Error || error{ SyntaxError, UnexpectedEndOfInput, DuplicateField };
+pub const Error = Allocator.Error || error{ SyntaxError, UnexpectedEndOfInput, DuplicateField, StringTooLong };
 
 pub fn floatToIntClamped(comptime T: type, f: f64) ?T {
     if (!std.math.isFinite(f)) return null;
@@ -36,9 +36,10 @@ pub const String = struct {
         @memcpy(dst, src);
     }
 
-    /// Buffer must fit the decoded string when it contains escapes.
-    pub fn view(self: String, buf: []u8) []const u8 {
+    /// Decodes escaped strings into `buf`, returning `error.StringTooLong` if `self.len > buf.len`.
+    pub fn view(self: String, buf: []u8) error{StringTooLong}![]const u8 {
         if (self.raw.len == self.len) return self.raw;
+        if (self.len > buf.len) return error.StringTooLong;
         const out = buf[0..self.len];
         self.decode(out);
         return out;
@@ -331,7 +332,7 @@ pub const Cursor = struct {
             try self.colon();
             if (s.raw.len != s.len and s.len <= map.max_len) {
                 var buf: [map.max_len]u8 = undefined;
-                if (map.keys.get(s.view(&buf))) |which| {
+                if (map.keys.get(try s.view(&buf))) |which| {
                     try mark(obj, which);
                     return which;
                 }
@@ -660,7 +661,7 @@ test "json_cursor parses schema fields, skips unknown nested objects, decodes su
     var flag = false;
 
     while (try cur.field(Field, &obj)) |f| switch (f) {
-        .op => op_str = (try cur.text()).view(&op_buf),
+        .op => op_str = try (try cur.text()).view(&op_buf),
         .label => label_owned = try cur.optString(),
         .value => val = (try cur.real32()) orelse 0,
         .count => count = (try cur.uint(u32, 1000)) orelse 0,
@@ -682,4 +683,13 @@ test "json_cursor parses schema fields, skips unknown nested objects, decodes su
     try std.testing.expectEqual(@as(?Field, .op), try dup.field(Field, &dobj));
     _ = try dup.text();
     try std.testing.expectError(error.DuplicateField, dup.field(Field, &dobj));
+
+    // Oversized escaped string returns StringTooLong instead of overflowing stack buffer
+    var long_cur = Cursor{ .a = std.testing.allocator, .rest = "{\"op\":\"\\u0041ABCDEFGHIJKLMNOPQRSTUVWXYZ\"}" };
+    try std.testing.expect(try long_cur.begin('{'));
+    var lobj = Object{};
+    defer lobj.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?Field, .op), try long_cur.field(Field, &lobj));
+    var tiny_buf: [8]u8 = undefined;
+    try std.testing.expectError(error.StringTooLong, (try long_cur.text()).view(&tiny_buf));
 }
