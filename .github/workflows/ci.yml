@@ -5,9 +5,13 @@ on:
     branches: [master, main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux:
-    name: Linux (x86_64, Mesa EGL + SDL3)
+    name: Linux (x86_64, Mesa EGL)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,10 +21,10 @@ jobs:
         with:
           version: 0.14.1
 
-      - name: Install Mesa EGL / GLES3 and SDL3 deps
+      - name: Install Mesa EGL / GLES3 deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-utils
+          sudo apt-get install -y --no-install-recommends libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
 
       - name: Unit tests & KLA1 atlas bake (Debug)
         run: zig build test
@@ -44,7 +48,7 @@ jobs:
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
-        run: zig build bench
+        run: zig build -Doptimize=ReleaseFast bench
 
   wasm-core:
     name: kiln-core (wasm32-freestanding, mvp + simd128, no libc)
@@ -56,6 +60,7 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.14.1
+          use-cache: false
 
       - name: Build kiln-core wasm smoke (mvp + generic+simd128)
         run: zig build smoke-core
@@ -78,20 +83,8 @@ jobs:
           ' zig-out/wasm/kiln_core_smoke_mvp.wasm zig-out/wasm/kiln_core_smoke_simd128.wasm
 
   android:
-    name: Android NDK (${{ matrix.target }})
+    name: Android NDK (aarch64 + armv7a, API 28)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-linux-android.28
-            cpu: baseline
-            clang_target: aarch64-linux-android28
-            arm32: "0"
-          - target: arm-linux-androideabi.28
-            cpu: baseline+v7a
-            clang_target: armv7a-linux-androideabi28
-            arm32: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -100,47 +93,53 @@ jobs:
         with:
           version: 0.14.1
 
-      - name: Build smoke-android static library
-        run: |
-          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
-          zig build smoke-android -Dtarget=${{ matrix.target }} -Dcpu=${{ matrix.cpu }} -Dandroid_ndk="$ndk"
-
-      - name: Link with NDK clang (-shared -z defs) and inspect TLS / float ABI
-        env:
-          CLANG_TARGET: ${{ matrix.clang_target }}
-          ARM32: ${{ matrix.arm32 }}
+      - name: Build, link (-shared -z defs), and inspect TLS / float ABI (aarch64 + armv7a)
         run: |
           set -euo pipefail
           ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
           tc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          lib="$(realpath zig-out/lib/libkiln_android_smoke.a)"
-          so="$PWD/zig-out/libkiln_android_smoke.so"
-          "$tc/clang" --target="$CLANG_TARGET" -shared -Wl,-z,defs -o "$so" \
-            -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm
 
-          dyn=$("$tc/llvm-nm" -D --defined-only "$so")
-          grep -q ' T kiln_android_smoke_probe$' <<<"$dyn" || { echo "::error::kiln_android_smoke_probe not exported"; exit 1; }
-          all=$("$tc/llvm-nm" "$so")
-          grep -qE '__emutls_v\.Clay__currentContext|__emutls_get_address' <<<"$all" || { echo "::error::Clay__currentContext is not emulated TLS"; exit 1; }
+          check_abi() {
+            local target="$1" cpu="$2" clang_target="$3" arm32="$4"
+            echo "::group::Android $target ($cpu)"
+            zig build smoke-android -Dtarget="$target" -Dcpu="$cpu" -Dandroid_ndk="$ndk"
 
-          objs="$(mktemp -d)"
-          (cd "$objs" && "$tc/llvm-ar" x "$lib")
-          clay_obj="$(find "$objs" -name '*clay_impl*.o' -print -quit)"
-          [ -n "$clay_obj" ] || { echo "::error::clay_impl object missing from archive"; ls "$objs"; exit 1; }
-          # Capture tool output first: `tool | grep -q` under pipefail can SIGPIPE and hide a hit.
-          clay_sections=$("$tc/llvm-readelf" -SW "$clay_obj")
-          if grep -qE '\.t(data|bss)' <<<"$clay_sections"; then echo "::error::native TLS section in Clay object"; exit 1; fi
-          # bionic < API 29 refuses to load a shared object with a PT_TLS segment.
-          so_segments=$("$tc/llvm-readelf" -lW "$so")
-          if grep -q ' TLS ' <<<"$so_segments"; then echo "::error::PT_TLS segment in shared object"; exit 1; fi
-          if [ "$ARM32" = 1 ]; then
-            clay_undef=$("$tc/llvm-nm" -u "$clay_obj")
-            if grep -qE '__aeabi_f(add|sub|mul|div|cmp)' <<<"$clay_undef"; then
-              echo "::error::Clay object uses soft-float __aeabi_f* libcalls"; exit 1
+            local lib so
+            lib="$(realpath zig-out/lib/libkiln_android_smoke.a)"
+            so="$PWD/zig-out/libkiln_android_smoke_${clang_target}.so"
+            "$tc/clang" --target="$clang_target" -shared -Wl,-z,defs -o "$so" \
+              -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm
+
+            local dyn all objs clay_obj clay_sections so_segments clay_undef
+            dyn=$("$tc/llvm-nm" -D --defined-only "$so")
+            grep -q ' T kiln_android_smoke_probe$' <<<"$dyn" || { echo "::error::$target: kiln_android_smoke_probe not exported"; exit 1; }
+            all=$("$tc/llvm-nm" "$so")
+            grep -qE '__emutls_v\.Clay__currentContext|__emutls_get_address' <<<"$all" || { echo "::error::$target: Clay__currentContext is not emulated TLS"; exit 1; }
+
+            objs="$(mktemp -d)"
+            (cd "$objs" && "$tc/llvm-ar" x "$lib")
+            clay_obj="$(find "$objs" -name '*clay_impl*.o' -print -quit)"
+            [ -n "$clay_obj" ] || { echo "::error::$target: clay_impl object missing from archive"; ls "$objs"; exit 1; }
+            # Capture tool output first: `tool | grep -q` under pipefail can SIGPIPE and hide a hit.
+            clay_sections=$("$tc/llvm-readelf" -SW "$clay_obj")
+            if grep -qE '\.t(data|bss)' <<<"$clay_sections"; then echo "::error::$target: native TLS section in Clay object"; exit 1; fi
+            # bionic < API 29 refuses to load a shared object with a PT_TLS segment.
+            so_segments=$("$tc/llvm-readelf" -lW "$so")
+            if grep -q ' TLS ' <<<"$so_segments"; then echo "::error::$target: PT_TLS segment in shared object"; exit 1; fi
+            if [ "$arm32" = 1 ]; then
+              clay_undef=$("$tc/llvm-nm" -u "$clay_obj")
+              if grep -qE '__aeabi_f(add|sub|mul|div|cmp)' <<<"$clay_undef"; then
+                echo "::error::$target: Clay object uses soft-float __aeabi_f* libcalls"; exit 1
+              fi
             fi
-          fi
-          echo "OK: $so"
-          "$tc/llvm-readelf" -h "$so"
+            rm -rf "$objs"
+            echo "OK: $so"
+            "$tc/llvm-readelf" -h "$so"
+            echo "::endgroup::"
+          }
+
+          check_abi aarch64-linux-android.28 baseline aarch64-linux-android28 0
+          check_abi arm-linux-androideabi.28 baseline+v7a armv7a-linux-androideabi28 1
 
   macos:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
@@ -154,6 +153,9 @@ jobs:
           version: 0.14.1
 
       - name: Install SDL3 via Homebrew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install sdl3
 
       - name: Unit tests & KLA1 atlas bake (Debug)
@@ -162,14 +164,11 @@ jobs:
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
 
-      - name: Headless CGL GPU verification (Debug)
+      - name: Headless CGL GPU verification (Debug, SDL3-free)
         run: zig build test-headless
 
-      - name: Headless CGL GPU verification (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast test-headless
-
-      - name: Build interactive SDL3 demo (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast build-demo
+      - name: Headless CGL GPU verification + SDL3 demo link (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast demo -- --verify-headless
 
       - name: Auto-Research benchmark & correctness gates (ReleaseFast, CGL)
-        run: zig build bench
+        run: zig build -Doptimize=ReleaseFast bench

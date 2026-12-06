@@ -416,68 +416,93 @@ const DemoApp = struct {
 fn verifyHeadless(allocator: std.mem.Allocator) !void {
     try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
     var app = DemoApp{};
-    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
-        .width = 1280,
-        .height = 720,
-        .dpr = 1.0,
-    }, DEMO_ATLAS, app.callbacks());
-    defer driver.deinit();
+    var gl_major: c_int = 0;
+    var gl_minor: c_int = 0;
+    var ext_color_buffer_float = false;
+    var has_r11_eac = false;
 
-    var resp = std.ArrayList(u8).init(allocator);
-    defer resp.deinit();
+    {
+        // Start at 640x480 for the ~35-frame spring settle (~5.3x fewer HDR+bloom pixels on software GL),
+        // then exercise `{"op":"resize"}` up to 1280x720 before 720p snapshot, 4K export, and banding checks.
+        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+            .width = 640,
+            .height = 480,
+            .dpr = 1.0,
+        }, DEMO_ATLAS, app.callbacks());
+        defer driver.deinit();
 
-    // 1. Initial snapshot + 1080p/720p PNG capture + semantic tree check
-    try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[790,360],[60,60]]}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.SnapshotFailed;
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
-    if (std.mem.indexOf(u8, resp.items, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
-    const center_px = driver.probePixel(790, 360);
-    if (center_px[0] < 80) return error.ViewportBeaconNotRendered;
+        var resp = std.ArrayList(u8).init(allocator);
+        defer resp.deinit();
 
-    // 2. Semantic click on viewport at [0.75, 0.25] -> normalized UV click-to-focus + spring settle
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.75,0.25]}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ViewportClickFailed;
+        // 1. Semantic click on viewport at [0.75, 0.25] -> normalized UV click-to-focus + spring settle
+        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.75,0.25]}", resp.writer());
+        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ViewportClickFailed;
 
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":180}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"settled\":true") == null) return error.DidNotSettle;
-    if (@abs(app.stage.focus_x.value - 0.75) > 0.01 or @abs(app.stage.focus_y.value - 0.25) > 0.01) return error.FocusUvMismatch;
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"seek\",\"settle\":true,\"max_frames\":180}", resp.writer());
+        if (std.mem.indexOf(u8, resp.items, "\"settled\":true") == null) return error.DidNotSettle;
+        if (@abs(app.stage.focus_x.value - 0.75) > 0.01 or @abs(app.stage.focus_y.value - 0.25) > 0.01) return error.FocusUvMismatch;
 
-    // 3. Semantic click on sidebar toggle button
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"controls.boost\"}", resp.writer());
-    if (!app.boost_on) return error.ToggleClickDidNotFire;
+        // 2. Semantic click on sidebar toggle button
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"controls.boost\"}", resp.writer());
+        if (!app.boost_on) return error.ToggleClickDidNotFire;
 
-    // 4. Deterministic 4K export_frame (3840x2160) without disturbing interactive size
-    resp.clearRetainingCapacity();
-    try driver.handleCommandJson("{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"zig-out/verify_4k.png\"}", resp.writer());
-    if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.Export4kFailed;
-    if (driver.egl.width != 1280 or driver.egl.height != 720) return error.Export4kDidNotRestoreSize;
+        // 3. Resize to 1280x720 (exercises `resize` op + FBO reallocation + semantic layout refresh)
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"resize\",\"width\":1280,\"height\":720,\"dpr\":1.0}", resp.writer());
+        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.ResizeFailed;
+        if (driver.egl.width != 1280 or driver.egl.height != 720) return error.ResizeDidNotApply;
 
-    // 5. Async PBO ReadbackRing (3 pipelined frames)
-    var ring = try kiln.headless.readback.ReadbackRing.init(allocator, driver.egl.width, driver.egl.height, .rgba8);
-    defer ring.deinit();
-    var received_frames: usize = 0;
-    for (0..3) |_| {
-        driver.stepOne();
-        if (try ring.pushAndPop(driver.egl.fbo)) |buf| {
-            if (buf.len != @as(usize, @intCast(driver.egl.width * driver.egl.height * 4))) return error.PboSizeMismatch;
-            received_frames += 1;
+        // 4. 720p snapshot + PNG capture + semantic tree check + beacon pixel probe at settled focus target
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[60,60]]}", resp.writer());
+        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.SnapshotFailed;
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
+        if (std.mem.indexOf(u8, resp.items, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
+        const target_node = driver.semantics.find("stage.focus_target") orelse return error.Missing3DSemanticNode;
+        const bx: i32 = @intFromFloat(target_node.bounds.x + target_node.bounds.w * 0.5);
+        const by: i32 = @intFromFloat(target_node.bounds.y + target_node.bounds.h * 0.5);
+        const beacon_px = driver.probePixel(bx, by);
+        if (beacon_px[0] < 80) return error.ViewportBeaconNotRendered;
+
+        // 5. Deterministic 4K export_frame (3840x2160) without disturbing interactive size
+        resp.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"zig-out/verify_4k.png\"}", resp.writer());
+        if (std.mem.indexOf(u8, resp.items, "\"ok\":true") == null) return error.Export4kFailed;
+        if (driver.egl.width != 1280 or driver.egl.height != 720) return error.Export4kDidNotRestoreSize;
+
+        // 6. Async PBO ReadbackRing (3 pipelined frames)
+        var ring = try kiln.headless.readback.ReadbackRing.init(allocator, driver.egl.width, driver.egl.height, .rgba8);
+        defer ring.deinit();
+        var received_frames: usize = 0;
+        for (0..3) |_| {
+            driver.stepOne();
+            if (try ring.pushAndPop(driver.egl.fbo)) |buf| {
+                if (buf.len != @as(usize, @intCast(driver.egl.width * driver.egl.height * 4))) return error.PboSizeMismatch;
+                received_frames += 1;
+            }
         }
-    }
-    if (try ring.flushLast()) |_| received_frames += 1;
-    if (received_frames != 3) return error.PboFrameCountMismatch;
+        if (try ring.flushLast()) |_| received_frames += 1;
+        if (received_frames != 3) return error.PboFrameCountMismatch;
 
-    try @import("gpu_checks_tex_banding.zig").verifyTextureSubRectAndBanding(allocator, driver.renderer);
+        try @import("gpu_checks_tex_banding.zig").verifyTextureSubRectAndBanding(allocator, driver.renderer);
+
+        gl_major = driver.renderer.caps.gl_major;
+        gl_minor = driver.renderer.caps.gl_minor;
+        ext_color_buffer_float = driver.renderer.caps.ext_color_buffer_float;
+        has_r11_eac = driver.renderer.caps.has_r11_eac;
+    }
+
+    if (!app.stage.teardown_called) return error.ViewportTeardownNotCalled;
 
     std.debug.print(
-        "[kiln-verify] PASS: GLES {d}.{d} (RGBA16F={}, R11_EAC={}), prepares={d}, clicks={d}, 4K export + 3-frame PBO ring OK\n",
+        "[kiln-verify] PASS: GLES {d}.{d} (RGBA16F={}, R11_EAC={}), prepares={d}, clicks={d}, resize + 4K export + 3-frame PBO ring + teardown OK\n",
         .{
-            driver.renderer.caps.gl_major,
-            driver.renderer.caps.gl_minor,
-            driver.renderer.caps.ext_color_buffer_float,
-            driver.renderer.caps.has_r11_eac,
+            gl_major,
+            gl_minor,
+            ext_color_buffer_float,
+            has_r11_eac,
             app.stage.prepare_calls,
             app.stage.clicks,
         },

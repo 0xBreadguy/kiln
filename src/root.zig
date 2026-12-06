@@ -48,9 +48,9 @@ pub const loop = core.loop;
 pub const pool = @import("pool.zig");
 
 /// Number of `test` declarations `zig build test` must collect from this (native) module.
-/// Together with `core.min_test_count` and the 2 baked-atlas tests this keeps the host
-/// suite at >= 30 tests (the v0.3.1 count) after the `kiln-core` split.
-const min_test_count: usize = 22;
+/// Together with `core.min_test_count` (12) and the 3 baked-atlas tests this keeps the host
+/// suite pinned at >= 40 tests across native, core, and atlas artifacts.
+const min_test_count: usize = 25;
 
 test {
     // Core-owned tests run in the dedicated `kiln-core` test artifact (`src/core.zig`).
@@ -63,6 +63,7 @@ test {
     _ = gfx.textures;
     _ = gfx.viewport;
     _ = headless.png;
+    _ = headless.readback;
     _ = headless.driver;
     _ = pool;
 }
@@ -84,5 +85,4 @@ test "kiln re-exports kiln-core declarations with identical types" {
 test "kiln host suite collects its native unit tests" {
     const builtin = @import("builtin");
     try std.testing.expect(builtin.test_functions.len >= min_test_count);
-    try std.testing.expect(min_test_count + 12 + 2 >= 30);
 }
