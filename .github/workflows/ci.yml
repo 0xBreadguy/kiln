@@ -3,11 +3,18 @@ name: CI
 on:
   push:
     branches: [master, main]
+    paths-ignore: ['**/*.md', 'LICENSE']
   pull_request:
+    paths-ignore: ['**/*.md', 'LICENSE']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linux:
-    name: Linux (x86_64, Mesa EGL + SDL3)
+    name: Linux (x86_64, Mesa EGL)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,25 +27,20 @@ jobs:
       - name: Install Mesa EGL / GLES3 and SDL3 deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri mesa-utils
+          sudo apt-get install -y libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
 
-      - name: Unit tests & KLA1 atlas bake (Debug)
-        run: zig build test
-
-      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast test
-
-      - name: Headless EGL GPU verification (Debug, Mesa llvmpipe)
+      # One `zig build` per optimize mode so unit + headless binaries build in parallel.
+      - name: Unit tests, KLA1 atlas bake & headless EGL GPU verification (Debug, Mesa llvmpipe)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
-        run: zig build test-headless
+        run: zig build test test-headless
 
-      - name: Headless EGL GPU verification (ReleaseFast, Mesa llvmpipe)
+      - name: Unit tests, KLA1 atlas bake & headless EGL GPU verification (ReleaseFast, Mesa llvmpipe)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
-        run: zig build -Doptimize=ReleaseFast test-headless
+        run: zig build -Doptimize=ReleaseFast test test-headless
 
       - name: Auto-Research benchmark & correctness gates (ReleaseFast, Mesa llvmpipe)
         env:
@@ -99,6 +101,8 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.14.1
+          # Matrix legs need distinct keys or they collide on cache save
+          cache-key: ${{ matrix.target }}
 
       - name: Build smoke-android static library
         run: |
@@ -156,20 +160,17 @@ jobs:
       - name: Install SDL3 via Homebrew
         run: brew install sdl3
 
-      - name: Unit tests & KLA1 atlas bake (Debug)
-        run: zig build test
+      - name: Unit tests, KLA1 atlas bake & headless CGL GPU verification (Debug)
+        run: zig build test test-headless
 
-      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast test
-
-      - name: Headless CGL GPU verification (Debug)
-        run: zig build test-headless
-
-      - name: Headless CGL GPU verification (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast test-headless
+      - name: Unit tests, KLA1 atlas bake & headless CGL GPU verification (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test test-headless
 
       - name: Build interactive SDL3 demo (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast build-demo
 
+      # ~2-3.5 min and the macOS critical path: run on master pushes and manual
+      # dispatch only. Linux bench still gates every PR.
       - name: Auto-Research benchmark & correctness gates (ReleaseFast, CGL)
+        if: github.event_name != 'pull_request'
         run: zig build bench
