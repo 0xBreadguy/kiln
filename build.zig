@@ -25,7 +25,7 @@ pub const BakeAtlasOptions = struct {
     fonts: []const FontBakeEntry,
 };
 
-/// Build helper for Kiln consumers (Dolly, Velvet, etc.): runs `kiln-bake-atlas` on the host
+/// Build helper for Kiln consumers: runs `kiln-bake-atlas` on the host
 /// and returns a `LazyPath` to the pre-baked `KLA1` (EAC R11 + LZ4) atlas binary.
 pub fn addBakeAtlasStep(
     b: *std.Build,
@@ -184,7 +184,7 @@ pub fn build(b: *std.Build) void {
     const brand = b.path("assets/fonts/PlusJakartaSans-Regular.ttf");
     const mono = b.path("assets/fonts/JetBrainsMono-Medium.ttf");
     const subset_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
-        .{ .path = brand, .sizes = "36", .subset = "velt?" },
+        .{ .path = brand, .sizes = "36", .subset = "kiln?" },
         .{ .path = mono, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },
     } });
     const full_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
@@ -257,7 +257,7 @@ pub fn build(b: *std.Build) void {
     demo_step.dependOn(&run_demo.step);
 
     // -------------------------------------------------------------------------
-    // 6. `zig build bench` — ReleaseFast Auto-Research Benchmark & Correctness Harness
+    // 6. `zig build bench` — ReleaseFast Benchmark & Correctness Harness
     // -------------------------------------------------------------------------
     const kiln_bench_mod = if (optimize == .ReleaseFast) kiln_mod else blk: {
         const m = b.createModule(.{
@@ -284,7 +284,7 @@ pub fn build(b: *std.Build) void {
 
     const run_bench = b.addRunArtifact(bench_exe);
     if (b.args) |args| run_bench.addArgs(args);
-    const bench_step = b.step("bench", "Run ReleaseFast Auto-Research benchmark & correctness suite");
+    const bench_step = b.step("bench", "Run ReleaseFast benchmark & correctness suite");
     bench_step.dependOn(&run_bench.step);
 
     // -------------------------------------------------------------------------
@@ -395,7 +395,7 @@ fn addClayCSource(
     android_api: ?u32,
 ) void {
     var flags = std.ArrayList([]const u8).init(b.allocator);
-    // Mandatory Velvet/Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
+    // Mandatory Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
     // C11 enables `_Thread_local` Clay__currentContext for cross-thread LayoutContext safety.
     flags.appendSlice(&.{ "-std=c11", opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" }) catch @panic("OOM");
     if (mod_target.result.abi.isAndroid()) {

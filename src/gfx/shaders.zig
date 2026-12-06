@@ -1,5 +1,5 @@
 //! GLES 3.0 / Desktop OpenGL 4.1 Core shader infrastructure and `glProgramBinary` disk cache.
-//! Shared by Kiln's built-in 2D/SDF/text passes and consumer custom GPU viewports (e.g. Dolly).
+//! Shared by Kiln's built-in 2D/SDF/text passes and consumer custom GPU viewports.
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;

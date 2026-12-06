@@ -9,53 +9,75 @@
 # Kiln
 
 [![CI](https://github.com/0xBreadguy/kiln/actions/workflows/ci.yml/badge.svg)](https://github.com/0xBreadguy/kiln/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/0xBreadguy/kiln?style=flat-square)](https://github.com/0xBreadguy/kiln/releases)
 ![Zig 0.14.1](https://img.shields.io/badge/zig-0.14.1-f7a41d?style=flat-square)
 ![GLES 3.x / OpenGL 4.1](https://img.shields.io/badge/gpu-GLES3%20%2F%20GL4.1-3b82f6?style=flat-square)
-![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-Kiln is a standalone **Zig + Clay v0.14 + instanced GLES3/OpenGL micro-engine** extracted from the native GPU UI stack we built for Velvet and co-designed alongside Dolly.
+Kiln is a standalone **Zig 0.14.1 + Clay v0.14 + instanced GLES3/OpenGL UI micro-engine**.
 
-It's built for apps that want native 60 fps UI, tiny binaries, and deterministic headless verification without hauling in Chromium, Flutter, or an editor runtime.
+It's built for apps that want native 60 fps UI, tiny binaries, and deterministic headless verification without pulling in Chromium, Flutter, or a heavy editor runtime.
 
 ## What's inside
 
-- **Clay v0.14 layout (`kiln.layout`):** Patched Clay with `-DCLAY_DISABLE_SIMD`, 64 scroll containers, blank-line OOB guard, balanced scissor stacks, ABI-safe flat `MeasureText` trampoline, EGL-safe global context detach, per-frame scratch arena, comptime `format.zig`, and tagged-union `CustomElement` payloads. On Android targets (`target.result.abi.isAndroid()`), `build.zig` automatically emits `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default 28, overridable via `-Dandroid_api_level`), and `-mfloat-abi=softfp` on `arm-linux-androideabi`.
-- **Unified instanced GPU renderer (`kiln.gfx`):** Triple-buffered frame VBO ring with `glBindVertexBuffer` rebasing (and GLES 3.0 / macOS GL 4.1 fallback), 4-lane overlap-aware batching (`rects → images → custom pass → text`), built-in `CLAY_RENDER_COMMAND_TYPE_IMAGE` + 8-texture-unit instanced image batching, batchable `CustomPass` (`emit` + `draw`) with public paint-ordered `queueText`/`queueSdfRect`/`queueImage`/`queuePassInstance`, `glProgramBinary` disk cache (`KSH1`) with shared quad vertex shader and exported `SD_ROUNDED_BOX_GLSL` / `DITHER_GLSL` helpers, VRAM-byte + slot-capped LRU `TextureCache` with `glTexStorage2D` mip chains and zero-copy `uploadRgbaSubRect` cropping, and zero `glGetError()` calls in steady-state upload loops. Gate retained replays (`replayStable` / `replayPatched`) on `renderer.retainedFrameValid()`; `invalidateGlState()` requires a current GL context.
-- **Two-phase custom multi-pass GPU viewports (`kiln.gfx.viewport`):** Run offscreen `GL_RGBA16F` HDR, DoF, bloom, or 3D passes in `prepare()` before Kiln clears `main_fbo`, then composite via rounded-corner texture handoff or paint-order `direct_draw` with guaranteed GL state isolation, shared `ProgramCache`, `GlCaps`, normalized UV `ViewportInput`, `describe()` semantic projection, and explicit `teardown()`.
-- **Manifest-driven `KLA1` font pipeline (`kiln.text`, `tools/bake_atlas.zig`):** Build-time host baker outputting LZ4-compressed metrics/kerning + `GL_COMPRESSED_R11_EAC` 4x4 glyph blocks (zero-leak constrained, per-font `--subset` and per-size `--subset-sizes` glyph subsetting via `FontBakeEntry`, immediate post-upload CPU buffer free with on-demand re-inflate, automatic `GL_R8` decode fallback on desktop GL 4.1), linear-time `wrapWords`, `fitText`, and signed quarter-pixel tracking encoded in Clay's `fontId`.
-- **Libc-free pure-Zig core (`kiln-core` / `kiln.core`):** Freestanding-safe module exporting `json.{cursor,scan}`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, and the pure `text.eac_r11` codec (verified zero-import on `wasm32-freestanding` for both `mvp` and `generic+simd128`).
-- **Headless EGL/CGL + semantic agent harness (`kiln.headless`):** Surfaceless Mesa/pbuffer EGL on Linux and headless `OpenGL.framework` CGL on macOS up to 4K (`3840x2160`, zero window server or SDL3 required), exact rational virtual clock (`fps_num / fps_den`), async PBO `ReadbackRing` (RGBA8 / RGBA16 from half-float), pixel-exact PNG capture, and an NDJSON `snapshot / act / seek / resize / export_frame` contract that closes the `<canvas>`/GL observability gap.
-- **Desktop window host (`kiln.host.sdl3`):** Thin SDL3 shim giving native Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + GL 4.1 Core on macOS behind a swappable host interface.
+| Module | What it does |
+| --- | --- |
+| `kiln.layout` | Patched Clay v0.14 wrapper (`-DCLAY_DISABLE_SIMD`, 64 scroll containers, balanced scissors, ABI-safe flat text-measure trampoline), per-frame scratch arena, tagged-union `CustomElement` payloads, and a post-layout `SemanticTree`. |
+| `kiln.gfx` | Unified instanced GLES3 / OpenGL 4.1 renderer with a triple-buffered frame VBO ring, 4-lane overlap-aware batching (`rects → images → custom pass → text`), 8-texture-unit image batching, `glProgramBinary` disk cache (`KSH1`), and LRU `TextureCache`. |
+| `kiln.gfx.viewport` | Two-phase custom multi-pass GPU viewports: run offscreen `GL_RGBA16F` / HDR / 3D passes in `prepare()`, then composite in Clay paint order via rounded-corner texture handoff or `direct_draw` with hard GL state isolation and normalized UV input. |
+| `kiln.gfx.pass` | Batchable consumer `CustomPass` (`emit` + `draw`) with paint-ordered `queueSdfRect`, `queueImage`, `queueText`, and `queuePassInstance` so custom instanced materials share Kiln's frame VBO without per-element draw calls. |
+| `kiln.text` | Manifest-driven `KLA1` pre-baked font atlas (LZ4 metrics/kerning + `GL_COMPRESSED_R11_EAC` blocks with automatic `GL_R8` fallback), linear-time `wrapWords` / `fitText`, and quarter-pixel tracking in Clay's `fontId`. |
+| `kiln-core` | Freestanding, libc-free pure-Zig subset (`json.{cursor,scan}`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, `text.eac_r11`) that builds with zero imports on `wasm32-freestanding`. |
+| `kiln.headless` | Surfaceless EGL (Linux) and headless CGL (macOS) offscreen host up to 4K+, exact rational `VirtualClock`, async PBO `ReadbackRing`, pure-Zig parallel PNG encoder, and an NDJSON `snapshot / act / seek / resize / export_frame` driver. |
+| `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with 4 Hz idle event pacing. |
+
+A few highlights worth calling out:
+
+- **Planar GPU readback (`P010` / `NV12`):** `ReadbackRing` packs 10-bit `p010` and 8-bit `nv12` BT.709 frames directly on the GPU (alongside `rgba8` and `rgba16_from_half_float`) for zero-copy PBO streaming into encoders like `ffmpeg`.
+- **Incremental `PngStreamEncoder`:** Stateful parallel PNG encoder that compares 16-row bands against the previous frame and reuses cached deflate chunks and CRCs for unchanged rows.
+- **Zero-copy texture sub-rect uploads:** `TextureCache.uploadRgbaSubRect` crops directly from a packed RGBA buffer via `GL_UNPACK_ROW_LENGTH` / `SKIP_PIXELS` / `SKIP_ROWS` with no CPU staging copy.
+- **Glyph subsetting at bake time:** `FontBakeEntry` supports per-font `subset` and per-size `subset_sizes` so display sizes only bake the glyphs you actually render.
+- **Batchable `CustomPass`:** Custom shaders plug into the same 4-lane overlap-aware batcher and frame VBO as built-in rects, images, and text.
 
 ## Quick start
 
-Requires Zig `0.14.1`. Headless builds use system `EGL` / `GLESv2` on Linux or built-in `OpenGL.framework` on macOS; interactive desktop builds additionally require `SDL3`.
+Requires **Zig `0.14.1`**. Headless builds use system `EGL` / `GLESv2` on Linux or built-in `OpenGL.framework` on macOS. Interactive desktop builds also require `SDL3`.
 
 ```bash
-# Run pure-CPU unit tests + KLA1 baked font atlas round-trip tests
+# Pure-CPU unit tests (native + libc-free kiln-core) and KLA1 baked-atlas round-trip tests
 zig build test
 
-# Run the headless EGL/CGL GPU verification suite (multi-pass RGBA16F viewport,
-# semantic snapshot/act/seek, 4K export_frame, and 3-frame PBO readback; no SDL3 needed)
+# Headless EGL/CGL GPU verification suite (multi-pass RGBA16F viewport, semantic
+# snapshot/act/seek, 4K export_frame, PBO readback, image/CustomPass checks; no SDL3 needed)
 zig build test-headless
 
-# Run the ReleaseFast benchmark & correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
+# ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
 zig build bench
 
-# Build or launch the interactive SDL3 multi-pass HDR viewport demo
+# Build freestanding kiln-core for wasm32-freestanding (mvp + generic+simd128, zero imports)
+zig build smoke-core
+
+# Build or run the interactive SDL3 multi-pass HDR viewport demo
 zig build build-demo
 zig build demo
 
-# Or drive the headless verifier over stdio NDJSON (snapshot / act / seek / export_frame)
+# Install kiln-headless-verify and kiln-bake-atlas, then drive the headless NDJSON loop
+zig build
 ./zig-out/bin/kiln-headless-verify --ndjson
+```
+
+For Android NDK static-library verification (`libkiln_android_smoke.a`), pass an Android target and your NDK root:
+
+```bash
+zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to/android-ndk
 ```
 
 ## Using Kiln as a Zig dependency
 
-Fetch Kiln directly from GitHub:
+Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v0.4.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -66,20 +88,48 @@ Or point to a local checkout in `build.zig.zon`:
 },
 ```
 
-Then import the module (and optionally use `addBakeAtlasStep`, `linkDesktop`, or `linkHeadless`) in `build.zig`:
+Wire up the `kiln` (or freestanding `kiln-core`) module and optional build helpers in your `build.zig`:
 
 ```zig
-const kiln_dep = b.dependency("kiln", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("kiln", kiln_dep.module("kiln"));
+const kiln_build = @import("kiln");
 
-// For libc-free / wasm32-freestanding targets, import only the pure-Zig core:
+const kiln_dep = b.dependency("kiln", .{
+    .target = target,
+    .optimize = optimize,
+});
+
+// Full native engine module
+exe.root_module.addImport("kiln", kiln_dep.module("kiln"));
+kiln_build.linkDesktop(exe, target); // or kiln_build.linkHeadless(exe, target)
+
+// Bake a KLA1 font atlas on the host and embed it
+const atlas = kiln_build.addBakeAtlasStep(b, kiln_dep.artifact("kiln-bake-atlas"), .{
+    .output_name = "app_atlas.bin",
+    .fonts = &.{
+        .{ .path = b.path("assets/Inter-Regular.ttf"), .sizes = "14,16,20,28" },
+        .{
+            .path = b.path("assets/JetBrainsMono-Medium.ttf"),
+            .sizes = "14,16",
+            .subset_sizes = &.{.{ .sizes = "48", .chars = "0123456789:.-" }},
+        },
+    },
+});
+exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
+
+// Freestanding / wasm32-freestanding targets can import only the libc-free core:
 wasm.root_module.addImport("kiln-core", kiln_dep.module("kiln-core"));
 ```
 
-**Android NDK note (API < 29):** `build.zig` automatically appends `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level`), and `-mfloat-abi=softfp` (on `arm-linux-androideabi`) to `deps/clay_impl.c`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig 0.14.1 compiles Zig-side `threadlocal` globals (including `std` Debug `Mutex`/panic/log and `kiln.pool`) as native TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — Android consumers targeting API 28 should build in release modes with custom panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
+**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig 0.14.1 emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module map, viewport contract, and headless wire schema.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
 
 ## License
 
-[MIT](LICENSE)
+Kiln is licensed under the [MIT License](LICENSE).
+
+Third-party components bundled in this repository:
+
+- **Clay v0.14** (`deps/clay.h`, patched): zlib/libpng license.
+- **stb_truetype** (`deps/stb_truetype.h`, host font baker only — never linked into target runtimes): public domain / MIT.
+- **Demo fonts** (`assets/fonts/` — `Plus Jakarta Sans` and `JetBrains Mono`): SIL Open Font License 1.1 ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).

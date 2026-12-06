@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (x86_64, Mesa EGL)
+    name: Linux (x86_64, Mesa EGL / GLES3)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
           EGL_PLATFORM: surfaceless
         run: zig build -Doptimize=ReleaseFast test-headless
 
-      - name: Auto-Research benchmark & correctness gates (ReleaseFast, Mesa llvmpipe)
+      - name: Benchmark & correctness gates (ReleaseFast, Mesa llvmpipe)
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           EGL_PLATFORM: surfaceless
@@ -170,5 +170,5 @@ jobs:
       - name: Headless CGL GPU verification + SDL3 demo link (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast demo -- --verify-headless
 
-      - name: Auto-Research benchmark & correctness gates (ReleaseFast, CGL)
+      - name: Benchmark & correctness gates (ReleaseFast, CGL)
         run: zig build -Doptimize=ReleaseFast bench

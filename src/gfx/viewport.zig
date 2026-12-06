@@ -1,5 +1,5 @@
 //! First-class two-phase custom multi-pass GPU viewport hook API.
-//! Co-designed with Dolly so arbitrary HDR/DoF/bloom/3D render pipelines execute inside
+//! Allows arbitrary HDR/DoF/bloom/3D render pipelines to execute inside
 //! any Clay layout region with hard GL state isolation, shared shader caching, semantic
 //! observability, and viewport-local normalized UV input routing.
 const std = @import("std");

@@ -1,4 +1,8 @@
 // VERSION: 0.14
+// NOTE (Kiln altered version, per zlib/libpng license clause 2):
+// Patched for Kiln: 64 scrollContainerDatas cap, blank-line OOB guard,
+// balanced SCISSOR_START/END emission, explicit childOffset, and thread-local
+// Clay__currentContext (`__thread` on Clang/GCC, `_Thread_local` C11, `__declspec(thread)` MSVC).
 
 /*
     NOTE: In order to use this library you must define
@@ -2201,7 +2205,7 @@ void Clay__InitializePersistentMemory(Clay_Context* context) {
     int32_t maxMeasureTextCacheWordCount = context->maxMeasureTextCacheWordCount;
     Clay_Arena *arena = &context->internalArena;
 
-    context->scrollContainerDatas = Clay__ScrollContainerDataInternalArray_Allocate_Arena(64, arena); // Velvet: was 10 (pruned every BeginLayout)
+    context->scrollContainerDatas = Clay__ScrollContainerDataInternalArray_Allocate_Arena(64, arena); // Kiln: was 10 (pruned every BeginLayout)
     context->layoutElementsHashMapInternal = Clay__LayoutElementHashMapItemArray_Allocate_Arena(maxElementCount, arena);
     context->layoutElementsHashMap = Clay__int32_tArray_Allocate_Arena(maxElementCount, arena);
     context->measureTextHashMapInternal = Clay__MeasureTextCacheItemArray_Allocate_Arena(maxElementCount, arena);
@@ -2522,7 +2526,7 @@ void Clay__CalculateFinalLayout(void) {
             // measuredWord->length == 0 means a newline character
             else if (measuredWord->length == 0 || lineWidth + measuredWord->width > containerElement->dimensions.width) {
                 // Wrapped text lines list has overflowed, just render out the line
-                // Velvet: guard blank lines (newline sentinel with zero chars) against reading before the line start
+                // Kiln: guard blank lines (newline sentinel with zero chars) against reading before the line start
                 bool finalCharIsSpace = lineLengthChars > 0 && textElementData->text.chars[lineStartOffset + lineLengthChars - 1] == ' ';
                 Clay__WrappedTextLineArray_Add(&context->wrappedTextLines, CLAY__INIT(Clay__WrappedTextLine) { { lineWidth + (finalCharIsSpace ? -spaceWidth : 0), lineHeight }, { .length = lineLengthChars + (finalCharIsSpace ? -1 : 0), .chars = &textElementData->text.chars[lineStartOffset] } });
                 textElementData->wrappedLines.length++;
@@ -2689,7 +2693,7 @@ void Clay__CalculateFinalLayout(void) {
             targetAttachPosition.y += config->offset.y;
             rootPosition = targetAttachPosition;
         }
-        bool rootScissorOpened = false; // Velvet: pair root SCISSOR_END with an emitted START
+        bool rootScissorOpened = false; // Kiln: pair root SCISSOR_END with an emitted START
         if (root->clipElementId) {
             Clay_LayoutElementHashMapItem *clipHashMapItem = Clay__GetHashMapItem(root->clipElementId);
             if (clipHashMapItem) {
@@ -2755,7 +2759,7 @@ void Clay__CalculateFinalLayout(void) {
                             break;
                         }
                     }
-                    // Velvet: an explicit childOffset applies even when the scroll record table missed this element
+                    // Kiln: an explicit childOffset applies even when the scroll record table missed this element
                     if (!scrollContainerData && !context->externalScrollHandlingEnabled) {
                         scrollOffset = clipConfig->childOffset;
                     }
@@ -2821,7 +2825,7 @@ void Clay__CalculateFinalLayout(void) {
                             break;
                         }
                         case CLAY__ELEMENT_CONFIG_TYPE_CLIP: {
-                            // Velvet: always emit SCISSOR_START (even offscreen) so it pairs with the unconditional SCISSOR_END
+                            // Kiln: always emit SCISSOR_START (even offscreen) so it pairs with the unconditional SCISSOR_END
                             shouldRender = true;
                             renderCommand.commandType = CLAY_RENDER_COMMAND_TYPE_SCISSOR_START;
                             renderCommand.renderData = CLAY__INIT(Clay_RenderData) {
@@ -2973,7 +2977,7 @@ void Clay__CalculateFinalLayout(void) {
                 Clay_ClipElementConfig *clipConfig = Clay__FindElementConfigWithType(currentElement, CLAY__ELEMENT_CONFIG_TYPE_CLIP).clipElementConfig;
                 if (clipConfig) {
                     closeClipElement = true;
-                    scrollOffset = clipConfig->childOffset; // Velvet: independent of scroll record lookup
+                    scrollOffset = clipConfig->childOffset; // Kiln: independent of scroll record lookup
                     for (int32_t i = 0; i < context->scrollContainerDatas.length; i++) {
                         Clay__ScrollContainerDataInternal *mapping = Clay__ScrollContainerDataInternalArray_Get(&context->scrollContainerDatas, i);
                         if (mapping->layoutElement == currentElement) {
@@ -4178,7 +4182,7 @@ void Clay_UpdateScrollContainers(bool enableDragScrolling, Clay_Vector2 scrollDe
 CLAY_WASM_EXPORT("Clay_BeginLayout")
 void Clay_BeginLayout(void) {
     Clay_Context* context = Clay_GetCurrentContext();
-    // Velvet: retire scroll/clip records not declared during the previous layout so the fixed-capacity
+    // Kiln: retire scroll/clip records not declared during the previous layout so the fixed-capacity
     // table can never fill up (the app never calls Clay_UpdateScrollContainers, which normally prunes).
     for (int32_t i = 0; i < context->scrollContainerDatas.length; i++) {
         Clay__ScrollContainerDataInternal *scrollData = Clay__ScrollContainerDataInternalArray_Get(&context->scrollContainerDatas, i);

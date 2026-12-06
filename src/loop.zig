@@ -1,5 +1,5 @@
 //! Frame pacing, retained settled-frame tracking, 4 Hz idle pulse cadence, and
-//! p50/p95 frame telemetry. Extracted from Velvet's engine loop.
+//! p50/p95 frame telemetry.
 const std = @import("std");
 
 pub const FrameStatus = packed struct(u32) {

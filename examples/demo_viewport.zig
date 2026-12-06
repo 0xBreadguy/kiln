@@ -85,7 +85,7 @@ const TONEMAP_BLOOM_FRAG =
     \\}
 ;
 
-/// Custom multi-pass HDR + Bloom GPU viewport (simulating Dolly's pipeline).
+/// Custom multi-pass HDR + Bloom GPU viewport.
 const HdrStageViewport = struct {
     gl_generation: u32 = 0,
     width: i32 = 0,

@@ -1,4 +1,4 @@
-//! Thin SDL3 desktop window host (Option 2A):
+//! Thin SDL3 desktop window host:
 //! - Linux: native Wayland + X11 fallback with OpenGL ES 3.2 (falling back to 3.0) via Mesa EGL.
 //! - macOS: native Cocoa + Retina HiDPI with OpenGL 4.1 Core (paired with Kiln's GLSL 410 shim + GL_R8 atlas fallback).
 //! - Built-in 4 Hz idle pacing via `SDL_WaitEventTimeout`.

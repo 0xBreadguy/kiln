@@ -1,6 +1,6 @@
-//! Kiln Auto-Research Benchmark & Correctness Harness (`zig build bench`).
+//! Kiln Benchmark & Correctness Harness (`zig build bench`).
 //! Runs deterministic ReleaseFast micro- and end-to-end benchmarks with strict
-//! pixel/bit-exactness and RMSE/zero-leak gates across all 4 Kiln hot paths:
+//! pixel/bit-exactness and RMSE/zero-leak gates across all 5 Kiln hot paths:
 //!   1. 4K RGBA16F -> RGBA16LE readback conversion + Y-flip (`kiln.headless.readback`)
 //!   2. KLA1 EAC-R11 + LZ4 atlas encoding (`kiln.text.eac_r11`)
 //!   3. 1080p & 4K headless PNG encoding (`kiln.headless.png`)
@@ -599,7 +599,7 @@ fn buildDenseTimelineScene(
         .backgroundColor = cl.rgba(20, 23, 30, 255),
         .cornerRadius = cl.cornerRadius(10),
     });
-    cl.text(layout.fmt("Dolly Bench Frame #{d}", .{frame_idx}), .{
+    cl.text(layout.fmt("Kiln Bench Frame #{d}", .{frame_idx}), .{
         .fontId = 1,
         .fontSize = 20,
         .textColor = cl.rgba(240, 244, 250, 255),
@@ -1180,7 +1180,7 @@ pub fn main() !void {
     defer std.process.argsFree(allocator, args);
     const filter: ?[]const u8 = if (args.len > 1) args[1] else null;
 
-    std.debug.print("=== Kiln Auto-Research Benchmark Suite (ReleaseFast) ===\n", .{});
+    std.debug.print("=== Kiln Benchmark Suite (ReleaseFast) ===\n", .{});
     if (filter == null or std.mem.eql(u8, filter.?, "readback")) try benchReadback4k(allocator);
     if (filter == null or std.mem.eql(u8, filter.?, "eac")) try benchEacR11Bake(allocator);
     if (filter == null or std.mem.eql(u8, filter.?, "png")) {

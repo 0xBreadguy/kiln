@@ -166,12 +166,12 @@ test "KLA1 subsets save rows, preserve font IDs, and alias excluded slots to fal
     }
     try std.testing.expectEqualDeep(brand.glyphs[text.atlas.FALLBACK_INDEX], brand.glyphs[0]);
     try std.testing.expect(!std.meta.eql(small.glyphs[excluded], small.glyphs[text.atlas.FALLBACK_INDEX]));
-    try std.testing.expectEqual(full.measureText("velt", 0, 36, 0).width, atlas.measureText("velt", 0, 36, 0).width);
+    try std.testing.expectEqual(full.measureText("kiln", 0, 36, 0).width, atlas.measureText("kiln", 0, 36, 0).width);
     try std.testing.expectEqual(full.measureText("012 -9", 1, 64, 0).width, atlas.measureText("012 -9", 1, 64, 0).width);
 
     const bitmap = try text.atlas.inflateAtlasBitmap(std.testing.allocator, try text.atlas.parseAtlasBlob(blob));
     defer std.testing.allocator.free(bitmap);
-    for ([_]*const text.atlas.BakedFace{ brand, mono }, [_]u8{ 'v', '0' }) |face, cp| {
+    for ([_]*const text.atlas.BakedFace{ brand, mono }, [_]u8{ 'k', '0' }) |face, cp| {
         const g = face.glyphs[text.atlas.glyphIndexForCodepoint(cp).?];
         try std.testing.expect(!std.meta.eql(g, face.glyphs[text.atlas.FALLBACK_INDEX]));
         const x: usize = @intFromFloat(@round(g.u0 * @as(f32, @floatFromInt(atlas.width))));
