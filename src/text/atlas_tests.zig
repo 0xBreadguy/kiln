@@ -134,3 +134,53 @@ test "issue #1: proportional word spaces never collapse at 12-14px and monospace
     }
     try std.testing.expect(max_bot - min_bot <= 0.15);
 }
+
+test "KLA1 subsets save rows, preserve font IDs, and alias excluded slots to fallback" {
+    const blob = @embedFile("subset_atlas");
+    const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, blob, .{ .upload = false, .min_space_em = 1 });
+    defer atlas.deinit();
+    const full = try text.atlas.TextAtlas.init(std.testing.allocator, @embedFile("full_atlas"), .{ .upload = false });
+    defer full.deinit();
+    // KLA1 has one aggregate counter. The only full-coverage face accounts for all genuine misses.
+    const mono16 = try text.atlas.parseAtlasBlob(@embedFile("mono16_atlas"));
+    try std.testing.expectEqual(@as(usize, mono16.header.missing_glyphs), atlas.missing_glyphs);
+    try std.testing.expectEqual(@as(usize, 0), atlas.overflow_glyphs);
+    try std.testing.expectEqual(full.faces.len, atlas.faces.len);
+    try std.testing.expect(atlas.used_rows < full.used_rows);
+
+    const brand = atlas.pickFace(0, 36).face;
+    const mono = atlas.pickFace(1, 64).face;
+    const small = atlas.pickFace(1, 16).face;
+    const added = atlas.pickFace(1, 32).face;
+    try std.testing.expectEqual(@as(f32, 64), mono.px);
+    try std.testing.expectEqual(@as(f32, 16), small.px);
+    try std.testing.expectEqual(@as(f32, 32), added.px);
+    try std.testing.expectEqual(small.font_id, mono.font_id);
+    try std.testing.expectEqual(mono.font_id, added.font_id);
+    try std.testing.expect(mono.mono_advance > 0);
+
+    const excluded = text.atlas.glyphIndexForCodepoint('X').?;
+    for ([_]*const text.atlas.BakedFace{ brand, mono, added }) |face| {
+        try std.testing.expectEqualDeep(face.glyphs[text.atlas.FALLBACK_INDEX], face.glyphs[excluded]);
+        try std.testing.expectEqualDeep(text.atlas.GlyphMetric{}, face.glyphs[text.atlas.glyphIndexForCodepoint(0xAD).?]);
+    }
+    try std.testing.expectEqualDeep(brand.glyphs[text.atlas.FALLBACK_INDEX], brand.glyphs[0]);
+    try std.testing.expect(!std.meta.eql(small.glyphs[excluded], small.glyphs[text.atlas.FALLBACK_INDEX]));
+    try std.testing.expectEqual(full.measureText("velt", 0, 36, 0).width, atlas.measureText("velt", 0, 36, 0).width);
+    try std.testing.expectEqual(full.measureText("012 -9", 1, 64, 0).width, atlas.measureText("012 -9", 1, 64, 0).width);
+
+    const bitmap = try text.atlas.inflateAtlasBitmap(std.testing.allocator, try text.atlas.parseAtlasBlob(blob));
+    defer std.testing.allocator.free(bitmap);
+    for ([_]*const text.atlas.BakedFace{ brand, mono }, [_]u8{ 'v', '0' }) |face, cp| {
+        const g = face.glyphs[text.atlas.glyphIndexForCodepoint(cp).?];
+        try std.testing.expect(!std.meta.eql(g, face.glyphs[text.atlas.FALLBACK_INDEX]));
+        const x: usize = @intFromFloat(@round(g.u0 * @as(f32, @floatFromInt(atlas.width))));
+        const y: usize = @intFromFloat(@round(g.v0 * @as(f32, @floatFromInt(atlas.height))));
+        var ink: usize = 0;
+        for (0..@intFromFloat(g.h)) |row| {
+            const start = (y + row) * atlas.width + x;
+            for (bitmap[start..][0..@intFromFloat(g.w)]) |coverage| ink += @intFromBool(coverage > 0);
+        }
+        try std.testing.expect(ink > 0);
+    }
+}

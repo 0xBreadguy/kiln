@@ -45,6 +45,14 @@ pub fn rgbaByteCount(width: i32, height: i32) ?usize {
     return std.math.mul(usize, px, 4) catch return null;
 }
 
+pub const SubRect = struct { x: i32, y: i32, w: i32, h: i32 };
+
+pub fn checkSubRect(src_w: i32, src_h: i32, rect: SubRect) error{ InvalidTextureSize, InvalidSubRect }!void {
+    if (rgbaByteCount(src_w, src_h) == null) return error.InvalidTextureSize;
+    if (rgbaByteCount(rect.w, rect.h) == null or rect.x < 0 or rect.y < 0 or
+        rect.x > src_w - rect.w or rect.y > src_h - rect.h) return error.InvalidSubRect;
+}
+
 pub fn maxMipLevels(width: usize, height: usize) usize {
     if (width == 0 or height == 0) return 0;
     const max_dim: u32 = @intCast(@max(width, height));
@@ -158,8 +166,23 @@ pub const TextureCache = struct {
         rgba: []const u8,
         opts: UploadOptions,
     ) !TexRef {
-        const expected = rgbaByteCount(width, height) orelse return error.InvalidTextureSize;
-        if (rgba.len < expected) return error.TextureDataTooShort;
+        return self.uploadRgbaSubRect(key, width, height, .{ .x = 0, .y = 0, .w = width, .h = height }, rgba, opts);
+    }
+
+    /// Uploads a crop of a tightly packed RGBA8 source image without a CPU staging copy.
+    pub fn uploadRgbaSubRect(
+        self: *TextureCache,
+        key: []const u8,
+        src_w: i32,
+        src_h: i32,
+        rect: SubRect,
+        rgba: []const u8,
+        opts: UploadOptions,
+    ) !TexRef {
+        try checkSubRect(src_w, src_h, rect);
+        const width = rect.w;
+        const height = rect.h;
+        if (rgba.len < rgbaByteCount(src_w, src_h).?) return error.TextureDataTooShort;
         if (key.len == 0) return error.EmptyTextureKey;
 
         const uw: usize = @intCast(width);
@@ -210,14 +233,27 @@ pub const TextureCache = struct {
             const aniso = @min(opts.anisotropy, self.caps.max_anisotropy);
             gl.glTexParameterf(gl.GL_TEXTURE_2D, gl_mod.GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
         }
-        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
-        if (comptime @hasDecl(gl, "glTexStorage2D")) {
-            gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), gl.GL_RGBA8, width, height);
-            gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
-        } else {
-            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+        {
+            const cropped = width != src_w or height != src_h;
+            if (cropped) {
+                gl.glPixelStorei(gl_mod.GL_UNPACK_ROW_LENGTH, src_w);
+                gl.glPixelStorei(gl_mod.GL_UNPACK_SKIP_PIXELS, rect.x);
+                gl.glPixelStorei(gl_mod.GL_UNPACK_SKIP_ROWS, rect.y);
+            }
+            defer if (cropped) {
+                gl.glPixelStorei(gl_mod.GL_UNPACK_ROW_LENGTH, 0);
+                gl.glPixelStorei(gl_mod.GL_UNPACK_SKIP_PIXELS, 0);
+                gl.glPixelStorei(gl_mod.GL_UNPACK_SKIP_ROWS, 0);
+            };
+            gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
+            defer gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+            if (comptime @hasDecl(gl, "glTexStorage2D")) {
+                gl.glTexStorage2D(gl.GL_TEXTURE_2D, @intCast(levels), gl.GL_RGBA8, width, height);
+                gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+            } else {
+                gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, rgba.ptr);
+            }
         }
-        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
         if (levels > 1) gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
 
         if (existing) |e| {
@@ -383,4 +419,21 @@ test "etc2ByteCount and rgbaByteCount validate dimensions and overflow bounds" {
     try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(0, 450, 1));
     try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(MAX_TEXTURE_EDGE + 1, 64, 1));
     try std.testing.expectEqual(@as(?usize, 3840 * 2160 * 4), rgbaByteCount(3840, 2160));
+}
+
+test "subrect validation checks both source dimensions and overflow-safe tight edges" {
+    const full = SubRect{ .x = 0, .y = 0, .w = 4, .h = 3 };
+    try checkSubRect(4, 3, full);
+    try checkSubRect(4, 3, .{ .x = 3, .y = 2, .w = 1, .h = 1 });
+    for ([_]i32{ -1, 0, MAX_TEXTURE_EDGE + 1, std.math.maxInt(i32) }) |dim| {
+        try std.testing.expectError(error.InvalidTextureSize, checkSubRect(dim, 3, full));
+        try std.testing.expectError(error.InvalidTextureSize, checkSubRect(4, dim, full));
+        try std.testing.expectError(error.InvalidSubRect, checkSubRect(4, 3, .{ .x = 0, .y = 0, .w = dim, .h = 1 }));
+        try std.testing.expectError(error.InvalidSubRect, checkSubRect(4, 3, .{ .x = 0, .y = 0, .w = 1, .h = dim }));
+    }
+    for ([_]i32{ -1, 1, std.math.maxInt(i32) }) |offset| {
+        try std.testing.expectError(error.InvalidSubRect, checkSubRect(4, 3, .{ .x = offset, .y = 0, .w = 4, .h = 3 }));
+        try std.testing.expectError(error.InvalidSubRect, checkSubRect(4, 3, .{ .x = 0, .y = offset, .w = 4, .h = 3 }));
+    }
+    try std.testing.expectError(error.InvalidSubRect, checkSubRect(4, 3, .{ .x = 0, .y = 0, .w = 5, .h = 3 }));
 }

@@ -73,6 +73,28 @@ pub const GLYPHS_PER_FACE: usize = ASCII_COUNT + LATIN_COUNT + EXTRA_CODEPOINTS.
 pub const FALLBACK_INDEX: usize = '?' - ASCII_FIRST;
 pub const KERN_N: usize = ASCII_COUNT;
 
+pub const GlyphSet = std.StaticBitSet(GLYPHS_PER_FACE);
+
+pub fn glyphSetFromUtf8(chars: []const u8) error{ InvalidUtf8, CodepointNotInCoverage, EmptySubset }!GlyphSet {
+    if (chars.len == 0) return error.EmptySubset;
+    const view = try std.unicode.Utf8View.init(chars);
+    var iter = view.iterator();
+    var set = GlyphSet.initEmpty();
+    set.set(FALLBACK_INDEX);
+    while (iter.nextCodepoint()) |cp| set.set(glyphIndexForCodepoint(cp) orelse return error.CodepointNotInCoverage);
+    return set;
+}
+
+test "UTF-8 glyph subsets deduplicate supported characters and include fallback" {
+    const set = try glyphSetFromUtf8("vv é—é");
+    try std.testing.expectEqual(@as(usize, 5), set.count());
+    for ([_]u21{ 'v', ' ', 'é', '—', '?' }) |cp| try std.testing.expect(set.isSet(glyphIndexForCodepoint(cp).?));
+    try std.testing.expectEqual(@as(usize, 1), (try glyphSetFromUtf8("??")).count());
+    try std.testing.expectError(error.EmptySubset, glyphSetFromUtf8(""));
+    try std.testing.expectError(error.InvalidUtf8, glyphSetFromUtf8("v\xc3"));
+    try std.testing.expectError(error.CodepointNotInCoverage, glyphSetFromUtf8("v🍞"));
+}
+
 pub fn glyphIndexForCodepoint(cp: u21) ?usize {
     if (cp >= ASCII_FIRST and cp < ASCII_FIRST + ASCII_COUNT) return @intCast(cp - ASCII_FIRST);
     if (cp >= LATIN_FIRST and cp <= LATIN_LAST) return ASCII_COUNT + @as(usize, cp - LATIN_FIRST);
@@ -444,8 +466,11 @@ pub const TextAtlas = struct {
             face.mono_advance = if (is_mono) first_adv else -1.0;
             if (!is_mono and opts.min_space_em > 0.0 and std.math.isFinite(opts.min_space_em)) {
                 const min_adv = opts.min_space_em * face.px;
-                if (face.glyphs[0].xadvance < min_adv) face.glyphs[0].xadvance = min_adv;
-                if (face.glyphs[ASCII_COUNT].xadvance < min_adv) face.glyphs[ASCII_COUNT].xadvance = min_adv;
+                // A subset can map space or NBSP to '?'. Keep such aliases metrically identical.
+                for ([_]usize{ 0, ASCII_COUNT }) |space_idx| {
+                    const space = &face.glyphs[space_idx];
+                    if (space.xadvance < min_adv and !std.meta.eql(space.*, face.glyphs[FALLBACK_INDEX])) space.xadvance = min_adv;
+                }
             }
         }
         for (0..self.font_count) |fi| {
@@ -550,6 +575,7 @@ pub const TextAtlas = struct {
         };
     }
 
+    /// Face selection uses pixel size alone, independent of baked subset coverage.
     fn nearestFace(self: *const TextAtlas, want_fid: usize, target_px: f32) usize {
         var best_idx: usize = 0;
         var best_diff: f32 = 1e9;

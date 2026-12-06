@@ -7,7 +7,7 @@
 //!
 //! Usage:
 //!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] \
-//!       --font <path.ttf>:<sz1,sz2,...> [--font <path2.ttf>:<sz1,sz2,...>]
+//!       --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
 const std = @import("std");
 const kiln = @import("kiln");
 const atlas_mod = kiln.text.atlas;
@@ -21,14 +21,21 @@ const stb = @cImport({
 const KERN_N = atlas_mod.KERN_N;
 const GLYPHS_PER_FACE = atlas_mod.GLYPHS_PER_FACE;
 
+const FaceInput = struct {
+    px: f32,
+    subset: ?atlas_mod.GlyphSet = null,
+};
+
 const FontInput = struct {
     path: []const u8,
-    sizes: []const f32,
+    faces: std.ArrayList(FaceInput),
+    subset: ?atlas_mod.GlyphSet = null,
 };
 
 const BakedSpec = struct {
     font_id: u16,
     px: f32,
+    glyphs: atlas_mod.GlyphSet,
 };
 
 fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
@@ -37,6 +44,12 @@ fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
     const sizes_str = raw[colon + 1 ..];
     if (path.len == 0 or sizes_str.len == 0) return error.InvalidFontSpec;
 
+    var faces = std.ArrayList(FaceInput).init(allocator);
+    for (try parseSizes(allocator, sizes_str)) |px| try faces.append(.{ .px = px });
+    return .{ .path = path, .faces = faces };
+}
+
+fn parseSizes(allocator: std.mem.Allocator, sizes_str: []const u8) ![]const f32 {
     var sizes = std.ArrayList(f32).init(allocator);
     var it = std.mem.splitScalar(u8, sizes_str, ',');
     while (it.next()) |tok| {
@@ -47,7 +60,7 @@ fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
         try sizes.append(sz);
     }
     if (sizes.items.len == 0) return error.InvalidFontSpec;
-    return .{ .path = path, .sizes = try sizes.toOwnedSlice() };
+    return sizes.items;
 }
 
 /// Validates a `cmap` subtable against `cm_len` for all formats understood by `stbtt_FindGlyphIndex`.
@@ -295,6 +308,27 @@ pub fn main() !void {
             arg_i += 3;
             const combined = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ fpath, sz_csv });
             try fonts.append(try parseFontSpec(allocator, combined));
+        } else if (std.mem.eql(u8, a, "--subset") and arg_i + 1 < args.len) {
+            if (fonts.items.len == 0) return error.SubsetWithoutFont;
+            const font = &fonts.items[fonts.items.len - 1];
+            if (font.subset != null) return error.DuplicateSubset;
+            font.subset = try atlas_mod.glyphSetFromUtf8(args[arg_i + 1]);
+            arg_i += 1;
+        } else if (std.mem.eql(u8, a, "--subset-sizes") and arg_i + 2 < args.len) {
+            if (fonts.items.len == 0) return error.SubsetWithoutFont;
+            const font = &fonts.items[fonts.items.len - 1];
+            const subset = try atlas_mod.glyphSetFromUtf8(args[arg_i + 2]);
+            for (try parseSizes(allocator, args[arg_i + 1])) |px| {
+                var matched = false;
+                for (font.faces.items) |*face| {
+                    if (face.px != px) continue;
+                    if (face.subset != null) return error.DuplicateSubsetSize;
+                    face.subset = subset;
+                    matched = true;
+                }
+                if (!matched) try font.faces.append(.{ .px = px, .subset = subset });
+            }
+            arg_i += 2;
         } else {
             std.debug.print("unknown arg: {s}\n", .{a});
             return error.InvalidArguments;
@@ -307,7 +341,7 @@ pub fn main() !void {
         atlas_w < 4 or atlas_w > atlas_mod.MAX_ATLAS_DIM or atlas_w % 4 != 0 or
         max_h < 8 or max_h > atlas_mod.MAX_ATLAS_DIM or max_h % 8 != 0)
     {
-        std.debug.print("usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] --font <path.ttf>:<sz1,sz2,...> ...\n", .{});
+        std.debug.print("usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...\n", .{});
         std.debug.print("limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256\n", .{
             atlas_mod.MAX_ATLAS_DIM,
             atlas_mod.MAX_ATLAS_DIM,
@@ -360,9 +394,13 @@ pub fn main() !void {
         else
             0;
 
-        for (f.sizes) |px| {
+        for (f.faces.items) |face| {
             if (specs.items.len >= 256) return error.InvalidArguments;
-            try specs.append(.{ .font_id = @intCast(fi), .px = px });
+            try specs.append(.{
+                .font_id = @intCast(fi),
+                .px = face.px,
+                .glyphs = face.subset orelse f.subset orelse atlas_mod.GlyphSet.initFull(),
+            });
         }
     }
 
@@ -414,9 +452,11 @@ pub fn main() !void {
             .line_gap = @as(f32, @floatFromInt(lg)) * scale,
         };
         for (0..GLYPHS_PER_FACE) |gi| {
+            if (!spec.glyphs.isSet(gi)) continue;
             const cp = atlas_mod.codepointForIndex(gi);
             var glyph_id = try findGlyphIndexChecked(info, @intCast(cp));
             if (glyph_id == 0) {
+                if (gi == atlas_mod.FALLBACK_INDEX and spec.glyphs.count() < GLYPHS_PER_FACE) return error.MissingSubsetFallback;
                 if (cp == 0xAD) {
                     // Missing soft hyphen: emit an invisible zero-advance glyph instead of '?'.
                     faces[face_idx].glyphs[gi] = .{};
@@ -460,6 +500,13 @@ pub fn main() !void {
                 }
                 glyph_rect[face_idx][gi] = entry.value_ptr.*;
             }
+        }
+        // Alias after rasterization: even slots before '?' share its exact metrics and packed rect.
+        // An excluded soft hyphen keeps its default invisible, zero-advance record.
+        for (0..GLYPHS_PER_FACE) |gi| {
+            if (spec.glyphs.isSet(gi) or atlas_mod.codepointForIndex(gi) == 0xAD) continue;
+            faces[face_idx].glyphs[gi] = faces[face_idx].glyphs[atlas_mod.FALLBACK_INDEX];
+            glyph_rect[face_idx][gi] = glyph_rect[face_idx][atlas_mod.FALLBACK_INDEX];
         }
     }
 

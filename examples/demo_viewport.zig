@@ -467,6 +467,8 @@ fn verifyHeadless(allocator: std.mem.Allocator) !void {
     if (try ring.flushLast()) |_| received_frames += 1;
     if (received_frames != 3) return error.PboFrameCountMismatch;
 
+    try @import("gpu_checks_tex_banding.zig").verifyTextureSubRectAndBanding(allocator, driver.renderer);
+
     std.debug.print(
         "[kiln-verify] PASS: GLES {d}.{d} (RGBA16F={}, R11_EAC={}), prepares={d}, clicks={d}, 4K export + 3-frame PBO ring OK\n",
         .{

@@ -1,9 +1,18 @@
 const std = @import("std");
 
+pub const FontSubset = struct {
+    sizes: []const u8,
+    chars: []const u8,
+};
+
 pub const FontBakeEntry = struct {
     path: std.Build.LazyPath,
     /// Comma-separated pixel sizes to bake (e.g. "16,20,24,36").
     sizes: []const u8,
+    /// Optional UTF-8 glyph subset for all base sizes.
+    subset: ?[]const u8 = null,
+    /// Size-specific subsets override or extend the base sizes under this font ID.
+    subset_sizes: []const FontSubset = &.{},
 };
 
 pub const BakeAtlasOptions = struct {
@@ -37,6 +46,15 @@ pub fn addBakeAtlasStep(
         run.addFileArg(font.path);
         run.addArg("--sizes");
         run.addArg(font.sizes);
+        if (font.subset) |chars| {
+            run.addArg("--subset");
+            run.addArg(chars);
+        }
+        for (font.subset_sizes) |sub| {
+            run.addArg("--subset-sizes");
+            run.addArg(sub.sizes);
+            run.addArg(sub.chars);
+        }
     }
     return out_file;
 }
@@ -150,6 +168,22 @@ pub fn build(b: *std.Build) void {
     });
     atlas_tests.root_module.addImport("kiln", kiln_mod);
     atlas_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    const brand = b.path("assets/fonts/PlusJakartaSans-Regular.ttf");
+    const mono = b.path("assets/fonts/JetBrainsMono-Medium.ttf");
+    const subset_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+        .{ .path = brand, .sizes = "36", .subset = "velt?" },
+        .{ .path = mono, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },
+    } });
+    const full_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+        .{ .path = brand, .sizes = "36" },
+        .{ .path = mono, .sizes = "16,64,32" },
+    } });
+    const mono16_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
+        .{ .path = mono, .sizes = "16" },
+    } });
+    atlas_tests.root_module.addAnonymousImport("mono16_atlas", .{ .root_source_file = mono16_atlas });
+    atlas_tests.root_module.addAnonymousImport("subset_atlas", .{ .root_source_file = subset_atlas });
+    atlas_tests.root_module.addAnonymousImport("full_atlas", .{ .root_source_file = full_atlas });
     atlas_tests.linkLibC();
     atlas_tests.linkSystemLibrary("m");
     const run_atlas_tests = b.addRunArtifact(atlas_tests);
