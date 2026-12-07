@@ -121,6 +121,11 @@ pub const BackendHooks = struct {
     resize: *const fn (ctx: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void,
     capture_png: ?*const fn (ctx: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void = null,
     probe_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 = null,
+    /// Optional hook invoked after each frame the session steps (`stepOne`, `seek`, `settle`, and every
+    /// tick of agent `act` commands), never for `export_frame` renders, with the rendered frame's
+    /// resolved semantics and `VirtualClock` index. Lets hosts record exactly the frames agents drive
+    /// (see `driver.FrameRecorder`).
+    frame_stepped: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, frame_index: u64) void = null,
 };
 
 /// Route trusted host events against the session's current layout and semantics.
@@ -275,7 +280,9 @@ fn secretHatchPixel(px: usize, py: usize) [4]u8 {
     return if (hi) .{ 0x26, 0x26, 0x2e, 0xff } else .{ 0x18, 0x18, 0x1c, 0xff };
 }
 
-fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr: f32) ?[4]usize {
+/// Physical top-left-origin pixel rect `{x0, y0, x1, y1}` (exclusive max) covering `n.visible_bounds`
+/// in a `width` x `height` framebuffer at `dpr`, or `null` when nothing is visible.
+pub fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr: f32) ?[4]usize {
     if (!n.visible or width <= 0 or height <= 0) return null;
     const scale = @max(dpr, 0.001);
     const x0_f = @floor(n.visible_bounds.x * scale);
@@ -395,6 +402,8 @@ pub const AgentSession = struct {
     /// Non-negative monotonic floor offset applied over `clock.timeSecs()` for live interactive hosts.
     /// Remains `0.0` in pure headless sessions so `VirtualClock` timing is bit-identical.
     time_offset_secs: f64 = 0.0,
+    /// True while `export_frame` renders an out-of-band frame (suppresses `BackendHooks.frame_stepped`).
+    exporting: bool = false,
     pacer: loop_mod.FramePacer = .{},
     app: AppCallbacks,
     settled: bool = false,
@@ -471,6 +480,7 @@ pub const AgentSession = struct {
         const moving = self.app.update(self.app.ctx, dt, self.timeSecs(), self.clock.frame_index);
         self.settled = !moving;
         self.renderCurrent(backend);
+        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
         self.clock.step(1);
     }
 
@@ -718,12 +728,12 @@ pub const AgentSession = struct {
 
                 self.releaseActivePointer(.{ .backend = backend });
                 self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
-                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_down, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
                 if (kind == .drag) {
                     const fsteps: f32 = @floatFromInt(step.steps);
                     for (1..step.steps + 1) |si| {
                         const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods, allow_viewport);
+                        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 0, step.mods, allow_viewport);
                         self.stepOne(backend);
                     }
                 } else {
@@ -732,7 +742,7 @@ pub const AgentSession = struct {
                 }
                 const end_x = if (kind == .drag) start_x + step.dx else start_x;
                 const end_y = if (kind == .drag) start_y + step.dy else start_y;
-                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_up, end_x, end_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_up, end_x, end_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
                 self.stepOne(backend);
                 return .{ .hit_pos = .{ start_x, start_y } };
             },
@@ -1063,6 +1073,8 @@ pub const AgentSession = struct {
 
                 var restored = false;
                 errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null) catch {};
+                self.exporting = true;
+                defer self.exporting = false;
                 if (req.width != null or req.dpr != prev_vp.dpr) {
                     try backend.resize(backend.ctx, req.width orelse prev_vp.width, req.height orelse prev_vp.height, req.dpr);
                 }
@@ -1698,6 +1710,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
 test "AgentSession parses overloaded top-level act steps as drag count or batch array" {
     const DragApp = struct {
         drag_moves: u32 = 0,
+        last_button: ?host_mod.MouseButton = null,
 
         fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
             return false;
@@ -1715,6 +1728,7 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
             if (ev == .pointer_move and (ev.pointer_move.dx != 0 or ev.pointer_move.dy != 0)) {
                 self.drag_moves += 1;
             }
+            if (ev == .pointer_down) self.last_button = ev.pointer_down.button;
         }
     };
 
@@ -1759,6 +1773,8 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
         try sess.handleCommandJson(backend.hooks(), case.json, &out.writer);
         try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
         try std.testing.expectEqual(case.expected_moves, app.drag_moves);
+        // Agent presses must look like a real primary click (SDL maps the left button to `.left`).
+        try std.testing.expectEqual(@as(?host_mod.MouseButton, .left), app.last_button);
     }
 
     // Empty batch returns ok:true with steps_executed:0

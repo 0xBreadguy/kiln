@@ -11,6 +11,8 @@ const semantics_mod = @import("../layout/semantics.zig");
 const loop_mod = @import("kiln-core").loop;
 const viewport_mod = @import("../gfx/viewport.zig");
 const host_mod = @import("../host/host.zig");
+const gl = @import("../gfx/gl.zig").c;
+const readback_mod = @import("readback.zig");
 pub const session_mod = @import("session.zig");
 
 pub const MAX_VIEWPORT_DIM = session_mod.MAX_VIEWPORT_DIM;
@@ -49,6 +51,73 @@ pub const SessionConfig = struct {
     }
 };
 
+/// Streams privacy-masked frames of any GL framebuffer into a `std.Io.Writer` (e.g. `ffmpeg -f rawvideo`
+/// stdin) through a pipelined `ReadbackRing` (one frame of latency). Call `capture` from
+/// `BackendHooks.frame_stepped` (as `HeadlessDriver.recorder` does) so the recording holds exactly the
+/// frames the session steps, including every tick of agent `act` commands.
+pub const FrameRecorder = struct {
+    ring: readback_mod.ReadbackRing,
+    sink: *std.Io.Writer,
+    /// Frames written to `sink` so far.
+    frames: u64 = 0,
+    /// First readback or sink error; later frames are dropped and `finish` returns it.
+    err: ?anyerror = null,
+
+    const REDACT_COLOR = [4]f32{ 24.0 / 255.0, 24.0 / 255.0, 28.0 / 255.0, 1.0 }; // `secretHatchPixel` dark tone
+
+    /// `width` x `height` must match the captured framebuffer; `format` picks the ring layout
+    /// (top-row-first `rgba8` for `-pix_fmt rgba`, or GPU-packed `nv12` / `p010`). Needs a current GL context.
+    pub fn init(allocator: std.mem.Allocator, width: i32, height: i32, format: readback_mod.PixelFormat, sink: *std.Io.Writer) !FrameRecorder {
+        return .{ .ring = try readback_mod.ReadbackRing.init(allocator, width, height, format), .sink = sink };
+    }
+
+    pub fn deinit(self: *FrameRecorder) void {
+        self.ring.deinit();
+    }
+
+    /// Redacts `.secret` (solid fill) and `.hidden` (`clear_color`) rects of `sem` in `fbo` (the whole
+    /// frame when `sem.truncated`), queues it for readback, and writes the previous frame. Frames of
+    /// another size are skipped (compare `frames` with the steps taken to detect this). Leaves scissor
+    /// disabled, so GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
+    pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
+        if (self.err != null or std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) return;
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glEnable(gl.GL_SCISSOR_TEST);
+        if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |n| {
+            if (n.privacy == .public) continue;
+            const rect = session_mod.nodePhysicalRect(n, width, height, dpr) orelse continue;
+            fillRect(rect, height, if (n.privacy == .hidden) clear_color else REDACT_COLOR);
+        }
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        self.write(self.ring.pushTextureAndPop(color_tex, fbo));
+    }
+
+    /// Drains the in-flight frame and returns the total frames written, or the first error.
+    pub fn finish(self: *FrameRecorder) !u64 {
+        if (self.err == null) self.write(self.ring.flushLast());
+        return self.err orelse self.frames;
+    }
+
+    fn write(self: *FrameRecorder, popped: anyerror!?[]const u8) void {
+        const px = (popped catch |e| {
+            self.err = e;
+            return;
+        }) orelse return;
+        self.sink.writeAll(px) catch |e| {
+            self.err = e;
+            return;
+        };
+        self.frames += 1;
+    }
+
+    /// Clears top-left-origin physical rect `{x0, y0, x1, y1}` (GL scissor origin is bottom-left).
+    fn fillRect(r: [4]usize, height: i32, color: [4]f32) void {
+        gl.glScissor(@intCast(r[0]), height - @as(i32, @intCast(r[3])), @intCast(r[2] - r[0]), @intCast(r[3] - r[1]));
+        gl.glClearColor(color[0], color[1], color[2], color[3]);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    }
+};
+
 pub const HeadlessDriver = struct {
     allocator: std.mem.Allocator,
     egl: egl_mod.EglHeadless,
@@ -58,6 +127,8 @@ pub const HeadlessDriver = struct {
     dpr: f32,
     clear_color: [4]f32,
     output_dir_fd: std.Io.Dir,
+    /// When set, every frame the session steps (never `export_frame` renders) is captured into it.
+    recorder: ?*FrameRecorder = null,
 
     /// Opens and pins the output directory as a real OS directory descriptor at initialization
     /// (including `"."` when `output_dir == null`) so later `chdir()` or pathname swaps cannot
@@ -146,7 +217,15 @@ pub const HeadlessDriver = struct {
             .resize = resizeCb,
             .capture_png = capturePngCb,
             .probe_pixel = probePixelCb,
+            .frame_stepped = frameSteppedCb,
         };
+    }
+
+    fn frameSteppedCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, _: u64) void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        const rec = self.recorder orelse return;
+        rec.capture(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        self.renderer.invalidateGlState();
     }
 
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
@@ -219,31 +298,6 @@ pub const HeadlessDriver = struct {
 
     pub fn stepOne(self: *HeadlessDriver) void {
         self.session.stepOne(self.backendHooks());
-    }
-
-    /// Stream raw, top-row-first RGBA8 framebuffer pixels to a trusted local writer.
-    /// Before each update/render tick, the optional hook can inject input or pump a live session.
-    /// The output ordinal is independent of session ticks taken inside the hook. The caller
-    /// owns the writer and encoder. A write or hook error can leave a partial stream.
-    pub fn recordFrames(
-        self: *HeadlessDriver,
-        count: usize,
-        sink: *std.Io.Writer,
-        ctx: anytype,
-        comptime before_frame: ?*const fn (@TypeOf(ctx), *HeadlessDriver, usize) anyerror!void,
-    ) !void {
-        if (count == 0) return;
-        const width = self.egl.width;
-        const height = self.egl.height;
-        var ring = try @import("readback.zig").ReadbackRing.init(self.allocator, width, height, .rgba8);
-        defer ring.deinit();
-        for (0..count) |ordinal| {
-            if (before_frame) |prepare| try prepare(ctx, self, ordinal);
-            if (self.egl.width != width or self.egl.height != height) return error.RecordingSizeChanged;
-            self.stepOne();
-            if (try ring.pushAndPop(self.egl.fbo)) |pixels| try sink.writeAll(pixels);
-        }
-        if (try ring.flushLast()) |pixels| try sink.writeAll(pixels);
     }
 
     pub fn renderCurrent(self: *HeadlessDriver) void {
