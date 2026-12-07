@@ -70,6 +70,8 @@ pub const sdl = struct {
     pub const SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG: c_int = 0x0002;
     pub const SDL_WINDOW_FULLSCREEN: SDL_WindowFlags = 0x0000000000000001;
     pub const SDL_WINDOW_OPENGL: SDL_WindowFlags = 0x0000000000000002;
+    pub const SDL_WINDOW_OCCLUDED: SDL_WindowFlags = 0x4;
+    pub const SDL_WINDOW_MINIMIZED: SDL_WindowFlags = 0x40;
     pub const SDL_WINDOW_HIDDEN: SDL_WindowFlags = 0x0000000000000008;
     pub const SDL_WINDOW_BORDERLESS: SDL_WindowFlags = 0x0000000000000010;
     pub const SDL_WINDOW_RESIZABLE: SDL_WindowFlags = 0x0000000000000020;
@@ -245,6 +247,8 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GL_DestroyContext(context: SDL_GLContext) bool;
     pub extern "c" fn SDL_GL_MakeCurrent(window: ?*SDL_Window, context: SDL_GLContext) bool;
     pub extern "c" fn SDL_GL_SetSwapInterval(interval: c_int) bool;
+    pub extern "c" fn SDL_GetWindowFlags(window: ?*SDL_Window) SDL_WindowFlags;
+    pub extern "c" fn SDL_GetTicks() u64;
     pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
     pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
@@ -432,8 +436,14 @@ pub const DesktopWindow = struct {
         return sdl.SDL_SetClipboardText(z.ptr);
     }
 
+    /// Whether SDL currently considers this window a visible presentation target.
+    pub fn canPresent(self: *const DesktopWindow) bool {
+        const hidden = sdl.SDL_WINDOW_HIDDEN | sdl.SDL_WINDOW_MINIMIZED | sdl.SDL_WINDOW_OCCLUDED;
+        return sdl.SDL_GetWindowFlags(self.window) & hidden == 0;
+    }
+
     pub fn swapBuffers(self: *DesktopWindow) void {
-        _ = sdl.SDL_GL_SwapWindow(self.window);
+        if (self.canPresent()) _ = sdl.SDL_GL_SwapWindow(self.window);
     }
 
     /// Sets the minimum logical size of the window's client area (`0` removes the
@@ -463,6 +473,19 @@ pub const DesktopWindow = struct {
         var raw: sdl.SDL_Event = undefined;
         const got = if (timeout_ms == 0) sdl.SDL_PollEvent(&raw) else if (timeout_ms < 0) sdl.SDL_WaitEvent(&raw) else sdl.SDL_WaitEventTimeout(&raw, timeout_ms);
         return if (got) self.translate(&raw) else null;
+    }
+
+    /// Returns null on source readiness or timeout. The caller pumps the source after either.
+    /// During idle waits the kernel wakes for socket work; SDL is pumped at least every 16 ms.
+    pub fn nextEventWithWake(self: *DesktopWindow, timeout_ms: i32, source: host.WakeSource) ?host.Event {
+        if (timeout_ms == 0) return self.pollEvent();
+        const deadline = if (timeout_ms < 0) std.math.maxInt(u64) else sdl.SDL_GetTicks() +| @as(u64, @intCast(timeout_ms));
+        while (true) {
+            var raw: sdl.SDL_Event = undefined;
+            if (sdl.SDL_PollEvent(&raw)) return self.translate(&raw);
+            const remaining = deadline -| sdl.SDL_GetTicks();
+            if (remaining == 0 or source.wait(source.ctx, @intCast(@min(remaining, 16)))) return null;
+        }
     }
 
     pub fn pollEvent(self: *DesktopWindow) ?host.Event {

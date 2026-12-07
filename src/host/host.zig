@@ -1,6 +1,12 @@
 //! Backend-agnostic desktop/mobile window host & input event definitions.
 const std = @import("std");
 
+/// A host-owned readiness source. Wait at most timeout_ms, returning true to resume the host loop.
+pub const WakeSource = struct {
+    ctx: *anyopaque,
+    wait: *const fn (ctx: *anyopaque, timeout_ms: i32) bool,
+};
+
 pub const WindowConfig = struct {
     title: [:0]const u8 = "Kiln",
     width: i32 = 1280,

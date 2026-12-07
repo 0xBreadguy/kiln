@@ -1051,7 +1051,7 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
     while (running) {
-        const wait_ms = pacer.status.waitTimeoutMs();
+        const wait_ms = if (win.canPresent()) pacer.status.waitTimeoutMs() else 250;
         if (win.nextEvent(wait_ms)) |first_ev| {
             var ev: ?host_types.Event = first_ev;
             while (ev) |cur| : (ev = win.pollEvent()) {

@@ -119,6 +119,14 @@ const ClientSlot = struct {
         self.write_total_deadline_ns = null;
     }
 
+    fn pollFd(self: *const ClientSlot) std.c.pollfd {
+        return .{ .fd = self.fd, .events = if (self.hasPendingOut()) std.posix.POLL.OUT else std.posix.POLL.IN, .revents = 0 };
+    }
+
+    fn deadline(self: *const ClientSlot) u64 {
+        return @min(self.write_deadline_ns orelse std.math.maxInt(u64), self.write_total_deadline_ns orelse std.math.maxInt(u64));
+    }
+
     fn compactOut(self: *ClientSlot) void {
         if (self.out_offset == 0) return;
         const rem = self.out_buf.items.len - self.out_offset;
@@ -291,6 +299,32 @@ pub const LiveSocketServer = struct {
         return false;
     }
 
+    /// Borrow a readiness source for a desktop host on this server's owning thread.
+    pub fn wakeSource(self: *LiveSocketServer) kiln.host.types.WakeSource {
+        return .{ .ctx = self, .wait = waitCb };
+    }
+
+    fn waitCb(raw: *anyopaque, timeout_ms: i32) bool {
+        const self: *LiveSocketServer = @ptrCast(@alignCast(raw));
+        return self.waitForWork(timeout_ms);
+    }
+
+    /// Wait for accept, read, writable output, buffered requests or a stalled writer's deadline.
+    /// No session handlers run here. A negative timeout waits indefinitely.
+    pub fn waitForWork(self: *const LiveSocketServer, timeout_ms: i32) bool {
+        var fds: [MAX_CLIENTS + 1]std.c.pollfd = undefined;
+        fds[0] = .{ .fd = self.listen_fd, .events = std.posix.POLL.IN, .revents = 0 };
+        var deadline: u64 = std.math.maxInt(u64);
+        for (self.clients.items, fds[1..][0..self.clients.items.len]) |*slot, *pfd| {
+            if (!slot.hasPendingOut() and (slot.peer_eof or std.mem.findScalar(u8, slot.in_buf.items, '\n') != null)) return true;
+            deadline = @min(deadline, slot.deadline());
+            pfd.* = slot.pollFd();
+        }
+        const wait_ms = if (deadline == std.math.maxInt(u64)) timeout_ms else @min(if (timeout_ms < 0) std.math.maxInt(i32) else timeout_ms, remainingMs(deadline));
+        return std.c.poll(&fds, @intCast(self.clients.items.len + 1), wait_ms) != 0 or
+            (deadline != std.math.maxInt(u64) and monotonicNs() >= deadline);
+    }
+
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
     /// Returns the number of NDJSON commands processed during this poll.
     pub fn pollOnce(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks) usize {
@@ -317,16 +351,7 @@ pub const LiveSocketServer = struct {
 
         var pfds: [MAX_CLIENTS]std.c.pollfd = undefined;
         const n = @min(self.clients.items.len, MAX_CLIENTS);
-        for (0..n) |idx| {
-            const slot = &self.clients.items[idx];
-            const events: i16 = if (slot.hasPendingOut())
-                std.posix.POLL.OUT
-            else if (!slot.peer_eof)
-                std.posix.POLL.IN
-            else
-                0;
-            pfds[idx] = .{ .fd = slot.fd, .events = events, .revents = 0 };
-        }
+        for (self.clients.items[0..n], pfds[0..n]) |*slot, *pfd| pfd.* = slot.pollFd();
 
         while (true) {
             const rc = std.c.poll(&pfds, @intCast(n), 0);
@@ -357,15 +382,7 @@ pub const LiveSocketServer = struct {
                     }
                 }
                 if (!close_client and slot.hasPendingOut()) {
-                    const now_ns = monotonicNs();
-                    if (slot.write_deadline_ns) |deadline| {
-                        if (now_ns >= deadline) close_client = true;
-                    }
-                    if (!close_client) {
-                        if (slot.write_total_deadline_ns) |total_deadline| {
-                            if (now_ns >= total_deadline) close_client = true;
-                        }
-                    }
+                    close_client = monotonicNs() >= slot.deadline();
                 }
             }
 
@@ -1454,8 +1471,7 @@ test "LiveSocketServer round-trips CpuDriver snapshot/act, discovers live socket
     while (pumped == 0 and spins < 400) : (spins += 1) {
         pumped += srv.pollOnceWithHandler(&drv, CpuDriver.handleCommandJson);
         if (pumped == 0) {
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 5);
+            _ = srv.waitForWork(5);
         }
     }
     thr.join();
@@ -1726,14 +1742,20 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
 
     // Four bytes per pump, even when the kernel has room for the whole response.
     {
+        try std.testing.expect(!srv.waitForWork(0));
         const client = try connectTestUnixSocket(srv.path());
+        try std.testing.expect(srv.waitForWork(0));
+        _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
+        try std.testing.expect(!srv.waitForWork(0));
         defer _ = std.c.close(client);
         try writeDeadline(client, "ping\n", null);
+        try std.testing.expect(srv.waitForWork(0));
         srv.write_budget_bytes = 4;
         try std.testing.expectEqual(@as(usize, 1), srv.pollOnceWithHandler(&handler, EchoBig.handle));
         const response = "{\"ok\":true,\"pong\":true}\n";
         try std.testing.expectEqual(response.len - 4, srv.clients.items[0].pendingOutLen());
         try std.testing.expect(srv.hasPendingWrites());
+        try std.testing.expect(srv.waitForWork(0));
         srv.write_budget_bytes = response.len;
         _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
         try std.testing.expect(!srv.hasPendingWrites());
@@ -1749,8 +1771,7 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
     var accept_spins: usize = 0;
     while (srv.clientCount() == 0 and accept_spins < 100) : (accept_spins += 1) {
         _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
     _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1811,8 +1832,7 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
         const dt_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
         try std.testing.expect(dt_ms < 100);
         if (handled > 0) break;
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     thr.join();
     try std.testing.expect(job.err == null);
@@ -1887,8 +1907,7 @@ test "permanently stalled client is dropped after write_timeout_ms without stall
     var spins: usize = 0;
     while (srv.clientCount() == 0 and spins < 100) : (spins += 1) {
         _ = srv.pollOnceWithHandler(&handler, BigResp.handle);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
     _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1918,8 +1937,7 @@ test "permanently stalled client is dropped after write_timeout_ms without stall
         _ = srv.pollOnceWithHandler(&handler, BigResp.handle);
         const dt_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
         try std.testing.expect(dt_ms < 50);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 5);
+        _ = srv.waitForWork(5);
     }
     try std.testing.expectEqual(@as(usize, 0), srv.clientCount());
 }
@@ -1960,8 +1978,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         var spins: usize = 0;
         while (srv.clientCount() == 0 and spins < 100) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
         _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1991,8 +2008,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         while (spins < 50) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
             if (srv.clientCount() == 0 and spins > 5) break;
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         try std.testing.expectEqual(@as(usize, 0), srv.clientCount());
     }
@@ -2010,8 +2026,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
             var s: usize = 0;
             while (srv.clientCount() < filled and s < 50) : (s += 1) {
                 _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.c.poll(&pfd, 1, 2);
+                _ = srv.waitForWork(2);
             }
         }
         try std.testing.expectEqual(MAX_CLIENTS, srv.clientCount());
@@ -2035,8 +2050,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         var s: usize = 0;
         while (s < 100 and !rj.done.load(.acquire)) : (s += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         thr.join();
         try std.testing.expect(rj.err != null);
@@ -2121,8 +2135,7 @@ test "oversized input line returns line_too_long and preserves subsequent comman
     while (handled < 2 and spins < 400) : (spins += 1) {
         handled += srv.pollOnceWithHandler(&handler, Echo.handle);
         if (handled < 2) {
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 5);
+            _ = srv.waitForWork(5);
         }
     }
     thr.join();
@@ -2249,8 +2262,7 @@ test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max
             while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
                 _ = srv.pollOnceWithHandler(&handler, Echo.handle);
                 if (!job.done.load(.acquire)) {
-                    var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                    _ = std.c.poll(&pfd, 1, 2);
+                    _ = srv.waitForWork(2);
                 }
             }
             thr.join();
@@ -2335,8 +2347,7 @@ test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max
         while (!job.done.load(.acquire) and spins < 400) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, Echo.handle);
             if (!job.done.load(.acquire)) {
-                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.c.poll(&pfd, 1, 5);
+                _ = srv.waitForWork(5);
             }
         }
         thr.join();

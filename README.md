@@ -56,7 +56,7 @@ Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route truste
 
 For clipped semantic targets, supply `AppCallbacks.scroll_into_view` to adjust app-owned scroll state. Kiln re-resolves the target after layout.
 
-Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal or expired transport deadline reports `host_unresponsive`.
+An SDL host can wait with `win.nextEventWithWake(timeout_ms, server.wakeSource())`, then pump the server. Window swaps skip hidden, minimized and occluded surfaces. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal or expired transport deadline reports `host_unresponsive`.
 
 A few highlights worth calling out:
 
