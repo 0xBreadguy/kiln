@@ -18,6 +18,8 @@ Kiln splits into four modules in `build.zig` so unused layers cost **zero bytes 
 | `kiln` | Native (`link_libc = true`) | Re-exports `kiln-core`, plus `layout.{clay,custom,semantics}`, `gfx.*`, `text.{atlas,wrap}`, `host.{types,sdl3}`, `headless.{egl,readback,png,session,cpu_driver,driver}`, `pool` |
 | `kiln-agent` | Host / Desktop (`link_libc = true`) | Live per-user `0o700`/`0o600` Unix-domain socket (`LiveSocketServer`, `sendLine`, `discoverSocket`) + embeddable stdio JSON-RPC 2.0 `McpServer` |
 
+**Stability:** `kiln`, `kiln-core`, and `kiln-behaviors` are semver-stable from `v1.0.0`. `kiln-agent` is experimental (may change in minor releases), and `layout.clay`, `gfx.gl`, and `host.sdl3` are thin upstream bindings outside the semver promise. See the README's "Stability & versioning" section.
+
 Apps own **domain state, focus ownership, and visual styling**. Never expect Kiln to own a global focus manager or themed widget kit.
 
 ## 2. Build Wiring (`build.zig`)
