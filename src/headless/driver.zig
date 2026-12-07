@@ -23,6 +23,8 @@ pub const MAX_ACTION_DELTA = session_mod.MAX_ACTION_DELTA;
 pub const MAX_LINE_BYTES: usize = 256 * 1024;
 
 pub const AppCallbacks = session_mod.AppCallbacks;
+pub const BatchBegin = session_mod.BatchBegin;
+pub const BatchEnd = session_mod.BatchEnd;
 pub const SemanticAction = session_mod.SemanticAction;
 pub const ActionResult = session_mod.ActionResult;
 pub const PolicyAction = session_mod.PolicyAction;
@@ -156,7 +158,7 @@ pub const HeadlessDriver = struct {
             .fb_h = self.egl.height,
             .dpr = self.dpr,
             .clear_color = self.clear_color,
-            .time_secs = self.session.clock.timeSecs(),
+            .time_secs = self.session.timeSecs(),
             .dt_secs = self.session.clock.dtSecs(),
             .frame_index = self.session.clock.frame_index,
             .headless = true,
@@ -183,9 +185,10 @@ pub const HeadlessDriver = struct {
         delta: [2]f32,
         button: u8,
         mods: u8,
+        source: host_mod.InputSource,
     ) bool {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        return self.renderer.routeViewportInputChecked(self.layout_ctx, &self.session.semantics, kind, x, y, delta, button, mods);
+        return self.renderer.routeViewportInputCheckedWithSource(self.layout_ctx, &self.session.semantics, kind, x, y, delta, button, mods, source);
     }
 
     fn resizeCb(raw: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void {

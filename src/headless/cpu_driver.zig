@@ -134,8 +134,7 @@ pub const CpuDriver = struct {
     }
 
     pub fn seekTimeMs(self: *CpuDriver, time_ms: f64) void {
-        self.session.clock.seekTimeMs(time_ms);
-        self.stepOne();
+        self.session.seekTimeMs(self.backendHooks(), time_ms);
     }
 
     pub fn settle(self: *CpuDriver, max_frames: u64) u64 {

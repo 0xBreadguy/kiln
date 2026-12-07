@@ -6,6 +6,7 @@ const std = @import("std");
 const gl_mod = @import("gl.zig");
 const shaders_mod = @import("shaders.zig");
 const semantics_mod = @import("../layout/semantics.zig");
+const host_mod = @import("../host/host.zig");
 
 pub const LogicalRect = struct { x: f32, y: f32, w: f32, h: f32 };
 pub const PixelRect = struct { x: i32, y: i32, w: i32, h: i32 }; // GL bottom-left origin
@@ -44,6 +45,8 @@ pub const ViewportInput = struct {
     delta: [2]f32 = .{ 0, 0 },
     button: u8 = 0,
     modifiers: u8 = 0,
+    /// Input provenance (`.user`, `.agent`, or `.programmatic`).
+    source: host_mod.InputSource = .user,
 };
 
 pub const CompositeResult = union(enum) {
@@ -111,4 +114,15 @@ test "mapPointerToViewport maps in-bounds logical points to normalized [0..1] UV
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), uv[0], 1e-5);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), uv[1], 1e-5);
     try std.testing.expectEqual(@as(?[2]f32, null), mapPointerToViewport(r, 99.9, 250));
+}
+
+test "ViewportInput defaults source to .user and preserves explicit InputSource" {
+    const def: ViewportInput = .{ .kind = .pointer_down, .uv = .{ 0.5, 0.5 } };
+    try std.testing.expectEqual(host_mod.InputSource.user, def.source);
+
+    const agent_in: ViewportInput = .{ .kind = .pointer_move, .uv = .{ 0.25, 0.75 }, .source = .agent };
+    try std.testing.expectEqual(host_mod.InputSource.agent, agent_in.source);
+
+    const prog_in: ViewportInput = .{ .kind = .wheel, .uv = .{ 0.5, 0.5 }, .source = .programmatic };
+    try std.testing.expectEqual(host_mod.InputSource.programmatic, prog_in.source);
 }
