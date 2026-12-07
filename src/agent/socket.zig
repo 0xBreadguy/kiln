@@ -642,6 +642,15 @@ pub fn sendLine(
     });
 }
 
+fn connectError(err: std.c.E) anyerror {
+    return switch (err) {
+        .NOENT => error.SocketNotFound,
+        .CONNREFUSED => error.ConnectionRefused,
+        .TIMEDOUT => error.ConnectTimeout,
+        else => error.ConnectFailed,
+    };
+}
+
 /// Same as `sendLine`, with configurable `timeout_ms` and `max_line_bytes`.
 pub fn sendLineWithOptions(
     allocator: std.mem.Allocator,
@@ -684,7 +693,7 @@ pub fn sendLineWithOptions(
             _ = std.c.poll(&dummy, 0, wait_ms);
             continue;
         }
-        if (e != .INPROGRESS) return error.ConnectFailed;
+        if (e != .INPROGRESS) return connectError(e);
         while (true) {
             const rem_ms = remainingMs(deadline_ns);
             var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
@@ -696,9 +705,8 @@ pub fn sendLineWithOptions(
             }
             var so_err: c_int = 0;
             var so_len: std.c.socklen_t = @sizeOf(c_int);
-            if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0 or so_err != 0) {
-                return error.ConnectFailed;
-            }
+            if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0) return error.ConnectFailed;
+            if (so_err != 0) return connectError(@fromBackingInt(@intCast(so_err)));
             break;
         }
         break;
@@ -708,14 +716,12 @@ pub fn sendLineWithOptions(
     if (!peerUidMatches(fd, std.c.getuid())) return error.InsecureSocket;
 
     const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-    if (!writeAllDeadline(fd, trimmed, deadline_ns) or !writeAllDeadline(fd, "\n", deadline_ns)) {
-        return error.WriteFailed;
-    }
+    try writeDeadline(fd, trimmed, deadline_ns);
+    try writeDeadline(fd, "\n", deadline_ns);
 
     var resp: std.ArrayList(u8) = .empty;
     errdefer resp.deinit(allocator);
     var buf: [4096]u8 = undefined;
-    var got_newline = false;
     while (true) {
         const rem_ms = remainingMs(deadline_ns);
         var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -734,13 +740,12 @@ pub fn sendLineWithOptions(
                 const allowed = max_line_bytes + has_cr;
                 if (resp.items.len > allowed or nl > allowed - resp.items.len) return error.ResponseTooLong;
                 try resp.appendSlice(allocator, chunk[0..nl]);
-                got_newline = true;
                 break;
             }
             if (unterminatedExceedsLimit(resp.items.len, chunk, max_line_bytes)) return error.ResponseTooLong;
             try resp.appendSlice(allocator, chunk);
         } else if (n == 0) {
-            if (resp.items.len == 0 and !got_newline) return error.UnexpectedEof;
+            if (resp.items.len == 0) return error.UnexpectedEof;
             break;
         } else {
             const e = std.c.errno(n);
@@ -1137,7 +1142,7 @@ fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void
 
     var parent_vdir = openVerifiedDirDetailed(allocator, parent_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotFound => return error.ConnectFailed,
+        error.NotFound => return error.SocketNotFound,
         error.Insecure => return error.InsecureSocket,
     };
     defer parent_vdir.close();
@@ -1146,7 +1151,7 @@ fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void
     defer allocator.free(base_z);
 
     const est = statAtNoFollowDetailed(parent_vdir.fd, base_z) catch |err| switch (err) {
-        error.FileNotFound => return error.ConnectFailed,
+        error.FileNotFound => return error.SocketNotFound,
         error.StatFailed => return error.InsecureSocket,
     };
     if ((est.mode & std.c.S.IFMT) != std.c.S.IFSOCK) return error.InsecureSocket;
@@ -1372,6 +1377,11 @@ fn remainingMs(deadline_ns: ?u64) i32 {
 }
 
 fn writeAllDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) bool {
+    writeDeadline(fd, data, deadline_ns) catch return false;
+    return true;
+}
+
+fn writeDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) error{ WriteFailed, WriteTimeout }!void {
     var off: usize = 0;
     while (off < data.len) {
         const rc = sendNoSigpipe(fd, data[off..]);
@@ -1379,27 +1389,26 @@ fn writeAllDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) bool {
             off += @intCast(rc);
             continue;
         }
-        if (rc == 0) return false;
+        if (rc == 0) return error.WriteFailed;
         const e = std.c.errno(rc);
         if (e == .INTR) continue;
         if (e == .AGAIN) {
             const rem_ms = remainingMs(deadline_ns);
-            if (rem_ms == 0) return false;
+            if (rem_ms == 0) return error.WriteTimeout;
             var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
             const prc = std.c.poll(&pfd, 1, rem_ms);
-            if (prc == 0) return false;
+            if (prc == 0) return error.WriteTimeout;
             if (prc < 0) {
                 if (std.c.errno(prc) == .INTR) continue;
-                return false;
+                return error.WriteFailed;
             }
             if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
-                return false;
+                return error.WriteFailed;
             }
             continue;
         }
-        return false;
+        return error.WriteFailed;
     }
-    return true;
 }
 
 test "LiveSocketServer round-trips CpuDriver snapshot/act, discovers live socket, and cleans stale sockets" {
@@ -2624,10 +2633,14 @@ test "discoverSocket, cleanupStaleSockets, and sendLine reject permissive dirs, 
         try std.testing.expectError(error.InsecureSocket, sendLine(alloc, fifo_sock_abs, "ping", 200));
     }
 
-    // 7. Missing socket inside a valid 0o700 dir still returns ConnectFailed, and embedded NUL returns InsecureSocket.
-    const missing_sock = try std.fmt.allocPrint(alloc, "{s}/does-not-exist.sock", .{dir_abs});
+    // A missing node and a securely owned socket with no listener have different remedies.
+    const missing_sock = try std.fmt.allocPrintSentinel(alloc, "{s}/does-not-exist.sock", .{dir_abs}, 0);
     defer alloc.free(missing_sock);
-    try std.testing.expectError(error.ConnectFailed, sendLine(alloc, missing_sock, "ping", 200));
+    try std.testing.expectError(error.SocketNotFound, sendLine(alloc, missing_sock, "ping", 200));
+    try bindAndCloseStaleSocket(missing_sock);
+    defer _ = std.c.unlink(missing_sock);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(missing_sock, 0o600));
+    try std.testing.expectError(error.ConnectionRefused, sendLine(alloc, missing_sock, "ping", 200));
     try std.testing.expectError(error.InsecureSocket, sendLine(alloc, "/tmp/bad\x00.sock", "ping", 200));
 }
 

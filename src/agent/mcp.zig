@@ -442,10 +442,22 @@ pub const McpServer = struct {
             },
             .unix_socket => |us| {
                 const max_line_bytes = try socket_mod.validateMaxLineBytes(us.max_line_bytes orelse self.cfg.max_line_bytes);
-                return try socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
+                return socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
                     .timeout_ms = us.timeout_ms,
                     .max_line_bytes = max_line_bytes,
-                });
+                }) catch |err| {
+                    const code = switch (err) {
+                        error.SocketNotFound => "socket_not_found",
+                        error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout => "host_unresponsive",
+                        else => return err,
+                    };
+                    return std.json.Stringify.valueAlloc(self.allocator, .{
+                        .ok = false,
+                        .@"error" = code,
+                        .cause = @errorName(err),
+                        .socket_path = us.socket_path,
+                    }, .{});
+                };
             },
         }
     }
@@ -1850,6 +1862,14 @@ test "McpServer configurable max_line_bytes validation, enforcement, and >256 Ki
         .max_line_bytes = 512 * 1024,
     });
     defer srv.deinit();
+
+    var idle = McpServer.init(alloc, .{ .transport = .{ .unix_socket = .{ .socket_path = srv.path(), .timeout_ms = 10 } } });
+    const idle_response = try idle.dispatchKilnCommand("{\"op\":\"snapshot\"}");
+    defer alloc.free(idle_response);
+    const idle_payload = try std.json.parseFromSlice(std.json.Value, alloc, idle_response, .{});
+    defer idle_payload.deinit();
+    try std.testing.expectEqualStrings("host_unresponsive", idle_payload.value.object.get("error").?.string);
+    try std.testing.expectEqualStrings(srv.path(), idle_payload.value.object.get("socket_path").?.string);
 
     const BigBackend = struct {
         blob: [350 * 1024]u8 = @splat('S'),
