@@ -1064,6 +1064,40 @@ fn checkProgramBinaryCache(allocator: std.mem.Allocator, caps: kiln.gfx.gl.GlCap
     if (warm.hits != 1 or warm.misses != 0) return fail("warm link: hits={d} misses={d}, want 1/0", .{ warm.hits, warm.misses });
 }
 
+fn checkInvalidateFramebuffer(main_fbo: gl.GLuint) !void {
+    if (comptime !@hasDecl(gl, "glInvalidateFramebuffer")) return;
+    comptime {
+        std.debug.assert(@TypeOf(gl.glInvalidateFramebuffer) == fn (gl.GLenum, gl.GLsizei, [*c]const gl.GLenum) callconv(.c) void);
+        std.debug.assert(@TypeOf(gl.glInvalidateSubFramebuffer) == fn (gl.GLenum, gl.GLsizei, [*c]const gl.GLenum, gl.GLint, gl.GLint, gl.GLsizei, gl.GLsizei) callconv(.c) void);
+    }
+    // Exercise both GLES 3.0 tile-discard entry points on a scratch FBO so Linux Mesa CI
+    // proves the C ABI bindings link and execute cleanly with zero GL errors.
+    var fbo: gl.GLuint = 0;
+    var tex: gl.GLuint = 0;
+    gl.glGenFramebuffers(1, &fbo);
+    defer gl.glDeleteFramebuffers(1, &fbo);
+    gl.glGenTextures(1, &tex);
+    defer gl.glDeleteTextures(1, &tex);
+
+    var prev_tex: gl.GLint = 0;
+    gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &prev_tex);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
+    defer gl.glBindTexture(gl.GL_TEXTURE_2D, @intCast(prev_tex));
+    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 16, 16, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+    defer gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, main_fbo);
+    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex, 0);
+    if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
+        return fail("invalidate scratch FBO incomplete", .{});
+    }
+
+    const attachments = [_]gl.GLenum{ gl.GL_COLOR_ATTACHMENT0, gl.GL_DEPTH_STENCIL_ATTACHMENT };
+    gl.glInvalidateSubFramebuffer(gl.GL_FRAMEBUFFER, attachments.len, &attachments, 0, 0, 8, 8);
+    gl.glInvalidateFramebuffer(gl.GL_FRAMEBUFFER, attachments.len, &attachments);
+    try expectNoGlError("glInvalidateFramebuffer / glInvalidateSubFramebuffer");
+}
+
 /// Runs every renderer-extension GPU check on its own headless context.
 /// Call before creating any other GL context; returns an error on the first failed check.
 pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []const u8) !void {
@@ -1090,6 +1124,7 @@ pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []cons
     try checkClip(env);
     try checkImages(env);
     try checkProgramBinaryCache(allocator, r.caps);
+    try checkInvalidateFramebuffer(env.fbo);
     try expectNoGlError("renderer extension checks");
 
     std.debug.print(
