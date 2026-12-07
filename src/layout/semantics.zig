@@ -173,6 +173,10 @@ inline fn isFloatingRank(packed_rank: u32) bool {
 pub const SemanticWriter = struct {
     tree: *SemanticTree,
     clip_bounds: Bounds,
+    /// When true, emitted nodes inherit occlusion (for viewports behind a modal barrier or
+    /// callers explicitly emitting occluded viewport children). Occluded emitted nodes never
+    /// establish a new modal barrier or steal focus from an active node.
+    occluded: bool = false,
     /// When set, `emit()` appends in O(1) and `finish()` rotates the emitted slice into this
     /// paint-order index in a single O(N + K) pass so `ViewportHooks.describe` children sit
     /// immediately after their owning `GpuViewport` and behind later floating overlays/modals.
@@ -196,6 +200,7 @@ pub const SemanticWriter = struct {
             .visible_bounds = vis_bounds,
             .visible = vis,
             .clipped = clipped,
+            .occluded = self.occluded,
             .focused = ann.focused,
             .disabled = ann.disabled or self.owner_disabled,
             .modal = ann.modal,
@@ -212,18 +217,33 @@ pub const SemanticWriter = struct {
             // Append BEFORE mutating earlier nodes or modal offsets so an OOM leaves tree state clean.
             if (!self.tree.appendRaw(resolved, self.owner_clay_id, self.paint_rank)) return;
             const prev_emitted = self.emitted_count;
-            if (resolved.modal and resolved.visible) {
+            if (resolved.modal and resolved.visible and !resolved.occluded) {
                 for (self.tree.nodes.items[0..clamped_idx]) |*prev| prev.occluded = true;
-                if (!before_later_modal) {
-                    const tail_start = self.tree.nodes.items.len - 1 - prev_emitted;
-                    const tail_end = self.tree.nodes.items.len - 1;
-                    for (self.tree.nodes.items[tail_start..tail_end]) |*prev| prev.occluded = true;
-                    self.emitted_modal_offset = prev_emitted;
-                }
+                const tail_start = self.tree.nodes.items.len - 1 - prev_emitted;
+                const tail_end = self.tree.nodes.items.len - 1;
+                for (self.tree.nodes.items[tail_start..tail_end]) |*prev| prev.occluded = true;
+                self.emitted_modal_offset = prev_emitted;
             }
-            if (resolved.focused and self.tree.focus_id == null) {
-                self.tree.focus_id = resolved.id;
-                self.tree.focus_privacy = resolved.privacy;
+            if (resolved.focused) {
+                if (resolved.occluded) {
+                    if (self.tree.focus_id == null) {
+                        self.tree.focus_id = resolved.id;
+                        self.tree.focus_privacy = resolved.privacy;
+                    }
+                } else {
+                    const base_len = self.tree.nodes.items.len - 1 - prev_emitted;
+                    var has_later_focus = false;
+                    for (self.tree.nodes.items[clamped_idx..base_len]) |later| {
+                        if (later.focused) {
+                            has_later_focus = true;
+                            break;
+                        }
+                    }
+                    if (!has_later_focus) {
+                        self.tree.focus_id = resolved.id;
+                        self.tree.focus_privacy = resolved.privacy;
+                    }
+                }
             }
             self.emitted_count = prev_emitted + 1;
         } else {
@@ -277,6 +297,9 @@ pub const SemanticTree = struct {
     focus_id: ?[]const u8 = null,
     focus_privacy: Privacy = .public,
     modal_barrier_index: ?usize = null,
+    /// Number of nodes already present in `nodes` when `resolve()` ran, so `viewportWriter()`
+    /// does not treat pre-resolve rank-0 nodes as painting above ranked Clay elements.
+    pre_resolve_len: usize = 0,
     /// Set to `true` whenever any arena allocation in this frame's semantic tree fails
     /// (`dupe`, `annotate`, `resolve`, `appendResolved`, `SemanticWriter.emit`).
     /// Reset to `false` on `reset()`. Privacy-sensitive capture/probe paths fail closed while `true`.
@@ -301,6 +324,7 @@ pub const SemanticTree = struct {
         self.focus_id = null;
         self.focus_privacy = .public;
         self.modal_barrier_index = null;
+        self.pre_resolve_len = 0;
         self.truncated = false;
     }
 
@@ -382,11 +406,11 @@ pub const SemanticTree = struct {
             return false;
         };
 
-        if (node.modal and node.visible) {
+        if (node.modal and node.visible and !node.occluded) {
             for (self.nodes.items) |*prev| prev.occluded = true;
             self.modal_barrier_index = self.nodes.items.len;
         }
-        if (node.focused) {
+        if (node.focused and (!node.occluded or self.focus_id == null)) {
             self.focus_id = node.id;
             self.focus_privacy = node.privacy;
         }
@@ -442,28 +466,48 @@ pub const SemanticTree = struct {
         const vp_rank = unpackRank(vp_packed);
         var insert_index: ?usize = null;
         var owner_disabled = false;
+        var last_owner_idx: ?usize = null;
         if (clay_id != 0) {
             for (self.clay_ids.items, 0..) |cid, i| {
-                if (cid == clay_id and self.nodes.items[i].disabled) {
-                    owner_disabled = true;
-                    break;
+                if (cid == clay_id) {
+                    last_owner_idx = i;
+                    if (self.nodes.items[i].disabled) owner_disabled = true;
                 }
             }
         }
         if (vp_rank != 0) {
+            const scan_start = @min(self.pre_resolve_len, self.paint_ranks.items.len);
             var idx: usize = self.nodes.items.len;
-            for (self.paint_ranks.items, 0..) |r, i| {
+            for (self.paint_ranks.items[scan_start..], scan_start..) |r, i| {
                 const ur = unpackRank(r);
-                if (ur != 0 and ur > vp_rank) {
+                const eff_r: u32 = if (ur == 0) std.math.maxInt(u32) else ur;
+                if (eff_r > vp_rank) {
                     idx = i;
                     break;
                 }
             }
             if (idx < self.nodes.items.len) insert_index = idx;
+        } else if (last_owner_idx) |owner_idx| {
+            if (owner_idx + 1 < self.nodes.items.len) insert_index = owner_idx + 1;
         }
+        const occluded = blk: {
+            if (self.modal_barrier_index) |m| {
+                if (insert_index) |idx| {
+                    break :blk idx <= m;
+                }
+                if (last_owner_idx) |owner_idx| {
+                    break :blk self.nodes.items[owner_idx].occluded;
+                }
+                if (vp_rank == 0 and self.truncated) {
+                    break :blk true;
+                }
+            }
+            break :blk false;
+        };
         return .{
             .tree = self,
             .clip_bounds = clip_bounds,
+            .occluded = occluded,
             .insert_index = insert_index,
             .owner_clay_id = clay_id,
             .paint_rank = vp_packed,
@@ -493,6 +537,7 @@ pub const SemanticTree = struct {
             }
         }
 
+        self.pre_resolve_len = self.nodes.items.len;
         const pending_len = self.pending.items.len;
         if (pending_len == 0) return;
 
@@ -1843,5 +1888,440 @@ test "SemanticTree sets truncated on arena OOM across annotate, dupe, resolve, a
         try tree.writeNodesJson(&json_buf.writer, true);
         var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.written(), .{});
         parsed.deinit();
+    }
+}
+
+test "SemanticWriter modal occlusion edge cases: direct occluded, manual modal, nested/clipped modals, focus, and duplicate clay_id" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, dummyMeasure, null);
+    defer layout.deinit();
+
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    // 1. Direct SemanticWriter with `.occluded = true` and appendResolved with `.occluded = true`:
+    //    must NOT establish a new modal barrier, must NOT occlude active modal controls,
+    //    must NOT steal focus from an active control, and must be skipped by hitTest/hitTestAll.
+    {
+        tree.reset();
+        const full = Bounds{ .x = 0, .y = 0, .w = 800, .h = 600 };
+        var base_w = SemanticWriter{ .tree = &tree, .clip_bounds = full };
+        base_w.emit(.{ .id = "bg.btn", .role = .button, .actions = .{ .click = true } }, .{ .x = 10, .y = 10, .w = 80, .h = 40 });
+        base_w.emit(.{ .id = "modal.dlg", .role = .dialog, .modal = true }, .{ .x = 100, .y = 100, .w = 300, .h = 200 });
+        base_w.emit(.{ .id = "modal.ok", .role = .button, .focused = true, .actions = .{ .click = true } }, .{ .x = 120, .y = 120, .w = 100, .h = 40 });
+        const orig_barrier = tree.modal_barrier_index;
+        try std.testing.expectEqual(@as(?usize, 1), orig_barrier);
+
+        // Occluded SemanticWriter emitting a node marked `.modal = true` and `.focused = true`
+        // at the same coordinates as `modal.ok`.
+        var occ_w = SemanticWriter{ .tree = &tree, .clip_bounds = full, .occluded = true };
+        occ_w.emit(.{
+            .id = "stage.camera_focus",
+            .role = .viewport_object,
+            .modal = true,
+            .focused = true,
+            .actions = .{ .click = true },
+        }, .{ .x = 120, .y = 120, .w = 100, .h = 40 });
+
+        // Direct appendResolved with `.occluded = true, .modal = true, .focused = true`.
+        const box = Bounds{ .x = 120, .y = 120, .w = 100, .h = 40 };
+        tree.appendResolved(.{
+            .id = "stage.direct_occ",
+            .role = .viewport_object,
+            .label = "",
+            .value = "",
+            .bounds = box,
+            .visible_bounds = box,
+            .visible = true,
+            .clipped = false,
+            .occluded = true,
+            .focused = true,
+            .disabled = false,
+            .modal = true,
+            .actions = .{ .click = true },
+        });
+
+        try std.testing.expectEqual(orig_barrier, tree.modal_barrier_index);
+        try std.testing.expect(!tree.find("modal.dlg").?.occluded);
+        try std.testing.expect(!tree.find("modal.ok").?.occluded);
+        try std.testing.expect(tree.find("stage.camera_focus").?.occluded);
+        try std.testing.expect(tree.find("stage.direct_occ").?.occluded);
+        try std.testing.expectEqualStrings("modal.ok", tree.publicFocusId().?);
+        try std.testing.expectEqualStrings("modal.ok", tree.hitTest(150, 140).?.id);
+        try std.testing.expectEqualStrings("modal.ok", tree.hitTestAll(150, 140).?.id);
+    }
+
+    // 2. Manually appended modal (`paint_rank == 0`) after `resolve(layout)` still occludes
+    //    viewportWriter children (both annotated and unannotated viewports).
+    {
+        layout.beginLayout();
+        tree.reset();
+        const vp_id = clay_mod.id("stage.viewport");
+        const unann_vp = clay_mod.id("stage.unannotated");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(300) } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = unann_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(300) } } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        const mb = Bounds{ .x = 100, .y = 100, .w = 200, .h = 150 };
+        tree.appendResolved(.{
+            .id = "manual.modal",
+            .role = .dialog,
+            .label = "Manual Modal",
+            .value = "",
+            .bounds = mb,
+            .visible_bounds = mb,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .modal = true,
+            .actions = .{},
+        });
+
+        var w1 = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 300, .h = 300 });
+        try std.testing.expect(w1.occluded);
+        w1.emit(.{ .id = "stage.focus_1", .role = .viewport_object, .modal = true, .actions = .{ .click = true } }, .{ .x = 20, .y = 20, .w = 60, .h = 60 });
+        w1.finish();
+
+        var w2 = tree.viewportWriter(unann_vp.id, .{ .x = 300, .y = 0, .w = 300, .h = 300 });
+        try std.testing.expect(w2.occluded);
+        w2.emit(.{ .id = "stage.focus_2", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 320, .y = 20, .w = 60, .h = 60 });
+        w2.finish();
+
+        try std.testing.expect(tree.find("stage.viewport").?.occluded);
+        try std.testing.expect(tree.find("stage.focus_1").?.occluded);
+        try std.testing.expect(tree.find("stage.focus_2").?.occluded);
+        try std.testing.expect(!tree.find("manual.modal").?.occluded);
+        try std.testing.expect(tree.hitTest(50, 50) == null);
+        try std.testing.expect(tree.hitTest(350, 50) == null);
+    }
+
+    // 3. Nested modals + non-visible/clipped modal + modal-hosted viewport focus precedence.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const bg_vp = clay_mod.id("nested.bg_vp");
+        const m1_id = clay_mod.id("nested.m1");
+        const m1_vp = clay_mod.id("nested.m1_vp");
+        const m2_id = clay_mod.id("nested.m2");
+        const m2_vp = clay_mod.id("nested.m2_vp");
+        const m2_close = clay_mod.id("nested.m2_close");
+        const m3_clipped = clay_mod.id("nested.m3_offscreen");
+
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = bg_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(bg_vp, .{ .id = "nested.bg_vp", .role = .viewport, .focused = true, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+
+        clay_mod.openElement(.{
+            .id = m1_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(400), .height = clay_mod.sizingFixed(300) } },
+            .floating = .{ .offset = .{ .x = 50, .y = 50 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(m1_id, .{ .id = "nested.m1", .role = .dialog, .modal = true });
+        clay_mod.openElement(.{ .id = m1_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(150) } } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+
+        clay_mod.openElement(.{
+            .id = m2_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(220) }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM },
+            .floating = .{ .offset = .{ .x = 200, .y = 150 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(m2_id, .{ .id = "nested.m2", .role = .dialog, .modal = true });
+        clay_mod.openElement(.{ .id = m2_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(180), .height = clay_mod.sizingFixed(120) } } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = m2_close, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(36) } } });
+        tree.annotate(m2_close, .{ .id = "nested.m2_close", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+
+        // Offscreen/clipped modal with higher zIndex must NOT occlude m2 or m2_vp.
+        clay_mod.openElement(.{
+            .id = m3_clipped,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(100) } },
+            .floating = .{ .offset = .{ .x = 1200, .y = 1200 }, .zIndex = 30, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(m3_clipped, .{ .id = "nested.m3_offscreen", .role = .dialog, .modal = true });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var w_bg = tree.viewportWriter(bg_vp.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        w_bg.emit(.{ .id = "bg.obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 10, .y = 10, .w = 40, .h = 40 });
+        w_bg.finish();
+
+        var w_m1 = tree.viewportWriter(m1_vp.id, .{ .x = 50, .y = 50, .w = 200, .h = 150 });
+        w_m1.emit(.{ .id = "m1.obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 70, .y = 70, .w = 40, .h = 40 });
+        w_m1.finish();
+
+        // m2_vp sits before m2_close (`insert_index != null`) and emits a focused viewport_object:
+        // it must stay un-occluded AND take `publicFocusId()` over the occluded `nested.bg_vp`.
+        var w_m2 = tree.viewportWriter(m2_vp.id, .{ .x = 200, .y = 150, .w = 180, .h = 120 });
+        try std.testing.expect(!w_m2.occluded);
+        try std.testing.expect(w_m2.insert_index != null);
+        w_m2.emit(.{ .id = "m2.obj", .role = .viewport_object, .focused = true, .actions = .{ .click = true } }, .{ .x = 220, .y = 170, .w = 60, .h = 60 });
+        w_m2.finish();
+
+        try std.testing.expect(!tree.find("nested.m3_offscreen").?.visible);
+        try std.testing.expect(tree.find("bg.obj").?.occluded);
+        try std.testing.expect(tree.find("m1.obj").?.occluded);
+        try std.testing.expect(!tree.find("m2.obj").?.occluded);
+        try std.testing.expect(tree.hitTest(25, 25) == null);
+        try std.testing.expect(tree.hitTest(90, 90) == null);
+        try std.testing.expectEqualStrings("m2.obj", tree.hitTest(250, 200).?.id);
+        try std.testing.expectEqualStrings("m2.obj", tree.publicFocusId().?);
+    }
+
+    // 4. Duplicate clay_id annotations on the same viewport element before a modal AND on a modal viewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const dup_vp = clay_mod.id("dup.vp");
+        const modal_vp = clay_mod.id("dup.modal_vp");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = dup_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(200) } } });
+        tree.annotate(dup_vp, .{ .id = "dup.vp.a", .role = .viewport, .actions = .{ .click = true } });
+        tree.annotate(dup_vp, .{ .id = "dup.vp.b", .role = .panel });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = modal_vp,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(200) } },
+            .floating = .{ .offset = .{ .x = 300, .y = 100 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(modal_vp, .{ .id = "dup.modal.a", .role = .viewport, .actions = .{ .click = true } });
+        tree.annotate(modal_vp, .{ .id = "dup.modal.b", .role = .dialog, .modal = true });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var w_dup = tree.viewportWriter(dup_vp.id, .{ .x = 0, .y = 0, .w = 200, .h = 200 });
+        w_dup.emit(.{ .id = "dup.bg_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 20, .y = 20, .w = 40, .h = 40 });
+        w_dup.finish();
+
+        var w_mod = tree.viewportWriter(modal_vp.id, .{ .x = 300, .y = 100, .w = 200, .h = 200 });
+        w_mod.emit(.{ .id = "dup.modal_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 320, .y = 120, .w = 40, .h = 40 });
+        w_mod.finish();
+
+        try std.testing.expect(tree.find("dup.bg_obj").?.occluded);
+        try std.testing.expect(!tree.find("dup.modal_obj").?.occluded);
+        try std.testing.expect(tree.hitTest(40, 40) == null);
+        try std.testing.expectEqualStrings("dup.modal_obj", tree.hitTest(340, 140).?.id);
+    }
+
+    // 5. OOM fallback in resolve() (paint-rank table cleared, `truncated == true`) still marks
+    //    viewportWriter children occluded when behind a visible modal.
+    {
+        layout.beginLayout();
+        const vp_id = clay_mod.id("oom.modal.vp");
+        const modal_id = clay_mod.id("oom.modal.dlg");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = modal_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(120) } },
+            .floating = .{ .offset = .{ .x = 100, .y = 100 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+
+        tree.reset();
+        // Simulate resolve() OOM fallback where `clay_element_ranks` was cleared (`vp_rank == 0`)
+        // and `truncated == true`, while the modal barrier is active.
+        tree.truncated = true;
+        const vb = Bounds{ .x = 0, .y = 0, .w = 800, .h = 600 };
+        const mb = Bounds{ .x = 100, .y = 100, .w = 200, .h = 120 };
+        _ = tree.appendWithMeta(.{
+            .id = "oom.modal.vp",
+            .role = .viewport,
+            .label = "",
+            .value = "",
+            .bounds = vb,
+            .visible_bounds = vb,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .actions = .{ .click = true },
+        }, vp_id.id, 0);
+        _ = tree.appendWithMeta(.{
+            .id = "oom.modal.dlg",
+            .role = .dialog,
+            .label = "",
+            .value = "",
+            .bounds = mb,
+            .visible_bounds = mb,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .modal = true,
+            .actions = .{},
+        }, modal_id.id, 0);
+
+        var w_ann = tree.viewportWriter(vp_id.id, vb);
+        try std.testing.expect(w_ann.occluded);
+        w_ann.emit(.{ .id = "oom.vp_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 20, .y = 20, .w = 40, .h = 40 });
+        w_ann.finish();
+
+        // Also test an unannotated viewport (`clay_id` not in `clay_ids`) under truncated OOM fallback.
+        var w_unann = tree.viewportWriter(clay_mod.id("oom.unannotated_vp").id, vb);
+        try std.testing.expect(w_unann.occluded);
+        w_unann.emit(.{ .id = "oom.unann_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 500, .y = 400, .w = 40, .h = 40 });
+        w_unann.finish();
+
+        try std.testing.expect(tree.find("oom.vp_obj").?.occluded);
+        try std.testing.expect(tree.find("oom.unann_obj").?.occluded);
+        try std.testing.expect(tree.hitTest(40, 40) == null);
+        try std.testing.expect(tree.hitTest(520, 420) == null);
+    }
+
+    // 6. Nodes appended via `appendResolved` BEFORE `resolve(layout)` (e.g. during layout())
+    //    must NOT pull viewportWriter children ahead of their owning viewport or behind a modal,
+    //    while post-resolve rank-0 modals STILL occlude unannotated viewports even with 0 pending annotations.
+    {
+        // 6a. Pre-resolve HUD + modal + modal-hosted unannotated viewport before m.close.
+        layout.beginLayout();
+        tree.reset();
+        const hud_box = Bounds{ .x = 0, .y = 0, .w = 80, .h = 20 };
+        tree.appendResolved(.{
+            .id = "hud.fps",
+            .role = .text,
+            .label = "60 FPS",
+            .value = "",
+            .bounds = hud_box,
+            .visible_bounds = hud_box,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .actions = .{},
+        });
+        const bg_vp = clay_mod.id("preres.bg_vp");
+        const m_id = clay_mod.id("preres.modal");
+        const m_vp = clay_mod.id("preres.m_vp");
+        const m_close = clay_mod.id("preres.m_close");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = bg_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(bg_vp, .{ .id = "preres.bg_vp", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = m_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(260), .height = clay_mod.sizingFixed(220) }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM },
+            .floating = .{ .offset = .{ .x = 100, .y = 100 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(m_id, .{ .id = "preres.modal", .role = .dialog, .modal = true });
+        clay_mod.openElement(.{ .id = m_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(160), .height = clay_mod.sizingFixed(120) } } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = m_close, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(36) } } });
+        tree.annotate(m_close, .{ .id = "preres.m_close", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var w_bg = tree.viewportWriter(bg_vp.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        w_bg.emit(.{ .id = "preres.bg_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 20, .y = 20, .w = 40, .h = 40 });
+        w_bg.finish();
+
+        var w_m = tree.viewportWriter(m_vp.id, .{ .x = 100, .y = 100, .w = 160, .h = 120 });
+        try std.testing.expect(!w_m.occluded);
+        w_m.emit(.{ .id = "preres.m_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 120, .y = 120, .w = 40, .h = 40 });
+        w_m.finish();
+
+        try std.testing.expect(tree.find("preres.bg_obj").?.occluded);
+        try std.testing.expect(!tree.find("preres.m_obj").?.occluded);
+        try std.testing.expect(tree.hitTest(40, 40) == null);
+        try std.testing.expectEqualStrings("preres.m_obj", tree.hitTest(140, 140).?.id);
+
+        // 6b. Pre-resolve HUD WITHOUT a modal: viewport_object must land AFTER its owning viewport
+        //     so hitTest at the object's center returns the viewport_object, not the viewport.
+        layout.beginLayout();
+        tree.reset();
+        tree.appendResolved(.{
+            .id = "hud.fps",
+            .role = .text,
+            .label = "60 FPS",
+            .value = "",
+            .bounds = hud_box,
+            .visible_bounds = hud_box,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .actions = .{},
+        });
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = bg_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(bg_vp, .{ .id = "preres.bg_vp", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var w_open = tree.viewportWriter(bg_vp.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        w_open.emit(.{ .id = "preres.bg_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 200, .y = 200, .w = 60, .h = 60 });
+        w_open.finish();
+
+        try std.testing.expect(!tree.find("preres.bg_obj").?.occluded);
+        try std.testing.expectEqualStrings("preres.bg_obj", tree.hitTest(230, 230).?.id);
+
+        // 6c. Pre-resolve HUD + 0 pending Clay annotations + unannotated viewport + post-resolve manual modal:
+        //     viewport_object still rotates before the post-resolve modal and inherits occluded = true.
+        layout.beginLayout();
+        tree.reset();
+        tree.appendResolved(.{
+            .id = "hud.fps",
+            .role = .text,
+            .label = "60 FPS",
+            .value = "",
+            .bounds = hud_box,
+            .visible_bounds = hud_box,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .actions = .{},
+        });
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = bg_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        const mb = Bounds{ .x = 100, .y = 100, .w = 200, .h = 150 };
+        tree.appendResolved(.{
+            .id = "postres.modal",
+            .role = .dialog,
+            .label = "Post Modal",
+            .value = "",
+            .bounds = mb,
+            .visible_bounds = mb,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .modal = true,
+            .actions = .{},
+        });
+
+        var w_post = tree.viewportWriter(bg_vp.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        try std.testing.expect(w_post.occluded);
+        w_post.emit(.{ .id = "preres.unann_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 20, .y = 20, .w = 40, .h = 40 });
+        w_post.finish();
+
+        try std.testing.expect(tree.find("preres.unann_obj").?.occluded);
+        try std.testing.expect(tree.hitTest(40, 40) == null);
     }
 }
