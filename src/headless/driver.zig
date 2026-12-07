@@ -195,6 +195,7 @@ pub const HeadlessDriver = struct {
 
     fn capturePngCb(raw: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        if (sem.truncated) return error.SemanticTreeTruncated;
         try png_mod.validateSafeRelativePath(rel_path);
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);

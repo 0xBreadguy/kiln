@@ -201,7 +201,7 @@ pub const SemanticWriter = struct {
             .modal = ann.modal,
             .privacy = ann.privacy,
             .actions = ann.actions,
-            .meta_json = if (ann.meta_json) |m| self.tree.dupe(m) else null,
+            .meta_json = self.tree.dupeOpt(ann.meta_json),
         };
         if (self.insert_index) |idx| {
             const clamped_idx = @min(idx, self.tree.nodes.items.len -| self.emitted_count);
@@ -277,6 +277,10 @@ pub const SemanticTree = struct {
     focus_id: ?[]const u8 = null,
     focus_privacy: Privacy = .public,
     modal_barrier_index: ?usize = null,
+    /// Set to `true` whenever any arena allocation in this frame's semantic tree fails
+    /// (`dupe`, `annotate`, `resolve`, `appendResolved`, `SemanticWriter.emit`).
+    /// Reset to `false` on `reset()`. Privacy-sensitive capture/probe paths fail closed while `true`.
+    truncated: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) SemanticTree {
         return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
@@ -297,11 +301,24 @@ pub const SemanticTree = struct {
         self.focus_id = null;
         self.focus_privacy = .public;
         self.modal_barrier_index = null;
+        self.truncated = false;
     }
 
     fn dupe(self: *SemanticTree, s: []const u8) []const u8 {
         if (s.len == 0) return "";
-        return self.arena.allocator().dupe(u8, s) catch "";
+        return self.arena.allocator().dupe(u8, s) catch {
+            self.truncated = true;
+            return "";
+        };
+    }
+
+    fn dupeOpt(self: *SemanticTree, opt: ?[]const u8) ?[]const u8 {
+        const s = opt orelse return null;
+        if (s.len == 0) return null;
+        return self.arena.allocator().dupe(u8, s) catch {
+            self.truncated = true;
+            return null;
+        };
     }
 
     /// Annotate a Clay element during layout. Resolved after `endLayout()`.
@@ -319,9 +336,11 @@ pub const SemanticTree = struct {
                 .modal = ann.modal,
                 .privacy = ann.privacy,
                 .actions = ann.actions,
-                .meta_json = if (ann.meta_json) |m| self.dupe(m) else null,
+                .meta_json = self.dupeOpt(ann.meta_json),
             },
-        }) catch {};
+        }) catch {
+            self.truncated = true;
+        };
     }
 
     pub fn appendResolved(self: *SemanticTree, node: ResolvedNode) void {
@@ -330,9 +349,18 @@ pub const SemanticTree = struct {
 
     fn appendRaw(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
         const a = self.arena.allocator();
-        self.nodes.ensureUnusedCapacity(a, 1) catch return false;
-        self.clay_ids.ensureUnusedCapacity(a, 1) catch return false;
-        self.paint_ranks.ensureUnusedCapacity(a, 1) catch return false;
+        self.nodes.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
+        self.clay_ids.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
+        self.paint_ranks.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
         self.nodes.appendAssumeCapacity(node);
         self.clay_ids.appendAssumeCapacity(clay_id);
         self.paint_ranks.appendAssumeCapacity(paint_rank);
@@ -341,9 +369,18 @@ pub const SemanticTree = struct {
 
     fn appendWithMeta(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
         const a = self.arena.allocator();
-        self.nodes.ensureUnusedCapacity(a, 1) catch return false;
-        self.clay_ids.ensureUnusedCapacity(a, 1) catch return false;
-        self.paint_ranks.ensureUnusedCapacity(a, 1) catch return false;
+        self.nodes.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
+        self.clay_ids.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
+        self.paint_ranks.ensureUnusedCapacity(a, 1) catch {
+            self.truncated = true;
+            return false;
+        };
 
         if (node.modal and node.visible) {
             for (self.nodes.items) |*prev| prev.occluded = true;
@@ -441,8 +478,14 @@ pub const SemanticTree = struct {
         const elem_count = layout.elementCount();
         if (elem_count > 0) {
             const n: usize = @intCast(elem_count);
-            const ids: []u32 = a.alloc(u32, n) catch &.{};
-            const ranks: []u32 = if (ids.len == n) (a.alloc(u32, n) catch &.{}) else &.{};
+            const ids: []u32 = a.alloc(u32, n) catch blk: {
+                self.truncated = true;
+                break :blk &.{};
+            };
+            const ranks: []u32 = if (ids.len == n) (a.alloc(u32, n) catch blk: {
+                self.truncated = true;
+                break :blk &.{};
+            }) else &.{};
             if (ids.len == n and ranks.len == n) {
                 const filled = layout.fillPaintRanks(ids, ranks);
                 self.clay_element_ids = ids[0..filled];
@@ -470,6 +513,7 @@ pub const SemanticTree = struct {
         };
 
         const items = a.alloc(SortItem, pending_len) catch {
+            self.truncated = true;
             // OOM fallback: clear paint-rank table so routing does not assume sorted ranks.
             self.clay_element_ids = &.{};
             self.clay_element_ranks = &.{};
@@ -652,6 +696,7 @@ pub const SemanticTree = struct {
     /// panels, or panels painted over a viewport). Unannotated viewports with no covering
     /// overlay or active modal barrier continue to return true.
     pub fn canRouteToViewport(self: *const SemanticTree, x: f32, y: f32) bool {
+        if (self.truncated) return false;
         const min_idx = self.modal_barrier_index orelse 0;
         var i = self.nodes.items.len;
         while (i > min_idx) {
@@ -707,6 +752,7 @@ pub const SemanticTree = struct {
         y: f32,
         allow_higher_viewport: bool,
     ) bool {
+        if (self.truncated) return false;
         if (vp_elem_id != 0 and !layout.pointHitsElement(vp_elem_id, x, y)) return false;
 
         const vp_rank = self.clayPaintRank(layout, vp_elem_id);
@@ -798,10 +844,10 @@ pub const SemanticTree = struct {
             }
             try writer.writeByte(']');
             if (n.privacy != .secret) {
-                if (n.meta_json) |m| {
+                if (n.meta_json) |m| if (m.len > 0) {
                     try writer.writeAll(",\"meta\":");
                     try writer.writeAll(m);
-                }
+                };
             }
             try writer.writeByte('}');
         }
@@ -1549,5 +1595,253 @@ test "SemanticTree paint-order resolution and canRouteToViewportElement handle a
 
         try std.testing.expect(!tree.canRouteToViewport(250, 220));
         try std.testing.expect(tree.canRouteToViewport(50, 50));
+    }
+}
+
+test "SemanticTree sets truncated on arena OOM across annotate, dupe, resolve, appendResolved, and SemanticWriter.emit, and clears on reset" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, dummyMeasure, null);
+    defer layout.deinit();
+
+    // Build oversized strings (> 4 KiB arena slab) so every individual dupe/append/resolve
+    // hits its own backing allocation and can be deterministically failed via FailingAllocator.
+    const big_id = try std.testing.allocator.alloc(u8, 4200);
+    defer std.testing.allocator.free(big_id);
+    @memset(big_id, 'i');
+    const big_label = try std.testing.allocator.alloc(u8, 4200);
+    defer std.testing.allocator.free(big_label);
+    @memset(big_label, 'l');
+    const big_val = try std.testing.allocator.alloc(u8, 4200);
+    defer std.testing.allocator.free(big_val);
+    @memset(big_val, 's');
+    const meta_prefix = "{\"k\":\"";
+    const meta_suffix = "\"}";
+    const big_meta = try std.testing.allocator.alloc(u8, 4200);
+    defer std.testing.allocator.free(big_meta);
+    @memcpy(big_meta[0..meta_prefix.len], meta_prefix);
+    @memset(big_meta[meta_prefix.len .. big_meta.len - meta_suffix.len], 'm');
+    @memcpy(big_meta[big_meta.len - meta_suffix.len ..], meta_suffix);
+
+    // 1. Sweep FailingAllocator fail_index across annotate() + resolve() + viewportWriter.emit().
+    var induced_count: usize = 0;
+    var saw_clean = false;
+    for (0..32) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        var tree = SemanticTree.init(fa.allocator());
+        defer tree.deinit();
+
+        layout.beginLayout();
+        tree.reset();
+        const root_id = clay_mod.id("oom.root");
+        const sec_id = clay_mod.id("oom.secret");
+        const pub_id = clay_mod.id("oom.public");
+        const vp_id = clay_mod.id("oom.vp");
+        clay_mod.openElement(.{ .id = root_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = sec_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } } });
+        tree.annotate(sec_id, .{
+            .id = big_id,
+            .role = .input,
+            .label = big_label,
+            .value = big_val,
+            .privacy = .secret,
+            .meta_json = big_meta,
+            .actions = .{ .text = true },
+        });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = pub_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } } });
+        tree.annotate(pub_id, .{
+            .id = "oom.pub",
+            .role = .text,
+            .label = "Pub",
+            .value = "ok",
+            .meta_json = big_meta,
+        });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } } });
+        tree.annotate(vp_id, .{ .id = "oom.vp", .role = .viewport });
+        clay_mod.closeElement();
+        // Annotate a higher-z floating overlay after `oom.vp` so `viewportWriter` uses
+        // insert-mode (`insert_index != null` -> `appendRaw` + `finish()` rotation).
+        const overlay_id = clay_mod.id("oom.overlay");
+        clay_mod.openElement(.{
+            .id = overlay_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(30) } },
+            .floating = .{ .offset = .{ .x = 10, .y = 10 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(overlay_id, .{ .id = "oom.overlay", .role = .button, .label = "Top", .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+
+        tree.resolve(layout);
+        var vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 100, .h = 40 });
+        vw.emit(.{
+            .id = big_id,
+            .role = .viewport_object,
+            .label = big_label,
+            .value = big_val,
+            .privacy = .secret,
+            .meta_json = big_meta,
+        }, .{ .x = 10, .y = 10, .w = 20, .h = 20 });
+        vw.finish();
+
+        if (fa.has_induced_failure) {
+            induced_count += 1;
+            try std.testing.expect(tree.truncated);
+            try std.testing.expect(!tree.canRouteToViewport(50, 20));
+            try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 50, 20));
+            try std.testing.expect(!tree.canRouteToViewportTarget(layout, vp_id.id, 50, 20));
+        } else {
+            saw_clean = true;
+            try std.testing.expect(!tree.truncated);
+            try std.testing.expect(vw.insert_index != null);
+        }
+
+        // JSON serialization must remain valid JSON even when meta_json dupe failed,
+        // and must never leak the secret value.
+        var json_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer json_buf.deinit();
+        try tree.writeNodesJson(&json_buf.writer, true);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.written(), .{});
+        parsed.deinit();
+        try std.testing.expect(std.mem.find(u8, json_buf.written(), big_val) == null);
+
+        // reset() must clear truncated.
+        tree.reset();
+        try std.testing.expect(!tree.truncated);
+
+        if (saw_clean) break;
+    }
+    try std.testing.expect(induced_count >= 3);
+    try std.testing.expect(saw_clean);
+
+    // 1b. Partial dupe failure on `meta_json` alone (warmup populates the arena slab and list
+    //     capacities; arming fail_index at the next backing allocation makes `huge_meta` fail
+    //     `dupeOpt` while `id`/`label`/`value` and `appendWithMeta` succeed): tree must set
+    //     `truncated == true`, store `meta_json == null`, and still emit valid JSON.
+    {
+        const huge_meta = try std.testing.allocator.alloc(u8, 16_384);
+        defer std.testing.allocator.free(huge_meta);
+        @memcpy(huge_meta[0..meta_prefix.len], meta_prefix);
+        @memset(huge_meta[meta_prefix.len .. huge_meta.len - meta_suffix.len], 'm');
+        @memcpy(huge_meta[huge_meta.len - meta_suffix.len ..], meta_suffix);
+
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var tree = SemanticTree.init(fa.allocator());
+        defer tree.deinit();
+
+        var w = SemanticWriter{ .tree = &tree, .clip_bounds = .{ .x = 0, .y = 0, .w = 200, .h = 100 } };
+        w.emit(.{ .id = "warmup", .role = .text, .label = "Warm", .value = "ok" }, .{ .x = 0, .y = 0, .w = 40, .h = 20 });
+        try std.testing.expect(!tree.truncated);
+
+        fa.fail_index = fa.alloc_index;
+        w.emit(.{
+            .id = "partial.meta",
+            .role = .text,
+            .label = "Partial",
+            .value = "ok",
+            .meta_json = huge_meta,
+        }, .{ .x = 0, .y = 0, .w = 80, .h = 20 });
+
+        try std.testing.expect(fa.has_induced_failure);
+        try std.testing.expect(tree.truncated);
+        const node = tree.find("partial.meta").?;
+        try std.testing.expect(node.meta_json == null);
+
+        var json_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer json_buf.deinit();
+        try tree.writeNodesJson(&json_buf.writer, true);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.written(), .{});
+        parsed.deinit();
+    }
+
+    // 2. appendResolved OOM sets truncated and resets cleanly.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var tree = SemanticTree.init(fa.allocator());
+        defer tree.deinit();
+
+        const b = Bounds{ .x = 0, .y = 0, .w = 20, .h = 20 };
+        tree.appendResolved(.{
+            .id = "sec.direct",
+            .role = .input,
+            .label = "PIN",
+            .value = "1234",
+            .bounds = b,
+            .visible_bounds = b,
+            .visible = true,
+            .clipped = false,
+            .focused = false,
+            .disabled = false,
+            .privacy = .secret,
+            .actions = .{},
+        });
+        try std.testing.expect(fa.has_induced_failure);
+        try std.testing.expect(tree.truncated);
+        try std.testing.expectEqual(@as(usize, 0), tree.nodes.items.len);
+
+        tree.reset();
+        try std.testing.expect(!tree.truncated);
+    }
+
+    // 3. Standalone SemanticWriter.emit (insert_index == null) OOM sets truncated.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        var tree = SemanticTree.init(fa.allocator());
+        defer tree.deinit();
+
+        var w = SemanticWriter{ .tree = &tree, .clip_bounds = .{ .x = 0, .y = 0, .w = 100, .h = 100 } };
+        w.emit(.{ .id = "sec.emit", .role = .input, .value = "9999", .privacy = .secret }, .{ .x = 0, .y = 0, .w = 50, .h = 20 });
+        try std.testing.expect(fa.has_induced_failure);
+        try std.testing.expect(tree.truncated);
+        tree.reset();
+        try std.testing.expect(!tree.truncated);
+    }
+
+    // 4. Insert-mode SemanticWriter.emit (`insert_index != null`) OOM inside `appendRaw` sets truncated
+    //    and leaves `finish()` + JSON serialization clean.
+    {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = std.math.maxInt(usize) });
+        var tree = SemanticTree.init(fa.allocator());
+        defer tree.deinit();
+
+        layout.beginLayout();
+        tree.reset();
+        const vp_id = clay_mod.id("ins.vp");
+        const ov_id = clay_mod.id("ins.ov");
+        clay_mod.openElement(.{ .id = clay_mod.id("ins.root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } } });
+        tree.annotate(vp_id, .{ .id = "ins.vp", .role = .viewport });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = ov_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(30) } },
+            .floating = .{ .offset = .{ .x = 10, .y = 10 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(ov_id, .{ .id = "ins.ov", .role = .button, .label = "Top", .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+
+        tree.resolve(layout);
+        try std.testing.expect(!tree.truncated);
+
+        var vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 100, .h = 40 });
+        try std.testing.expect(vw.insert_index != null);
+        // Arm failure at the next backing allocation and emit enough empty-string nodes to exhaust
+        // `nodes`/`clay_ids`/`paint_ranks` spare capacity so `appendRaw` itself hits OOM.
+        fa.fail_index = fa.alloc_index;
+        for (0..64) |_| {
+            vw.emit(.{ .id = "", .role = .viewport_object, .privacy = .secret }, .{ .x = 0, .y = 0, .w = 10, .h = 10 });
+            if (tree.truncated) break;
+        }
+        vw.finish();
+        try std.testing.expect(fa.has_induced_failure);
+        try std.testing.expect(tree.truncated);
+
+        var json_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer json_buf.deinit();
+        try tree.writeNodesJson(&json_buf.writer, true);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json_buf.written(), .{});
+        parsed.deinit();
     }
 }

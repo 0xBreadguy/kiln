@@ -51,7 +51,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 - Every `clay.openElement(...)` must pair with `clay.closeElement()`.
 - Pass `clay.id("stable.name")` (or `clay.idIndexed("row", index)`) to every interactive or annotated element.
 - Annotate interactive/inspectable elements right inside the open element with `sem.annotate(elem_id, .{ ... })`:
-  - Set `actions` accurately (`.click`, `.adjust`, `.text`, `.focus`, `.drag`, `.scroll`) so `AgentSession` enforces capability checks.
+  - Set `actions` accurately (`.click`, `.adjust`, `.drag`, `.focus`, `.text`) so `AgentSession` enforces capability checks (`wheel` scrolls any visible, unoccluded, non-disabled target without a separate `ActionFlags` bit).
   - Set `.modal = true` on modal overlays/dialogs so `SemanticTree` automatically marks covered background nodes `occluded = true`.
   - Set `.privacy = .secret` (masks value + blacks out pixels in PNG/probes) or `.privacy = .hidden` (omits from non-hidden snapshots + blacks out pixels) on sensitive fields.
   - Pick a standard `semantics.Role` (`.button`, `.slider`, `.toggle`, `.input`, `.tab`, `.list`, `.list_item`, `.grid`, `.link`, `.image`, `.progress`, `.viewport`, `.viewport_object`, `.text`, `.dialog`, `.panel`, `.custom`). `Role` is a non-exhaustive `enum(u8)` (`_`) so future `v1.x` minor releases can add roles without breaking `switch` statements — always include an `else` prong and call `role.name()` instead of `@tagName(role)`.
@@ -92,7 +92,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 
 - **Passing stack-allocated strings to `clay.text(...)` or `sem.annotate(...)`:** Clay renders *after* your layout function returns; stack buffers become dangling pointers. Always use string literals or `l.fmt(...)` / `l.dupeStr(...)`.
 - **Using a bare `union` in `CustomElement`:** Keep `CustomElement.payload` a tagged union (`union(CustomKind)`).
-- **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `text` / `focus` with `action_not_supported` unless the node's `ActionFlags` advertises that capability.
+- **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `drag` / `focus` / `text` with `action_not_supported` unless the node's `ActionFlags` advertises that capability (`wheel` does not require a flag).
 - **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.
 - **Calling `replayStable()` / `replayPatched()` unconditionally:** Always gate on `renderer.retainedFrameValid()`, especially before the first `render()`, after `resize()` / `invalidateRetained()` / `setMainFbo()`, or after texture uploads/evictions.
 - **Calling `glGetError()` inside steady-state frame loops:** Keep `glGetError()` restricted to init/debug paths.
