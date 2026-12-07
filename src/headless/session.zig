@@ -13,6 +13,8 @@ const tmp_name = @import("../tmp_name.zig");
 
 pub const MAX_VIEWPORT_DIM: i32 = 8192;
 pub const MAX_VIEWPORT_PIXELS: u64 = 8192 * 4320; // 8K UHD budget
+pub const MIN_VIEWPORT_DPR: f32 = 0.25;
+pub const MAX_VIEWPORT_DPR: f32 = 8.0;
 pub const MAX_PROBES_PER_SNAPSHOT: usize = 256;
 pub const MAX_SEEK_FRAMES: u64 = 3_600;
 pub const MAX_SETTLE_FRAMES: u64 = 600;
@@ -208,7 +210,7 @@ pub fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
     }
     const pixels = @as(u64, @intCast(width)) * @as(u64, @intCast(height));
     if (pixels > MAX_VIEWPORT_PIXELS) return error.InvalidDimensions;
-    if (!std.math.isFinite(dpr) or dpr < 0.25 or dpr > 8.0) return error.InvalidDimensions;
+    if (!std.math.isFinite(dpr) or dpr < MIN_VIEWPORT_DPR or dpr > MAX_VIEWPORT_DPR) return error.InvalidDimensions;
     return dpr;
 }
 
@@ -802,7 +804,8 @@ pub const AgentSession = struct {
             .dy => req.single.dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .steps => {
                 // `"steps"` is overloaded cleanly: integer for drag steps, array for multi-step batched `act`.
-                if (try cur.begin('[')) {
+                if (cur.rest.len > 0 and cur.rest[0] == '[') {
+                    _ = try cur.begin('[');
                     req.has_batch = true;
                     var arr = cursor_mod.Array{};
                     while (try cur.nextElement(&arr)) {
@@ -1164,4 +1167,90 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     try std.testing.expect(std.mem.find(u8, r2, "\"steps_executed\":1") != null);
     // Third step must NOT have run
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), app.aperture, 0.01);
+}
+
+test "AgentSession parses overloaded top-level act steps as drag count or batch array" {
+    const DragApp = struct {
+        drag_moves: u32 = 0,
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const box = clay_mod.id("box.drag");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = box, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(100) } } });
+            sem.annotate(box, .{ .id = "box.drag", .role = .viewport, .label = "DragBox", .actions = .{ .drag = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev == .pointer_move and (ev.pointer_move.dx != 0 or ev.pointer_move.dy != 0)) {
+                self.drag_moves += 1;
+            }
+        }
+    };
+
+    const NullBackend = struct {
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 400, .height = 300, .dpr = 1.0 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        fn hooks(b: *@This()) BackendHooks {
+            return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
+        }
+    };
+
+    const measure = struct {
+        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var app = DragApp{};
+    var backend = NullBackend{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = DragApp.update,
+        .layout = DragApp.layout,
+        .on_event = DragApp.onEvent,
+    });
+    defer sess.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    const drag_cases = [_]struct { json: []const u8, expected_moves: u32 }{
+        .{ .json = "{\"steps\":4,\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40}", .expected_moves = 4 },
+        .{ .json = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40,\"steps\":4}", .expected_moves = 4 },
+        .{ .json = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40,\"steps\" :  4}", .expected_moves = 4 },
+        .{ .json = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40,\"steps\":0}", .expected_moves = 1 },
+        .{ .json = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40,\"steps\":null}", .expected_moves = 1 },
+        .{ .json = "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box.drag\",\"dx\":40,\"steps\":999}", .expected_moves = MAX_DRAG_STEPS },
+    };
+    for (drag_cases) |case| {
+        app.drag_moves = 0;
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), case.json, &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expectEqual(case.expected_moves, app.drag_moves);
+    }
+
+    // Empty batch returns ok:true with steps_executed:0
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"steps_executed\":0") != null);
+
+    // Non-object element inside batch array returns error.InvalidActionParam
+    out.clearRetainingCapacity();
+    try std.testing.expectError(
+        error.InvalidActionParam,
+        sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[1]}", &out.writer),
+    );
 }
