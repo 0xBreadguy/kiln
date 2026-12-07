@@ -94,6 +94,17 @@ pub fn mapPointerToViewport(rect: LogicalRect, x: f32, y: f32) ?[2]f32 {
     };
 }
 
+/// Maps a logical canvas pointer coordinate `(x, y)` into clamped `[0..1, 0..1]` UV inside `rect`,
+/// even when `(x, y)` lies outside `rect` (for captured drag moves and releases).
+/// Returns `null` only if `rect` is degenerate.
+pub fn mapPointerToViewportClamped(rect: LogicalRect, x: f32, y: f32) ?[2]f32 {
+    if (rect.w <= 0.0 or rect.h <= 0.0) return null;
+    return .{
+        std.math.clamp((x - rect.x) / rect.w, 0.0, 1.0),
+        std.math.clamp((y - rect.y) / rect.h, 0.0, 1.0),
+    };
+}
+
 test "mapPointerToViewport maps in-bounds logical points to normalized [0..1] UVs" {
     const r = LogicalRect{ .x = 100, .y = 50, .w = 800, .h = 400 };
     const uv = mapPointerToViewport(r, 500, 250).?;

@@ -10,6 +10,7 @@ const clay_mod = @import("../layout/clay.zig");
 const semantics_mod = @import("../layout/semantics.zig");
 const loop_mod = @import("kiln-core").loop;
 const viewport_mod = @import("../gfx/viewport.zig");
+const host_mod = @import("../host/host.zig");
 pub const session_mod = @import("session.zig");
 
 pub const MAX_VIEWPORT_DIM = session_mod.MAX_VIEWPORT_DIM;
@@ -138,6 +139,7 @@ pub const HeadlessDriver = struct {
             .render_frame = renderFrameCb,
             .viewport_info = viewportInfoCb,
             .route_viewport_input = routeViewportInputCb,
+            .viewport_input_gated = true,
             .resize = resizeCb,
             .capture_png = capturePngCb,
             .probe_pixel = probePixelCb,
@@ -183,7 +185,7 @@ pub const HeadlessDriver = struct {
         mods: u8,
     ) bool {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        return self.renderer.routeViewportInput(kind, x, y, delta, button, mods);
+        return self.renderer.routeViewportInputChecked(self.layout_ctx, &self.session.semantics, kind, x, y, delta, button, mods);
     }
 
     fn resizeCb(raw: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void {
@@ -248,6 +250,21 @@ pub const HeadlessDriver = struct {
             return masked;
         }
         return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
+    }
+
+    /// Dispatches a raw-coordinate pointer or wheel event through `AgentSession`, applying
+    /// semantic modal/overlay occlusion guards and drag-capture consistency before routing to
+    /// `Renderer.routeViewportInput` or `app.on_event`.
+    pub fn dispatchPointer(
+        self: *HeadlessDriver,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        x: f32,
+        y: f32,
+        delta: [2]f32,
+        button: u8,
+        mods: host_mod.Modifiers,
+    ) void {
+        self.session.dispatchPointer(self.backendHooks(), kind, x, y, delta, button, mods);
     }
 
     /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)

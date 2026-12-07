@@ -129,6 +129,8 @@ const BlitLocs = struct {
 
 const PreparedViewport = struct {
     id: u32,
+    elem_id: u32,
+    logical_clip: ?viewport_mod.LogicalRect,
     hooks: viewport_mod.ViewportHooks,
     ctx: viewport_mod.ViewportContext,
     result: viewport_mod.CompositeResult,
@@ -407,6 +409,11 @@ pub const Renderer = struct {
     text_atlas: ?*text_mod.TextAtlas = null,
     owns_atlas: bool = false,
     textures: textures_mod.TextureCache,
+    /// Active viewport pointer-capture state for `routeViewportInputChecked()` so drags started
+    /// inside a `GpuViewport` keep delivering clamped moves and the matching `pointer_up` even
+    /// after the pointer leaves the viewport or its scissor clip.
+    captured_viewport_id: ?u32 = null,
+    captured_buttons: std.StaticBitSet(256) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: RendererConfig, atlas_blob: ?[]const u8) !*Renderer {
         const caps = gl_mod.GlCaps.probe();
@@ -551,8 +558,29 @@ pub const Renderer = struct {
         self.blend_enabled = true;
     }
 
+    fn clipContains(clip: ?viewport_mod.LogicalRect, x: f32, y: f32) bool {
+        const r = clip orelse return true;
+        return r.w > 0.0 and r.h > 0.0 and x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h;
+    }
+
+    fn findPreparedViewport(self: *const Renderer, vp_id: u32) ?PreparedViewport {
+        var i = self.prepared_viewports.items.len;
+        while (i > 0) {
+            i -= 1;
+            const vp = self.prepared_viewports.items[i];
+            if (vp.id == vp_id) return vp;
+        }
+        return null;
+    }
+
+    /// Clears any active viewport drag capture held by `routeViewportInputChecked()`.
+    pub fn releaseViewportCapture(self: *Renderer) void {
+        self.captured_viewport_id = null;
+        self.captured_buttons = .empty;
+    }
+
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
-    /// with normalized `[0..1, 0..1]` UV coordinates.
+    /// with normalized `[0..1, 0..1]` UV coordinates (respecting active Clay scissor clips).
     pub fn routeViewportInput(
         self: *const Renderer,
         kind: @FieldType(viewport_mod.ViewportInput, "kind"),
@@ -567,6 +595,7 @@ pub const Renderer = struct {
             i -= 1;
             const vp = self.prepared_viewports.items[i];
             if (vp.hooks.on_input) |handler| {
+                if (!clipContains(vp.logical_clip, logical_x, logical_y)) continue;
                 if (viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y)) |uv| {
                     if (handler(vp.hooks.ctx, .{
                         .kind = kind,
@@ -575,6 +604,80 @@ pub const Renderer = struct {
                         .button = button,
                         .modifiers = modifiers,
                     })) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Occlusion-aware, drag-capturing viewport input router for both `HeadlessDriver` and live
+    /// desktop hosts. Gates uncaptured events against Clay's z-ordered floating pointer-capture
+    /// hit test and `SemanticTree` modal/overlay occlusion, and holds drag capture across moves
+    /// and `pointer_up` (with clamped `[0..1]` UVs) even when the pointer exits the viewport box.
+    pub fn routeViewportInputChecked(
+        self: *Renderer,
+        layout: *clay_mod.LayoutContext,
+        sem: *const semantics_mod.SemanticTree,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        logical_x: f32,
+        logical_y: f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+    ) bool {
+        if (kind != .wheel) {
+            if (self.captured_viewport_id) |cap_id| {
+                const maybe_vp = self.findPreparedViewport(cap_id);
+                switch (kind) {
+                    .pointer_down => self.captured_buttons.set(button),
+                    .pointer_up => {
+                        self.captured_buttons.unset(button);
+                        if (self.captured_buttons.count() == 0) self.captured_viewport_id = null;
+                    },
+                    .pointer_move => {},
+                    .wheel => unreachable,
+                }
+                const vp = maybe_vp orelse {
+                    // Captured viewport vanished mid-drag: keep the tombstone latched until all
+                    // held buttons release so orphan moves/releases neither transfer to another
+                    // viewport nor leak to `app.on_event`.
+                    return true;
+                };
+                if (vp.hooks.on_input) |handler| {
+                    const uv = viewport_mod.mapPointerToViewportClamped(vp.ctx.logical, logical_x, logical_y) orelse .{ 0.0, 0.0 };
+                    _ = handler(vp.hooks.ctx, .{
+                        .kind = kind,
+                        .uv = uv,
+                        .delta = delta,
+                        .button = button,
+                        .modifiers = modifiers,
+                    });
+                }
+                return true;
+            }
+        }
+
+        var i = self.prepared_viewports.items.len;
+        while (i > 0) {
+            i -= 1;
+            const vp = self.prepared_viewports.items[i];
+            if (vp.hooks.on_input) |handler| {
+                if (!clipContains(vp.logical_clip, logical_x, logical_y)) continue;
+                const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
+                if (!sem.canRouteToViewportElement(layout, vp.elem_id, logical_x, logical_y)) continue;
+                if (handler(vp.hooks.ctx, .{
+                    .kind = kind,
+                    .uv = uv,
+                    .delta = delta,
+                    .button = button,
+                    .modifiers = modifiers,
+                })) {
+                    if (kind == .pointer_down) {
+                        self.captured_viewport_id = vp.id;
+                        self.captured_buttons = .empty;
+                        self.captured_buttons.set(button);
+                    }
+                    return true;
                 }
             }
         }
@@ -999,6 +1102,12 @@ pub const Renderer = struct {
 
                     const box = boxRect(bb);
                     const phys = self.logicalToPixelRect(box);
+                    const logical_clip: ?viewport_mod.LogicalRect = if (scissors.current()) |r| .{
+                        .x = r[0],
+                        .y = r[1],
+                        .w = @max(0.0, r[2] - r[0]),
+                        .h = @max(0.0, r[3] - r[1]),
+                    } else null;
                     const clip_px: ?viewport_mod.PixelRect = if (scissors.current()) |r| self.scissorToPixelRect(r) else null;
 
                     const vp_ctx = viewport_mod.ViewportContext{
@@ -1065,24 +1174,19 @@ pub const Renderer = struct {
                                 .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
                                 .{ .x = 0, .y = 0, .w = self.logical_w, .h = self.logical_h },
                             );
-                            if (vp_ctx.clip) |pc| {
-                                const inv_dpr = 1.0 / @max(params.dpr, 0.001);
-                                const lx = @as(f32, @floatFromInt(pc.x)) * inv_dpr;
-                                const lw = @as(f32, @floatFromInt(pc.w)) * inv_dpr;
-                                const lh = @as(f32, @floatFromInt(pc.h)) * inv_dpr;
-                                const ly = @as(f32, @floatFromInt(self.fb_h - (pc.y + pc.h))) * inv_dpr;
-                                clip_bounds = semantics_mod.Bounds.intersect(clip_bounds, .{ .x = lx, .y = ly, .w = lw, .h = lh });
+                            if (logical_clip) |lc| {
+                                clip_bounds = semantics_mod.Bounds.intersect(clip_bounds, .{ .x = lc.x, .y = lc.y, .w = lc.w, .h = lc.h });
                             }
-                            var writer = semantics_mod.SemanticWriter{
-                                .tree = sem,
-                                .clip_bounds = clip_bounds,
-                            };
+                            var writer = sem.viewportWriter(cmd.id, clip_bounds);
+                            defer writer.finish();
                             desc_fn(gv.hooks.ctx, vp_ctx, &writer);
                         }
                     }
 
                     self.prepared_viewports.append(self.allocator, .{
                         .id = gv.id,
+                        .elem_id = cmd.id,
+                        .logical_clip = logical_clip,
                         .hooks = gv.hooks,
                         .ctx = vp_ctx,
                         .result = result,

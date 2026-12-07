@@ -250,6 +250,9 @@ const KilnMeasureTextFlatFn = *const fn (
 extern fn kiln_clay_set_measure_text_flat(fn_ptr: KilnMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_release_context(ctx: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_element_count() callconv(.c) i32;
+extern fn kiln_clay_element_index(elem_id: u32) callconv(.c) i32;
+extern fn kiln_clay_fill_paint_ranks(out_ids: [*]u32, out_ranks: [*]u32, capacity: i32) callconv(.c) i32;
+extern fn kiln_clay_point_hits_element(elem_id: u32, x: f32, y: f32) callconv(.c) bool;
 extern fn kiln_clay_resolve_element_box(
     elem_id: u32,
     out_x: *f32,
@@ -501,6 +504,35 @@ pub const LayoutContext = struct {
     pub fn pointerOver(self: *LayoutContext, elem_id: c.Clay_ElementId) bool {
         self.makeCurrent();
         return c.Clay_PointerOver(elem_id);
+    }
+
+    /// Returns the 0-based Clay `layoutElements` index for `elem_id` in the most recent
+    /// completed layout pass, or `null` if absent.
+    pub fn elementIndex(self: *LayoutContext, elem_id: u32) ?usize {
+        if (elem_id == 0) return null;
+        self.makeCurrent();
+        const idx = kiln_clay_element_index(elem_id);
+        return if (idx >= 0) @intCast(idx) else null;
+    }
+
+    /// Fills `out_ids` and `out_ranks` with 1-based pre-order Clay paint ranks across all
+    /// `zIndex`-sorted tree roots. Returns the number of elements written.
+    pub fn fillPaintRanks(self: *LayoutContext, out_ids: []u32, out_ranks: []u32) usize {
+        const cap = @min(out_ids.len, out_ranks.len);
+        if (cap == 0) return 0;
+        self.makeCurrent();
+        const cap_i32: i32 = @intCast(@min(cap, @as(usize, std.math.maxInt(i32))));
+        const written = kiln_clay_fill_paint_ranks(out_ids.ptr, out_ranks.ptr, cap_i32);
+        return if (written > 0) @intCast(written) else 0;
+    }
+
+    /// Read-only z-ordered Clay hit test: returns true iff logical `(x, y)` hits `elem_id`
+    /// (respecting enclosing clip rects) without being intercepted by any higher
+    /// `CLAY_POINTER_CAPTURE_MODE_CAPTURE` floating root. Does not mutate Clay pointer state.
+    pub fn pointHitsElement(self: *LayoutContext, elem_id: u32, x: f32, y: f32) bool {
+        if (elem_id == 0) return false;
+        self.makeCurrent();
+        return kiln_clay_point_hits_element(elem_id, x, y);
     }
 };
 
