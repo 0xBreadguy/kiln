@@ -3,16 +3,16 @@
 //!   - `no-debug-print`: forbids `std.debug.print` in production `src/` code
 //!   - `no-threadlocal`: forbids Zig `threadlocal` in `src/` (Android API < 29 TLS guardrail)
 //!   - `no-gl-get-error-hot`: forbids `glGetError` in hot renderer/texture paths
-//!   - `max-fn-lines`: caps production function length (default 80 lines)
-//!   - `max-fn-branches`: caps production function branch count (`if`/`switch`/`catch`/`orelse`, default 16)
+//!   - `max-fn-lines`: caps production function length (default 75 lines)
+//!   - `max-fn-branches`: caps production function branch count (`if`/`switch`/`catch`/`orelse`, default 15)
 //!   - `max-fn-nesting`: caps control-flow nesting depth inside a function (default 4)
 //!
 //! Explicit escape hatch on the preceding (or same) line: `// kiln-lint: allow(<rule>)`
 const std = @import("std");
 const Ast = std.zig.Ast;
 
-const MAX_FN_LINES: usize = 80;
-const MAX_FN_BRANCHES: usize = 16;
+const MAX_FN_LINES: usize = 75;
+const MAX_FN_BRANCHES: usize = 15;
 const MAX_FN_NESTING: usize = 4;
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 

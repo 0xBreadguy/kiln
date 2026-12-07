@@ -24,6 +24,9 @@ jobs:
       - name: Check formatting (zig fmt)
         run: zig fmt --check build.zig build.zig.zon src tools examples
 
+      - name: AST lint gate (kiln-lint)
+        run: zig build lint -- --stats
+
       - name: Install Mesa EGL / GLES3 deps
         run: |
           sudo apt-get update

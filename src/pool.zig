@@ -14,6 +14,8 @@ var g_done: std.atomic.Value(u32) = .init(0);
 var g_fn: *const fn (*anyopaque) void = undefined;
 var g_ctx: *anyopaque = undefined;
 var g_helpers_wanted: u32 = 0;
+// Host/worker-pool-only TLS (not linked into Android API < 29 shared libraries; see README).
+// kiln-lint: allow(no-threadlocal)
 threadlocal var tl_in_worker: bool = false;
 
 inline fn poolIo() std.Io {
