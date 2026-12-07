@@ -16,6 +16,7 @@ const Common = struct {
     pub const GLubyte = u8;
     pub const GLuint = u32;
     pub const GLfloat = f32;
+    pub const GLdouble = f64;
     pub const GLintptr = isize;
     pub const GLsizeiptr = isize;
     pub const GLuint64 = u64;
@@ -34,6 +35,7 @@ const Common = struct {
     pub const GL_TRIANGLE_STRIP = 0x0005;
     pub const GL_CULL_FACE = 0x0B44;
     pub const GL_DEPTH_TEST = 0x0B71;
+    pub const GL_DEPTH_CLEAR_VALUE = 0x0B73;
     pub const GL_DITHER = 0x0BD0;
     pub const GL_BLEND = 0x0BE2;
     pub const GL_SCISSOR_TEST = 0x0C11;
@@ -177,6 +179,9 @@ const Common = struct {
     pub extern "c" fn glViewport(x: GLint, y: GLint, width: GLsizei, height: GLsizei) void;
     pub extern "c" fn glScissor(x: GLint, y: GLint, width: GLsizei, height: GLsizei) void;
     pub extern "c" fn glClearColor(red: GLfloat, green: GLfloat, blue: GLfloat, alpha: GLfloat) void;
+    // Desktop OpenGL 4.1 Core only (absent from GLES 3.x / Android `-lGLESv3`; excluded from `GlesBindings`).
+    // Apple's `GLRendererFloat` software renderer can ignore ES-compatibility `glClearDepthf`.
+    pub extern "c" fn glClearDepth(d: GLdouble) void;
     pub extern "c" fn glClearDepthf(d: GLfloat) void;
     pub extern "c" fn glClear(mask: GLbitfield) void;
     pub extern "c" fn glColorMask(red: GLboolean, green: GLboolean, blue: GLboolean, alpha: GLboolean) void;
@@ -309,6 +314,7 @@ const GlesBindings = struct {
     pub const GLubyte = Common.GLubyte;
     pub const GLuint = Common.GLuint;
     pub const GLfloat = Common.GLfloat;
+    pub const GLdouble = Common.GLdouble;
     pub const GLintptr = Common.GLintptr;
     pub const GLsizeiptr = Common.GLsizeiptr;
     pub const GLuint64 = Common.GLuint64;
@@ -327,6 +333,7 @@ const GlesBindings = struct {
     pub const GL_TRIANGLE_STRIP = Common.GL_TRIANGLE_STRIP;
     pub const GL_CULL_FACE = Common.GL_CULL_FACE;
     pub const GL_DEPTH_TEST = Common.GL_DEPTH_TEST;
+    pub const GL_DEPTH_CLEAR_VALUE = Common.GL_DEPTH_CLEAR_VALUE;
     pub const GL_DITHER = Common.GL_DITHER;
     pub const GL_BLEND = Common.GL_BLEND;
     pub const GL_SCISSOR_TEST = Common.GL_SCISSOR_TEST;
@@ -706,16 +713,46 @@ pub fn getString(name: c.GLenum) []const u8 {
     return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
 }
 
-test "gl.c forwards every Common and GlesOnly declaration identically" {
+/// Sets the depth buffer clear value portably across Desktop OpenGL 4.1 Core and OpenGL ES 3.x.
+///
+/// Dispatches at compile time to desktop `glClearDepth(GLdouble)` on macOS (avoiding Apple's
+/// `GLRendererFloat` software renderer ignoring ES-compatibility `glClearDepthf`) and to
+/// `glClearDepthf(GLfloat)` on GLES 3.x targets (where `glClearDepth` is absent from `-lGLESv3`).
+///
+/// Per Khronos OpenGL / OpenGL ES specifications, the driver clamps `d` to `[0.0, 1.0]`
+/// (including `+/-inf` clamping to `1.0`/`0.0`). Every `f32` value widens losslessly to
+/// `GLdouble` (`f64`); `NaN` follows implementation-defined OpenGL floating-point rules.
+pub inline fn clearDepth(d: f32) void {
+    if (comptime is_macos) {
+        c.glClearDepth(@as(c.GLdouble, @floatCast(d)));
+    } else {
+        c.glClearDepthf(d);
+    }
+}
+
+test "gl.c forwards every shared Common and GlesOnly declaration identically" {
     comptime {
         @setEvalBranchQuota(10_000);
+        const desktop_only_decls = [_][]const u8{"glClearDepth"};
         const common_decls = std.meta.declarations(Common);
         const gles_only_decls = std.meta.declarations(GlesOnly);
         const gles_decls = std.meta.declarations(GlesBindings);
 
-        std.debug.assert(common_decls.len + gles_only_decls.len == gles_decls.len);
+        std.debug.assert(common_decls.len - desktop_only_decls.len + gles_only_decls.len == gles_decls.len);
+
+        for (desktop_only_decls) |name| {
+            std.debug.assert(@hasDecl(Common, name));
+            std.debug.assert(!@hasDecl(GlesBindings, name));
+            std.debug.assert(!@hasDecl(GlesOnly, name));
+        }
 
         for (common_decls) |name| {
+            var is_desktop_only = false;
+            for (desktop_only_decls) |d| {
+                if (std.mem.eql(u8, name, d)) is_desktop_only = true;
+            }
+            if (is_desktop_only) continue;
+
             std.debug.assert(@hasDecl(GlesBindings, name));
             std.debug.assert(!@hasDecl(GlesOnly, name));
             // Avoid evaluating `extern "c" fn` decls (`gl*`) here: Zig Debug builds emit DWARF
@@ -738,10 +775,14 @@ test "gl.c forwards every Common and GlesOnly declaration identically" {
     }
 }
 
-test "gl.c gates GLES-only entry points by platform and exposes invalidation enums" {
-    // Platform-conditional @hasDecl contract for downstream immutable-storage, tile-discard,
-    // and vertex-binding guards.
+test "gl.c gates platform-specific entry points and exposes depth/invalidation contracts" {
+    // Platform-conditional @hasDecl contract for downstream desktop depth-clear, immutable-storage,
+    // tile-discard, and vertex-binding guards.
     comptime {
+        std.debug.assert(@hasDecl(c, "glClearDepth") == is_macos);
+        std.debug.assert(@hasDecl(Common, "glClearDepth"));
+        std.debug.assert(!@hasDecl(GlesBindings, "glClearDepth"));
+
         std.debug.assert(@hasDecl(c, "glTexStorage2D") == !is_macos);
         std.debug.assert(@hasDecl(c, "glInvalidateFramebuffer") == !is_macos);
         std.debug.assert(@hasDecl(c, "glInvalidateSubFramebuffer") == !is_macos);
@@ -757,9 +798,16 @@ test "gl.c gates GLES-only entry points by platform and exposes invalidation enu
         std.debug.assert(@hasDecl(GlesBindings, "glInvalidateFramebuffer"));
         std.debug.assert(!@hasDecl(Common, "glInvalidateSubFramebuffer"));
         std.debug.assert(@hasDecl(GlesBindings, "glInvalidateSubFramebuffer"));
+
+        // Khronos GLdouble C ABI type & portable inline clearDepth(f32) contract.
+        std.debug.assert(c.GLdouble == f64);
+        std.debug.assert(@sizeOf(c.GLdouble) == 8);
+        std.debug.assert(@alignOf(c.GLdouble) == @alignOf(f64));
+        std.debug.assert(@TypeOf(clearDepth) == fn (f32) callconv(.@"inline") void);
     }
 
-    // Khronos constants for default-FBO and user-FBO framebuffer invalidation.
+    // Khronos constants for depth clear query and default-FBO / user-FBO framebuffer invalidation.
+    try std.testing.expectEqual(@as(c.GLenum, 0x0B73), c.GL_DEPTH_CLEAR_VALUE);
     try std.testing.expectEqual(@as(c.GLenum, 0x1800), c.GL_COLOR);
     try std.testing.expectEqual(@as(c.GLenum, 0x1801), c.GL_DEPTH);
     try std.testing.expectEqual(@as(c.GLenum, 0x1802), c.GL_STENCIL);
