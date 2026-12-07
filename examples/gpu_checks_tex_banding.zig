@@ -11,17 +11,44 @@ const CustomElement = kiln.layout.custom.CustomElement;
 pub fn verifyTextureSubRectAndBanding(allocator: std.mem.Allocator, io: std.Io, renderer: *Renderer) !void {
     defer renderer.invalidateGlState();
     try verifySubRect(allocator, renderer);
+    try verifyTextureSampling(renderer);
     try verifyDarkGradientQuantization(allocator, io, renderer);
 }
 
-fn readTexture(tex: textures.TexRef, pixels: []u8) !void {
-    std.debug.assert(pixels.len == textures.rgbaByteCount(tex.width, tex.height).?);
-    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex.tex_id, 0);
+fn expectNoGlError(label: []const u8) !void {
+    const err = gl.glGetError();
+    if (err != gl.GL_NO_ERROR) {
+        std.debug.print("[kiln-verify:tex] FAIL: GL error 0x{x} after {s}\n", .{ err, label });
+        return error.UnexpectedGlError;
+    }
+}
+
+fn nearRgba(got: [4]u8, want: [4]u8, tol: u8) bool {
+    inline for (0..4) |c| {
+        const diff = @max(got[c], want[c]) - @min(got[c], want[c]);
+        if (diff > tol) return false;
+    }
+    return true;
+}
+
+fn readTextureLevel(tex_id: gl.GLuint, level: gl.GLint, w: i32, h: i32, pixels: []u8) !void {
+    std.debug.assert(pixels.len == textures.rgbaByteCount(w, h).?);
+    gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, tex_id, level);
     if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) return error.IncompleteFramebuffer;
-    gl.glReadPixels(0, 0, tex.width, tex.height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, pixels.ptr);
+    gl.glReadPixels(0, 0, w, h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, pixels.ptr);
+    try expectNoGlError("readTextureLevel");
 }
 
 fn verifySubRect(allocator: std.mem.Allocator, renderer: *Renderer) !void {
+    comptime {
+        std.debug.assert(@hasDecl(gl, "glTexStorage2D") == !gl_mod.is_macos);
+        if (@hasDecl(gl, "glTexStorage2D")) {
+            std.debug.assert(@TypeOf(gl.glTexStorage2D) == fn (gl.GLenum, gl.GLsizei, gl.GLenum, gl.GLsizei, gl.GLsizei) callconv(.c) void);
+        }
+    }
+    // Drain any pre-existing GL error from earlier driver checks before attributing errors here.
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
     var cache = textures.TextureCache.init(allocator, .{ .max_vram_bytes = 48 }, renderer.caps);
     defer cache.deinit();
     var fbo: gl.GLuint = 0;
@@ -36,9 +63,10 @@ fn verifySubRect(allocator: std.mem.Allocator, renderer: *Renderer) !void {
     };
     const opts = textures.UploadOptions{ .nearest = true, .mipmaps = false };
     const crop = try cache.uploadRgbaSubRect("check", 4, 3, .{ .x = 1, .y = 1, .w = 2, .h = 2 }, std.mem.asBytes(&source), opts);
+    try expectNoGlError("uploadRgbaSubRect levels=1");
     if (crop.width != 2 or crop.height != 2 or cache.total_vram_bytes != 16) return error.WrongCropSize;
     var cropped: [2][2][4]u8 = undefined;
-    try readTexture(crop, std.mem.asBytes(&cropped));
+    try readTextureLevel(crop.tex_id, 0, crop.width, crop.height, std.mem.asBytes(&cropped));
     for (cropped, 1..) |row, y| if (!std.mem.eql([4]u8, &row, source[y][1..3])) return error.WrongCropPixels;
     for ([_]gl.GLenum{ gl_mod.GL_UNPACK_ROW_LENGTH, gl_mod.GL_UNPACK_SKIP_PIXELS, gl_mod.GL_UNPACK_SKIP_ROWS, gl.GL_UNPACK_ALIGNMENT }, [_]gl.GLint{ 0, 0, 0, 4 }) |param, expected| {
         var value: gl.GLint = -1;
@@ -46,17 +74,154 @@ fn verifySubRect(allocator: std.mem.Allocator, renderer: *Renderer) !void {
         if (value != expected) return error.UnpackStateLeaked;
     }
     const full = try cache.uploadRgba("check", 4, 3, std.mem.asBytes(&source), opts);
+    try expectNoGlError("uploadRgba levels=1");
     if (full.width != 4 or full.height != 3 or cache.total_vram_bytes != 48) return error.WrongFullSize;
     var intact: @TypeOf(source) = undefined;
-    try readTexture(full, std.mem.asBytes(&intact));
+    try readTextureLevel(full.tex_id, 0, full.width, full.height, std.mem.asBytes(&intact));
     if (!std.mem.eql(u8, std.mem.asBytes(&source), std.mem.asBytes(&intact))) return error.WrongFullPixels;
 
     // 2x2 + 1x1 fits this 48-byte cache. A 4x3 source-sized mip chain would exceed its budget.
-    _ = try cache.uploadRgbaSubRect("check", 4, 3, .{ .x = 1, .y = 1, .w = 2, .h = 2 }, std.mem.asBytes(&source), .{ .mipmaps = true });
+    const crop_mip = try cache.uploadRgbaSubRect("check", 4, 3, .{ .x = 1, .y = 1, .w = 2, .h = 2 }, std.mem.asBytes(&source), .{ .mipmaps = true });
+    try expectNoGlError("uploadRgbaSubRect mipmaps=true");
     if (cache.total_vram_bytes != 20) return error.WrongCropMipBudget;
+    var base_level: gl.GLint = -1;
     var max_level: gl.GLint = -1;
+    gl.glGetTexParameteriv(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, &base_level);
     gl.glGetTexParameteriv(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, &max_level);
-    if (max_level != 1) return error.WrongCropMipLevels;
+    if (base_level != 0 or max_level != 1) return error.WrongCropMipLevels;
+    var mip0: [2][2][4]u8 = undefined;
+    try readTextureLevel(crop_mip.tex_id, 0, 2, 2, std.mem.asBytes(&mip0));
+    for (mip0, 1..) |row, y| if (!std.mem.eql([4]u8, &row, source[y][1..3])) return error.WrongCropPixels;
+    // Level 1 (1x1) is the average of source[1..3][1..3]:
+    // R = (40+80+40+80)/4 = 60, G = (60+60+120+120)/4 = 90, B = 128, A = 255.
+    var mip1: [4]u8 = undefined;
+    try readTextureLevel(crop_mip.tex_id, 1, 1, 1, &mip1);
+    if (!nearRgba(mip1, .{ 60, 90, 128, 255 }, 2)) return error.WrongCropMipLevel1;
+
+    // Non-power-of-two full mip chain (4x3 -> 4x3, 2x1, 1x1) + compressed ETC2 gate.
+    var npot_cache = textures.TextureCache.init(allocator, .{ .max_vram_bytes = 256 }, renderer.caps);
+    defer npot_cache.deinit();
+    const npot = try npot_cache.uploadRgba("npot", 4, 3, std.mem.asBytes(&source), .{ .mipmaps = true });
+    try expectNoGlError("uploadRgba npot mipmaps=true");
+    max_level = -1;
+    gl.glGetTexParameteriv(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, &max_level);
+    if (max_level != 2) return error.WrongNpotMipLevels;
+    var npot_l1: [2][4]u8 = undefined;
+    var npot_l2: [4]u8 = undefined;
+    try readTextureLevel(npot.tex_id, 1, 2, 1, std.mem.asBytes(&npot_l1));
+    try readTextureLevel(npot.tex_id, 2, 1, 1, &npot_l2);
+    // Every source texel has R in [0, 120], G in [0, 120], B = 128, A = 255; driver NPOT box/polyphase
+    // filters must preserve constant B/A and produce non-zero R/G at the 1x1 top level.
+    for (npot_l1) |px| {
+        if (px[0] > 122 or px[1] > 122 or px[2] < 126 or px[2] > 130 or px[3] != 255) return error.WrongNpotMipPixels;
+    }
+    if (npot_l2[0] == 0 or npot_l2[0] > 122 or npot_l2[1] == 0 or npot_l2[1] > 122 or
+        npot_l2[2] < 126 or npot_l2[2] > 130 or npot_l2[3] != 255) return error.WrongNpotMipPixels;
+
+    const etc2_block: [8]u8 = @splat(0);
+    if (comptime !@hasDecl(gl, "glTexStorage2D")) {
+        if (npot_cache.uploadCompressedEtc2("etc2", 4, 4, 1, &etc2_block, false)) |_| {
+            return error.ExpectedUnsupportedEtc2;
+        } else |err| {
+            if (err != error.UnsupportedCompressedFormat) return err;
+        }
+        try expectNoGlError("uploadCompressedEtc2 unsupported");
+    } else if (renderer.caps.has_etc2_rgb8) {
+        const etc2_ref = try npot_cache.uploadCompressedEtc2("etc2", 4, 4, 1, &etc2_block, false);
+        if (etc2_ref.tex_id == 0 or etc2_ref.width != 4 or etc2_ref.height != 4) return error.WrongEtc2Upload;
+        try expectNoGlError("uploadCompressedEtc2");
+    }
+}
+
+fn verifyTextureSampling(renderer: *Renderer) !void {
+    const fb_w = renderer.fb_w;
+    const fb_h = renderer.fb_h;
+    if (fb_w < 128 or fb_h < 64) return error.FramebufferTooSmall;
+
+    const flat_key = "verify/tex/flat";
+    const mip_full_key = "verify/tex/mip_full";
+    const mip_crop_key = "verify/tex/mip_crop";
+    defer {
+        renderer.textures.remove(flat_key, true);
+        renderer.textures.remove(mip_full_key, true);
+        renderer.textures.remove(mip_crop_key, true);
+    }
+
+    const flat_col = [4]u8{ 220, 60, 40, 255 };
+    const flat_px: [16][4]u8 = @splat(flat_col);
+    _ = try renderer.textures.uploadRgba(flat_key, 4, 4, std.mem.asBytes(&flat_px), .{ .mipmaps = false, .nearest = true });
+
+    // 8x8 checkerboard: every 2x2 block averages to (120, 120, 100, 255), so mip levels 1..3 are uniform.
+    const full_a = [4]u8{ 200, 40, 20, 255 };
+    const full_b = [4]u8{ 40, 200, 180, 255 };
+    var full_check: [8][8][4]u8 = undefined;
+    for (&full_check, 0..) |*row, y| for (row, 0..) |*px, x| {
+        px.* = if ((x + y) & 1 == 0) full_a else full_b;
+    };
+    _ = try renderer.textures.uploadRgba(mip_full_key, 8, 8, std.mem.asBytes(&full_check), .{ .mipmaps = true });
+
+    // 12x12 source with magenta in rows/cols 0..3; 8x8 crop at (4, 4) averages to (60, 120, 160, 255).
+    // Probing the top-left interior pixel of the 4x4 quad catches dropped GL_UNPACK_SKIP_* offsets too.
+    const magenta = [4]u8{ 255, 0, 255, 255 };
+    const crop_a = [4]u8{ 20, 180, 240, 255 };
+    const crop_b = [4]u8{ 100, 60, 80, 255 };
+    var crop_src: [12][12][4]u8 = undefined;
+    for (&crop_src, 0..) |*row, y| for (row, 0..) |*px, x| {
+        if (x >= 4 and y >= 4) {
+            px.* = if ((x + y) & 1 == 0) crop_a else crop_b;
+        } else {
+            px.* = magenta;
+        }
+    };
+    _ = try renderer.textures.uploadRgbaSubRect(
+        mip_crop_key,
+        12,
+        12,
+        .{ .x = 4, .y = 4, .w = 8, .h = 8 },
+        std.mem.asBytes(&crop_src),
+        .{ .mipmaps = true },
+    );
+    try expectNoGlError("verifyTextureSampling uploads");
+
+    var imgs = [_]kiln.layout.custom.Image{
+        .{ .key = flat_key },
+        .{ .key = mip_full_key },
+        .{ .key = mip_crop_key },
+    };
+    var cmds = std.mem.zeroes([3]clay.Clay_RenderCommand);
+    // Draw flat at 16x16; draw both 8x8 mipmapped textures minified to 4x4 so GL_LINEAR_MIPMAP_LINEAR
+    // actively samples level 1 (an incomplete mip chain would sample black on OpenGL 4.1 Core).
+    const boxes = [_]clay.Clay_BoundingBox{
+        .{ .x = 8, .y = 8, .width = 16, .height = 16 },
+        .{ .x = 40, .y = 8, .width = 4, .height = 4 },
+        .{ .x = 64, .y = 8, .width = 4, .height = 4 },
+    };
+    for (&cmds, &imgs, boxes) |*cmd, *img, box| {
+        cmd.commandType = clay.CLAY_RENDER_COMMAND_TYPE_IMAGE;
+        cmd.boundingBox = box;
+        cmd.renderData.image.imageData = img;
+    }
+
+    renderer.render(.{ .capacity = cmds.len, .length = cmds.len, .internalArray = &cmds }, .{
+        .fb_w = fb_w,
+        .fb_h = fb_h,
+        .logical_w = @floatFromInt(fb_w),
+        .logical_h = @floatFromInt(fb_h),
+        .headless = true,
+    });
+    try expectNoGlError("verifyTextureSampling render");
+
+    const probes = [_]struct { x: i32, y: i32, want: [4]u8, tol: u8 }{
+        .{ .x = 16, .y = 16, .want = flat_col, .tol = 1 },
+        .{ .x = 42, .y = 10, .want = .{ 120, 120, 100, 255 }, .tol = 3 },
+        .{ .x = 65, .y = 9, .want = .{ 60, 120, 160, 255 }, .tol = 3 },
+    };
+    for (probes) |p| {
+        var got: [4]u8 = undefined;
+        gl.glReadPixels(p.x, fb_h - 1 - p.y, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &got);
+        try expectNoGlError("verifyTextureSampling readPixels");
+        if (!nearRgba(got, p.want, p.tol)) return error.WrongSampledTexturePixel;
+    }
 }
 
 const strip_width = 256;

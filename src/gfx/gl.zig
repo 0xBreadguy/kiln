@@ -196,7 +196,6 @@ const Common = struct {
     pub extern "c" fn glTexParameteri(target: GLenum, pname: GLenum, param: GLint) void;
     pub extern "c" fn glTexParameterf(target: GLenum, pname: GLenum, param: GLfloat) void;
     pub extern "c" fn glGetTexParameteriv(target: GLenum, pname: GLenum, params: [*c]GLint) void;
-    pub extern "c" fn glTexStorage2D(target: GLenum, levels: GLsizei, internalformat: GLenum, width: GLsizei, height: GLsizei) void;
     pub extern "c" fn glTexImage2D(target: GLenum, level: GLint, internalformat: GLint, width: GLsizei, height: GLsizei, border: GLint, format: GLenum, @"type": GLenum, pixels: ?*const anyopaque) void;
     pub extern "c" fn glTexSubImage2D(target: GLenum, level: GLint, xoffset: GLint, yoffset: GLint, width: GLsizei, height: GLsizei, format: GLenum, @"type": GLenum, pixels: ?*const anyopaque) void;
     pub extern "c" fn glCompressedTexImage2D(target: GLenum, level: GLint, internalformat: GLenum, width: GLsizei, height: GLsizei, border: GLint, imageSize: GLsizei, data: ?*const anyopaque) void;
@@ -285,6 +284,8 @@ const Common = struct {
 /// Exposed on `kiln.gfx.gl.c` only when `!is_macos` so consumer `@hasDecl(gl, ...)` guards
 /// evaluate to `true` on GLES 3.0+ (Linux/Android) and `false` on macOS.
 const GlesOnly = struct {
+    // Core GLES 3.0 immutable 2D texture storage (GL 4.2 / ARB_texture_storage on desktop)
+    pub extern "c" fn glTexStorage2D(target: Common.GLenum, levels: Common.GLsizei, internalformat: Common.GLenum, width: Common.GLsizei, height: Common.GLsizei) void;
     // Core GLES 3.0 tile/attachment invalidation (GL 4.3 / ARB_invalidate_subdata on desktop)
     pub extern "c" fn glInvalidateFramebuffer(target: Common.GLenum, numAttachments: Common.GLsizei, attachments: [*c]const Common.GLenum) void;
     pub extern "c" fn glInvalidateSubFramebuffer(target: Common.GLenum, numAttachments: Common.GLsizei, attachments: [*c]const Common.GLenum, x: Common.GLint, y: Common.GLint, width: Common.GLsizei, height: Common.GLsizei) void;
@@ -488,7 +489,6 @@ const GlesBindings = struct {
     pub const glTexParameteri = Common.glTexParameteri;
     pub const glTexParameterf = Common.glTexParameterf;
     pub const glGetTexParameteriv = Common.glGetTexParameteriv;
-    pub const glTexStorage2D = Common.glTexStorage2D;
     pub const glTexImage2D = Common.glTexImage2D;
     pub const glTexSubImage2D = Common.glTexSubImage2D;
     pub const glCompressedTexImage2D = Common.glCompressedTexImage2D;
@@ -573,6 +573,7 @@ const GlesBindings = struct {
     pub const glClientWaitSync = Common.glClientWaitSync;
 
     // GLES-only entry points (absent from macOS OpenGL 4.1 Core)
+    pub const glTexStorage2D = GlesOnly.glTexStorage2D;
     pub const glInvalidateFramebuffer = GlesOnly.glInvalidateFramebuffer;
     pub const glInvalidateSubFramebuffer = GlesOnly.glInvalidateSubFramebuffer;
     pub const glBindVertexBuffer = GlesOnly.glBindVertexBuffer;
@@ -728,8 +729,10 @@ test "gl.c forwards every Common and GlesOnly declaration identically" {
 }
 
 test "gl.c gates GLES-only entry points by platform and exposes invalidation enums" {
-    // Platform-conditional @hasDecl contract for downstream tile-discard and vertex-binding guards.
+    // Platform-conditional @hasDecl contract for downstream immutable-storage, tile-discard,
+    // and vertex-binding guards.
     comptime {
+        std.debug.assert(@hasDecl(c, "glTexStorage2D") == !is_macos);
         std.debug.assert(@hasDecl(c, "glInvalidateFramebuffer") == !is_macos);
         std.debug.assert(@hasDecl(c, "glInvalidateSubFramebuffer") == !is_macos);
         std.debug.assert(@hasDecl(c, "glBindVertexBuffer") == !is_macos);
@@ -738,6 +741,8 @@ test "gl.c gates GLES-only entry points by platform and exposes invalidation enu
         std.debug.assert(@hasDecl(c, "glVertexBindingDivisor") == !is_macos);
 
         // Always absent on macOS OpenGL 4.1 Core, always present on GLES 3.0+.
+        std.debug.assert(!@hasDecl(Common, "glTexStorage2D"));
+        std.debug.assert(@hasDecl(GlesBindings, "glTexStorage2D"));
         std.debug.assert(!@hasDecl(Common, "glInvalidateFramebuffer"));
         std.debug.assert(@hasDecl(GlesBindings, "glInvalidateFramebuffer"));
         std.debug.assert(!@hasDecl(Common, "glInvalidateSubFramebuffer"));

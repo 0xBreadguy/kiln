@@ -89,7 +89,7 @@ kiln/
     ├── controls_inspector.zig       # Multi-control inspector (`kiln-behaviors`, clipping, privacy, batched `act`)
     ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
     ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
-    └── gpu_checks_tex_banding.zig   # Headless GPU checks for uploadRgbaSubRect and dark-gradient dithering
+    └── gpu_checks_tex_banding.zig   # Headless GPU checks for TextureCache uploads/mipmaps/ETC2 gate and dark-gradient dithering
 ```
 
 ---
@@ -288,7 +288,7 @@ pub const GpuViewport = struct {
 ### `ProgramCache` (`KSH1`) & `TextureCache`
 
 - **`ProgramCache` (`src/gfx/shaders.zig`):** Disk cache for `glProgramBinary` using `KSH1` files keyed by Wyhash over `VENDOR|RENDERER|VERSION|SHADING_LANGUAGE_VERSION` plus vertex and fragment sources, written via atomic `.tmp` rename. Shares a compiled `QUAD_VERT_SRC`, auto-translates `#version 300 es` shaders to `#version 410 core` on desktop OpenGL, and exports `SD_ROUNDED_BOX_GLSL` and `DITHER_GLSL` so custom passes match Kiln's 1.1 px AA edges and dithering.
-- **`TextureCache` (`src/gfx/textures.zig`):** Slot-capped (default `160`) and VRAM-byte-capped (default `64 MiB`) LRU cache (evicting `heavy_evict_first` or `>= 2 MiB` entries first under VRAM pressure). Uses immutable `glTexStorage2D` mip chains, overflow-safe byte math, one-shot GL verification for `uploadCompressedEtc2`, zero `glGetError()` calls in steady-state uploads, and zero-copy `uploadRgbaSubRect()` cropping via `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS`, and `GL_UNPACK_SKIP_ROWS`.
+- **`TextureCache` (`src/gfx/textures.zig`):** Slot-capped (default `160`) and VRAM-byte-capped (default `64 MiB`) LRU cache (evicting `heavy_evict_first` or `>= 2 MiB` entries first under VRAM pressure). Uses immutable `glTexStorage2D` mip chains on GLES 3.0+ (falling back to mutable `glTexImage2D` + `glGenerateMipmap` on macOS OpenGL 4.1 Core), overflow-safe byte math, one-shot GL verification for `uploadCompressedEtc2`, zero `glGetError()` calls in steady-state uploads, and zero-copy `uploadRgbaSubRect()` cropping via `GL_UNPACK_ROW_LENGTH`, `GL_UNPACK_SKIP_PIXELS`, and `GL_UNPACK_SKIP_ROWS`.
 
 ---
 

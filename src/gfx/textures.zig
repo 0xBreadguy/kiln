@@ -1,6 +1,8 @@
 //! VRAM-byte-capped and slot-capped LRU GPU texture cache.
-//! Uses immutable `glTexStorage2D` mip chains, overflow-safe byte math, and zero `glGetError()`
-//! calls inside steady-state upload loops (avoiding synchronous GPU flushes on tiled GPUs).
+//! Uses immutable `glTexStorage2D` mip chains on GLES 3.0+ (falling back to mutable
+//! `glTexImage2D` + `glGenerateMipmap` on macOS OpenGL 4.1 Core), overflow-safe byte math,
+//! and zero `glGetError()` calls inside steady-state upload loops (avoiding synchronous GPU
+//! flushes on tiled GPUs).
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
@@ -211,7 +213,8 @@ pub const TextureCache = struct {
         return .{ .tex_id = tid, .width = width, .height = height, .revision = rev };
     }
 
-    /// Uploads top-row-first straight-alpha RGBA8 pixels using immutable `glTexStorage2D`.
+    /// Uploads top-row-first straight-alpha RGBA8 pixels (using immutable `glTexStorage2D`
+    /// on GLES 3.0+, or mutable `glTexImage2D` on macOS OpenGL 4.1 Core).
     pub fn uploadRgba(
         self: *TextureCache,
         key: []const u8,
@@ -256,7 +259,8 @@ pub const TextureCache = struct {
         const slot = try self.prepareUpload(key, incoming_vram);
         errdefer if (slot.owned_key) |k| self.allocator.free(k);
 
-        // Immutable storage: allocate a fresh texture ID when replacing an existing key.
+        // Allocate a fresh texture ID when replacing an existing key (required for immutable
+        // `glTexStorage2D` storage and keeps revision-based cache tracking clean).
         const tid = try self.createBoundTexture(levels, opts);
         {
             const cropped = width != src_w or height != src_h;
@@ -285,6 +289,7 @@ pub const TextureCache = struct {
     }
 
     /// Uploads a pre-compressed ETC2 RGB8 mip chain (`glTexStorage2D` + `glCompressedTexSubImage2D`).
+    /// Always returns `error.UnsupportedCompressedFormat` on macOS OpenGL 4.1 Core.
     pub fn uploadCompressedEtc2(
         self: *TextureCache,
         key: []const u8,
