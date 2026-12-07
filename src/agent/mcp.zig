@@ -185,99 +185,17 @@ pub const McpServer = struct {
             try writeJsonRpcError(writer, null, -32700, "Line too long");
             return;
         }
-        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
-        cur.space();
-        if (!(cur.begin('{') catch |err| switch (err) {
+        const req = self.parseRequest(line) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        })) {
-            cur.finish() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    try writeJsonRpcError(writer, null, -32700, "Parse error");
-                    return;
-                },
-            };
-            try writeJsonRpcError(writer, null, -32600, "Invalid Request");
-            return;
-        }
-
-        const RpcField = enum { id, method, params };
-        var obj = cursor_mod.Object{};
-        defer obj.deinit(self.allocator);
-
-        var has_id = false;
-        var invalid_id = false;
-        var id_raw: []const u8 = "null";
-        var method_owned: ?[]u8 = null;
-        defer if (method_owned) |m| self.allocator.free(m);
-        var params_raw: ?[]const u8 = null;
-
-        while (cur.field(RpcField, &obj) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        }) |f| switch (f) {
-            .id => {
-                const raw = captureRawValue(&cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-                if (isValidJsonRpcId(raw)) {
-                    has_id = true;
-                    id_raw = raw;
-                } else {
-                    invalid_id = true;
-                }
-            },
-            .method => {
-                method_owned = cur.string() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-            },
-            .params => {
-                params_raw = captureRawValue(&cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-            },
+            else => return writeJsonRpcError(writer, null, -32700, "Parse error"),
         };
-
-        cur.finish() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        };
-
-        if (invalid_id) {
-            try writeJsonRpcError(writer, null, -32600, "Invalid Request");
-            return;
-        }
-
-        const method = method_owned orelse "";
-        if (method.len == 0) {
-            try writeJsonRpcError(writer, if (has_id) id_raw else null, -32600, "Missing method");
-            return;
-        }
+        defer if (req.method) |m| self.allocator.free(m);
+        if (!req.object or req.invalid_id) return writeJsonRpcError(writer, null, -32600, "Invalid Request");
+        const id_raw = req.id_raw;
+        const method = req.method orelse "";
+        if (method.len == 0) return writeJsonRpcError(writer, if (req.has_id) id_raw else null, -32600, "Missing method");
         // JSON-RPC 2.0 notifications omit `id` and must not elicit a response.
-        if (!has_id) return;
+        if (!req.has_id) return;
 
         if (std.mem.eql(u8, method, "initialize")) {
             try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":", .{ id_raw, PROTOCOL_VERSION });
@@ -301,10 +219,47 @@ pub const McpServer = struct {
             return;
         }
         if (std.mem.eql(u8, method, "tools/call")) {
-            try self.handleToolCall(id_raw, params_raw, writer);
+            try self.handleToolCall(id_raw, req.params_raw, writer);
             return;
         }
         try writeJsonRpcError(writer, id_raw, -32601, "Method not found");
+    }
+
+    const Request = struct {
+        object: bool = true, // false: well-formed JSON that is not an object
+        has_id: bool = false,
+        invalid_id: bool = false,
+        id_raw: []const u8 = "null",
+        method: ?[]u8 = null, // owned by the caller
+        params_raw: ?[]const u8 = null,
+    };
+
+    /// Parses a JSON-RPC 2.0 envelope; any error other than `OutOfMemory` means malformed JSON.
+    fn parseRequest(self: *McpServer, line: []const u8) !Request {
+        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
+        cur.space();
+        var req = Request{};
+        if (!try cur.begin('{')) {
+            try cur.finish();
+            req.object = false;
+            return req;
+        }
+        var obj = cursor_mod.Object{};
+        defer obj.deinit(self.allocator);
+        errdefer if (req.method) |m| self.allocator.free(m);
+        while (try cur.field(enum { id, method, params }, &obj)) |f| switch (f) {
+            .id => {
+                const raw = try captureRawValue(&cur);
+                if (isValidJsonRpcId(raw)) {
+                    req.has_id = true;
+                    req.id_raw = raw;
+                } else req.invalid_id = true;
+            },
+            .method => req.method = try cur.string(),
+            .params => req.params_raw = try captureRawValue(&cur),
+        };
+        try cur.finish();
+        return req;
     }
 
     fn writeToolsList(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
