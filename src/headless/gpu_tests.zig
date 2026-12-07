@@ -301,3 +301,341 @@ test "gl.clearDepth and desktop glClearDepth clear depth attachment accurately" 
     // Checked after deferred FBO/program/VAO teardown so cleanup errors cannot slip through.
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "HeadlessDriver GpuViewport describe() viewport_object inherits modal occlusion across annotated, unannotated, modal-hosted, nested, and open states (issue #41)" {
+    const VpProbe = struct {
+        obj_id: []const u8,
+        obj_offset: [2]f32,
+        obj_size: [2]f32 = .{ 60, 60 },
+        emit_modal_flag: bool = false,
+        downs: u32 = 0,
+        describes: u32 = 0,
+
+        fn prepare(_: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            return .skip;
+        }
+
+        fn describe(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.describes += 1;
+            out.emit(.{
+                .id = self.obj_id,
+                .role = .viewport_object,
+                .label = self.obj_id,
+                .modal = self.emit_modal_flag,
+                .actions = .{ .click = true },
+            }, .{
+                .x = vp.logical.x + self.obj_offset[0],
+                .y = vp.logical.y + self.obj_offset[1],
+                .w = self.obj_size[0],
+                .h = self.obj_size[1],
+            });
+        }
+
+        fn onInput(raw: *anyopaque, input: kiln.gfx.viewport.ViewportInput) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (input.kind == .pointer_down) self.downs += 1;
+            return true;
+        }
+
+        fn hooks(self: *@This()) kiln.gfx.viewport.ViewportHooks {
+            return .{
+                .ctx = self,
+                .prepare = prepare,
+                .describe = describe,
+                .on_input = onInput,
+            };
+        }
+    };
+
+    const ModalVpApp = struct {
+        show_modal: bool = false,
+        show_nested_modal: bool = false,
+        annotate_bg_vp: bool = true,
+        anonymous_bg_vp: bool = false,
+        annotate_modal_vp: bool = false,
+        bg_vp: VpProbe = .{ .obj_id = "stage.camera_focus", .obj_offset = .{ 40, 40 }, .emit_modal_flag = true },
+        modal_vp: VpProbe = .{ .obj_id = "modal.preview_focus", .obj_offset = .{ 20, 20 } },
+        nested_vp: VpProbe = .{ .obj_id = "nested.preview_focus", .obj_offset = .{ 20, 20 } },
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+
+        fn layout(raw: *anyopaque, l: *kiln.layout.clay.LayoutContext, sem: *kiln.layout.semantics.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cl = kiln.layout.clay;
+            const custom = kiln.layout.custom;
+
+            cl.openElement(.{
+                .id = cl.id("root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .backgroundColor = cl.rgba(16, 18, 24, 255),
+            });
+
+            const bg_custom = l.allocCustom(custom.CustomElement.gpuViewport(.{
+                .id = 1,
+                .hooks = self.bg_vp.hooks(),
+                .retention = .dynamic,
+            }));
+            if (self.anonymous_bg_vp) {
+                cl.openElement(.{
+                    .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                    .custom = .{ .customData = bg_custom },
+                });
+                cl.closeElement();
+            } else {
+                const vp_id = cl.id("stage.viewport");
+                cl.openElement(.{
+                    .id = vp_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                    .custom = .{ .customData = bg_custom },
+                });
+                if (self.annotate_bg_vp) {
+                    sem.annotate(vp_id, .{
+                        .id = "stage.viewport",
+                        .role = .viewport,
+                        .label = "Stage Viewport",
+                        .actions = .{ .click = true, .drag = true },
+                    });
+                }
+                cl.closeElement();
+            }
+
+            if (self.show_modal) {
+                const menu_id = cl.id("presets.menu");
+                const btn_id = cl.id("preset.orbit");
+                const modal_vp_id = cl.id("modal.preview_vp");
+                const close_id = cl.id("presets.close");
+
+                cl.openElement(.{
+                    .id = menu_id,
+                    .layout = .{
+                        .sizing = .{ .width = cl.sizingFixed(260), .height = cl.sizingFixed(260) },
+                        .padding = cl.paddingAll(12),
+                        .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM,
+                        .childGap = 8,
+                    },
+                    .backgroundColor = cl.rgba(28, 30, 38, 255),
+                    .floating = .{ .offset = .{ .x = 180, .y = 80 }, .zIndex = 20, .attachTo = cl.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(menu_id, .{ .id = "presets.menu", .role = .dialog, .label = "Presets", .modal = true });
+
+                cl.openElement(.{
+                    .id = btn_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(180), .height = cl.sizingFixed(36) } },
+                });
+                sem.annotate(btn_id, .{ .id = "preset.orbit", .role = .button, .label = "Orbit", .actions = .{ .click = true } });
+                cl.closeElement();
+
+                const modal_custom = l.allocCustom(custom.CustomElement.gpuViewport(.{
+                    .id = 2,
+                    .hooks = self.modal_vp.hooks(),
+                    .retention = .dynamic,
+                }));
+                cl.openElement(.{
+                    .id = modal_vp_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(160), .height = cl.sizingFixed(110) } },
+                    .custom = .{ .customData = modal_custom },
+                });
+                if (self.annotate_modal_vp) {
+                    sem.annotate(modal_vp_id, .{
+                        .id = "modal.preview_vp",
+                        .role = .viewport,
+                        .label = "Modal Preview",
+                        .actions = .{ .click = true },
+                    });
+                }
+                cl.closeElement();
+
+                cl.openElement(.{
+                    .id = close_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(32) } },
+                });
+                sem.annotate(close_id, .{ .id = "presets.close", .role = .button, .label = "Close", .actions = .{ .click = true } });
+                cl.closeElement();
+
+                cl.closeElement();
+            }
+
+            if (self.show_nested_modal) {
+                const nested_id = cl.id("confirm.dialog");
+                const nested_vp_id = cl.id("nested.preview_vp");
+                cl.openElement(.{
+                    .id = nested_id,
+                    .layout = .{
+                        .sizing = .{ .width = cl.sizingFixed(200), .height = cl.sizingFixed(140) },
+                        .padding = cl.paddingAll(10),
+                    },
+                    .backgroundColor = cl.rgba(40, 32, 36, 255),
+                    .floating = .{ .offset = .{ .x = 240, .y = 140 }, .zIndex = 30, .attachTo = cl.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(nested_id, .{ .id = "confirm.dialog", .role = .dialog, .label = "Confirm", .modal = true });
+
+                const nested_custom = l.allocCustom(custom.CustomElement.gpuViewport(.{
+                    .id = 3,
+                    .hooks = self.nested_vp.hooks(),
+                    .retention = .dynamic,
+                }));
+                cl.openElement(.{
+                    .id = nested_vp_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(100) } },
+                    .custom = .{ .customData = nested_custom },
+                });
+                cl.closeElement();
+                cl.closeElement();
+            }
+
+            cl.closeElement();
+        }
+    };
+
+    const JsonHelper = struct {
+        fn findNode(root: std.json.Value, id: []const u8) ?std.json.ObjectMap {
+            const nodes = root.object.get("nodes").?.array.items;
+            for (nodes) |item| {
+                const obj = item.object;
+                if (std.mem.eql(u8, obj.get("id").?.string, id)) return obj;
+            }
+            return null;
+        }
+    };
+
+    var app = ModalVpApp{};
+    var driver = try kiln.headless.driver.HeadlessDriver.init(
+        std.testing.allocator,
+        .{ .width = 640, .height = 480, .dpr = 1.0 },
+        null,
+        .{ .ctx = &app, .update = ModalVpApp.update, .layout = ModalVpApp.layout },
+    );
+    defer driver.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    // Case 1: Annotated GpuViewport before a visible `.modal = true` dialog (Dolly #41 repro).
+    app.show_modal = true;
+    driver.stepOne();
+    try std.testing.expect(app.bg_vp.describes >= 1);
+    try std.testing.expect(app.modal_vp.describes >= 1);
+
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"snapshot\"}", &out.writer);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        const bg_vp_node = JsonHelper.findNode(parsed.value, "stage.viewport").?;
+        const bg_obj_node = JsonHelper.findNode(parsed.value, "stage.camera_focus").?;
+        const modal_node = JsonHelper.findNode(parsed.value, "presets.menu").?;
+        const modal_obj_node = JsonHelper.findNode(parsed.value, "modal.preview_focus").?;
+        try std.testing.expect(bg_vp_node.get("occluded").?.bool);
+        try std.testing.expect(bg_obj_node.get("occluded").?.bool);
+        try std.testing.expect(!modal_node.get("occluded").?.bool);
+        try std.testing.expect(!modal_obj_node.get("occluded").?.bool);
+    }
+
+    // hitTest at `stage.camera_focus`'s center must NOT return `stage.camera_focus`.
+    const bg_center = driver.semantics().find("stage.camera_focus").?.hitCenter();
+    try std.testing.expect(driver.semantics().hitTest(bg_center[0], bg_center[1]) == null);
+
+    // Agent `act` click on occluded `stage.camera_focus` must fail with `target_occluded`.
+    app.bg_vp.downs = 0;
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.camera_focus\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":false") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_occluded\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), app.bg_vp.downs);
+
+    // Case 2: Modal-hosted GpuViewport (rendered INSIDE/AFTER `.modal = true` dialog) stays un-occluded,
+    // hit-testable, and clickable even when unannotated and followed by another modal button.
+    const modal_obj_center = driver.semantics().find("modal.preview_focus").?.hitCenter();
+    try std.testing.expectEqualStrings("modal.preview_focus", driver.semantics().hitTest(modal_obj_center[0], modal_obj_center[1]).?.id);
+
+    app.modal_vp.downs = 0;
+    app.bg_vp.downs = 0;
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"modal.preview_focus\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 1), app.modal_vp.downs);
+    try std.testing.expectEqual(@as(u32, 0), app.bg_vp.downs);
+
+    // Case 3: Unannotated (and anonymous-ID) GpuViewport before a visible `.modal = true` dialog
+    // still marks its projected `stage.camera_focus` as occluded.
+    for ([_]bool{ false, true }) |anon| {
+        app.annotate_bg_vp = false;
+        app.anonymous_bg_vp = anon;
+        app.show_modal = true;
+        driver.stepOne();
+
+        out.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"snapshot\"}", &out.writer);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(JsonHelper.findNode(parsed.value, "stage.viewport") == null);
+        const bg_obj_node = JsonHelper.findNode(parsed.value, "stage.camera_focus").?;
+        try std.testing.expect(bg_obj_node.get("occluded").?.bool);
+
+        const c = driver.semantics().find("stage.camera_focus").?.hitCenter();
+        try std.testing.expect(driver.semantics().hitTest(c[0], c[1]) == null);
+
+        app.bg_vp.downs = 0;
+        out.clearRetainingCapacity();
+        try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.camera_focus\"}", &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_occluded\"") != null);
+        try std.testing.expectEqual(@as(u32, 0), app.bg_vp.downs);
+    }
+
+    // Case 4: Nested modal dialog on top of first modal occludes BOTH background and first modal's
+    // viewport objects while keeping the nested modal's viewport object un-occluded and clickable.
+    app.annotate_bg_vp = true;
+    app.anonymous_bg_vp = false;
+    app.annotate_modal_vp = true;
+    app.show_modal = true;
+    app.show_nested_modal = true;
+    driver.stepOne();
+
+    try std.testing.expect(driver.semantics().find("stage.camera_focus").?.occluded);
+    try std.testing.expect(driver.semantics().find("modal.preview_focus").?.occluded);
+    try std.testing.expect(!driver.semantics().find("nested.preview_focus").?.occluded);
+
+    app.modal_vp.downs = 0;
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"modal.preview_focus\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_occluded\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), app.modal_vp.downs);
+
+    app.nested_vp.downs = 0;
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"nested.preview_focus\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 1), app.nested_vp.downs);
+
+    // Case 5: No modal open -> background `stage.viewport` and `stage.camera_focus` are un-occluded,
+    // hit-testable, and clickable.
+    app.show_modal = false;
+    app.show_nested_modal = false;
+    app.bg_vp.emit_modal_flag = false;
+    driver.stepOne();
+
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"snapshot\"}", &out.writer);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(!JsonHelper.findNode(parsed.value, "stage.viewport").?.get("occluded").?.bool);
+        try std.testing.expect(!JsonHelper.findNode(parsed.value, "stage.camera_focus").?.get("occluded").?.bool);
+    }
+
+    const open_center = driver.semantics().find("stage.camera_focus").?.hitCenter();
+    try std.testing.expectEqualStrings("stage.camera_focus", driver.semantics().hitTest(open_center[0], open_center[1]).?.id);
+
+    app.bg_vp.downs = 0;
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.camera_focus\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 1), app.bg_vp.downs);
+
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
