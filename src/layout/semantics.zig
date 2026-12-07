@@ -42,6 +42,12 @@ pub const Role = enum(u8) {
             inline else => |tag| @tagName(tag),
         };
     }
+
+    /// Returns true if this role represents a `GpuViewport` surface or a projected
+    /// object inside a `GpuViewport`.
+    pub fn isViewport(self: Role) bool {
+        return self == .viewport or self == .viewport_object;
+    }
 };
 
 pub const Privacy = enum(u8) {
@@ -151,17 +157,37 @@ const PendingEntry = struct {
     ann: Annotation,
 };
 
+const PAINT_FLOATING_BIT: u32 = 0x8000_0000;
+const PAINT_RANK_MASK: u32 = 0x7FFF_FFFF;
+
+inline fn unpackRank(packed_rank: u32) u32 {
+    return packed_rank & PAINT_RANK_MASK;
+}
+
+inline fn isFloatingRank(packed_rank: u32) bool {
+    return (packed_rank & PAINT_FLOATING_BIT) != 0;
+}
+
 /// Passed to `ViewportHooks.describe` so 3D/custom GPU viewports can publish projected 2D
 /// handles, targets, and telemetry directly into Kiln's semantic snapshot.
 pub const SemanticWriter = struct {
     tree: *SemanticTree,
     clip_bounds: Bounds,
+    /// When set, `emit()` appends in O(1) and `finish()` rotates the emitted slice into this
+    /// paint-order index in a single O(N + K) pass so `ViewportHooks.describe` children sit
+    /// immediately after their owning `GpuViewport` and behind later floating overlays/modals.
+    insert_index: ?usize = null,
+    owner_clay_id: u32 = 0,
+    paint_rank: u32 = 0,
+    owner_disabled: bool = false,
+    emitted_count: usize = 0,
+    emitted_modal_offset: ?usize = null,
 
     pub fn emit(self: *SemanticWriter, ann: Annotation, bounds: Bounds) void {
         const vis_bounds = Bounds.intersect(bounds, self.clip_bounds);
         const vis = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
         const clipped = !vis or !contains(self.clip_bounds, bounds);
-        self.tree.appendResolved(.{
+        var resolved = ResolvedNode{
             .id = self.tree.dupe(ann.id),
             .role = ann.role,
             .label = self.tree.dupe(ann.label),
@@ -171,12 +197,72 @@ pub const SemanticWriter = struct {
             .visible = vis,
             .clipped = clipped,
             .focused = ann.focused,
-            .disabled = ann.disabled,
+            .disabled = ann.disabled or self.owner_disabled,
             .modal = ann.modal,
             .privacy = ann.privacy,
             .actions = ann.actions,
             .meta_json = if (ann.meta_json) |m| self.tree.dupe(m) else null,
-        });
+        };
+        if (self.insert_index) |idx| {
+            const clamped_idx = @min(idx, self.tree.nodes.items.len -| self.emitted_count);
+            const before_later_modal = if (self.tree.modal_barrier_index) |m| clamped_idx <= m else false;
+            if (before_later_modal) {
+                resolved.occluded = true;
+            }
+            // Append BEFORE mutating earlier nodes or modal offsets so an OOM leaves tree state clean.
+            if (!self.tree.appendRaw(resolved, self.owner_clay_id, self.paint_rank)) return;
+            const prev_emitted = self.emitted_count;
+            if (resolved.modal and resolved.visible) {
+                for (self.tree.nodes.items[0..clamped_idx]) |*prev| prev.occluded = true;
+                if (!before_later_modal) {
+                    const tail_start = self.tree.nodes.items.len - 1 - prev_emitted;
+                    const tail_end = self.tree.nodes.items.len - 1;
+                    for (self.tree.nodes.items[tail_start..tail_end]) |*prev| prev.occluded = true;
+                    self.emitted_modal_offset = prev_emitted;
+                }
+            }
+            if (resolved.focused and self.tree.focus_id == null) {
+                self.tree.focus_id = resolved.id;
+                self.tree.focus_privacy = resolved.privacy;
+            }
+            self.emitted_count = prev_emitted + 1;
+        } else {
+            _ = self.tree.appendWithMeta(resolved, self.owner_clay_id, self.paint_rank);
+        }
+    }
+
+    /// Commits any deferred paint-order insertion in one O(N + K) in-place rotation.
+    /// Safe and idempotent to call multiple times (no-op when `insert_index == null` or 0 emitted).
+    pub fn finish(self: *SemanticWriter) void {
+        const count = self.emitted_count;
+        if (count == 0) return;
+        const idx = self.insert_index orelse return;
+        const total = self.tree.nodes.items.len;
+        if (count > total) {
+            self.emitted_count = 0;
+            return;
+        }
+        const base_len = total - count;
+        const clamped_idx = @min(idx, base_len);
+        if (clamped_idx < base_len) {
+            const tail_len = total - clamped_idx;
+            const rot = tail_len - count;
+            std.mem.rotate(ResolvedNode, self.tree.nodes.items[clamped_idx..total], rot);
+            std.mem.rotate(u32, self.tree.clay_ids.items[clamped_idx..total], rot);
+            std.mem.rotate(u32, self.tree.paint_ranks.items[clamped_idx..total], rot);
+        }
+        if (self.tree.modal_barrier_index) |m| {
+            if (clamped_idx <= m) {
+                self.tree.modal_barrier_index = m + count;
+            } else if (self.emitted_modal_offset) |moff| {
+                self.tree.modal_barrier_index = clamped_idx + moff;
+            }
+        } else if (self.emitted_modal_offset) |moff| {
+            self.tree.modal_barrier_index = clamped_idx + moff;
+        }
+        self.insert_index = clamped_idx + count;
+        self.emitted_count = 0;
+        self.emitted_modal_offset = null;
     }
 };
 
@@ -184,6 +270,10 @@ pub const SemanticTree = struct {
     arena: std.heap.ArenaAllocator,
     pending: std.ArrayList(PendingEntry) = .empty,
     nodes: std.ArrayList(ResolvedNode) = .empty,
+    clay_ids: std.ArrayList(u32) = .empty,
+    paint_ranks: std.ArrayList(u32) = .empty,
+    clay_element_ids: []u32 = &.{},
+    clay_element_ranks: []u32 = &.{},
     focus_id: ?[]const u8 = null,
     focus_privacy: Privacy = .public,
     modal_barrier_index: ?usize = null,
@@ -200,6 +290,10 @@ pub const SemanticTree = struct {
         _ = self.arena.reset(.retain_capacity);
         self.pending = .empty;
         self.nodes = .empty;
+        self.clay_ids = .empty;
+        self.paint_ranks = .empty;
+        self.clay_element_ids = &.{};
+        self.clay_element_ranks = &.{};
         self.focus_id = null;
         self.focus_privacy = .public;
         self.modal_barrier_index = null;
@@ -231,65 +325,216 @@ pub const SemanticTree = struct {
     }
 
     pub fn appendResolved(self: *SemanticTree, node: ResolvedNode) void {
+        _ = self.appendWithMeta(node, 0, 0);
+    }
+
+    fn appendRaw(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
+        const a = self.arena.allocator();
+        self.nodes.ensureUnusedCapacity(a, 1) catch return false;
+        self.clay_ids.ensureUnusedCapacity(a, 1) catch return false;
+        self.paint_ranks.ensureUnusedCapacity(a, 1) catch return false;
+        self.nodes.appendAssumeCapacity(node);
+        self.clay_ids.appendAssumeCapacity(clay_id);
+        self.paint_ranks.appendAssumeCapacity(paint_rank);
+        return true;
+    }
+
+    fn appendWithMeta(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
+        const a = self.arena.allocator();
+        self.nodes.ensureUnusedCapacity(a, 1) catch return false;
+        self.clay_ids.ensureUnusedCapacity(a, 1) catch return false;
+        self.paint_ranks.ensureUnusedCapacity(a, 1) catch return false;
+
         if (node.modal and node.visible) {
-            for (self.nodes.items) |*prev| {
-                prev.occluded = true;
-            }
+            for (self.nodes.items) |*prev| prev.occluded = true;
             self.modal_barrier_index = self.nodes.items.len;
         }
         if (node.focused) {
             self.focus_id = node.id;
             self.focus_privacy = node.privacy;
         }
-        self.nodes.append(self.arena.allocator(), node) catch {};
+
+        self.nodes.appendAssumeCapacity(node);
+        self.clay_ids.appendAssumeCapacity(clay_id);
+        self.paint_ranks.appendAssumeCapacity(paint_rank);
+        return true;
     }
 
-    /// Resolves all pending Clay annotations against post-layout bounding boxes and
-    /// nested Clay scissor/scroll clip ancestors.
-    pub fn resolve(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
-        for (self.pending.items) |entry| {
-            if (layout.resolveElementBox(entry.clay_id)) |box| {
-                const bb = Bounds{ .x = box.x, .y = box.y, .w = box.w, .h = box.h };
-                const clip = Bounds{ .x = box.clip_x, .y = box.clip_y, .w = box.clip_w, .h = box.clip_h };
-                const vis_bounds = Bounds.intersect(bb, clip);
-                const visible = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
-                const clipped = !visible or !contains(clip, bb);
-                self.appendResolved(.{
-                    .id = entry.ann.id,
-                    .role = entry.ann.role,
-                    .label = entry.ann.label,
-                    .value = entry.ann.value,
-                    .bounds = bb,
-                    .visible_bounds = vis_bounds,
-                    .visible = visible,
-                    .clipped = clipped,
-                    .focused = entry.ann.focused,
-                    .disabled = entry.ann.disabled,
-                    .modal = entry.ann.modal,
-                    .privacy = entry.ann.privacy,
-                    .actions = entry.ann.actions,
-                    .meta_json = entry.ann.meta_json,
-                });
-            } else {
-                const empty = Bounds{ .x = 0, .y = 0, .w = 0, .h = 0 };
-                self.appendResolved(.{
-                    .id = entry.ann.id,
-                    .role = entry.ann.role,
-                    .label = entry.ann.label,
-                    .value = entry.ann.value,
-                    .bounds = empty,
-                    .visible_bounds = empty,
-                    .visible = false,
-                    .clipped = true,
-                    .focused = entry.ann.focused,
-                    .disabled = entry.ann.disabled,
-                    .modal = entry.ann.modal,
-                    .privacy = entry.ann.privacy,
-                    .actions = entry.ann.actions,
-                    .meta_json = entry.ann.meta_json,
-                });
+    /// Returns the Clay element ID associated with a resolved node pointer belonging to this tree
+    /// (including `ViewportHooks.describe` nodes, which inherit their owning viewport's Clay ID),
+    /// or `0` if none.
+    pub fn clayIdForNode(self: *const SemanticTree, node: *const ResolvedNode) u32 {
+        if (self.nodes.items.len == 0) return 0;
+        const base = @intFromPtr(self.nodes.items.ptr);
+        const ptr = @intFromPtr(node);
+        const stride = @sizeOf(ResolvedNode);
+        if (ptr < base) return 0;
+        const off = ptr - base;
+        if (off % stride != 0) return 0;
+        const idx = off / stride;
+        if (idx >= self.clay_ids.items.len) return 0;
+        return self.clay_ids.items[idx];
+    }
+
+    /// O(1) Clay paint-rank lookup for `clay_id` using `layout`'s element hash map and the
+    /// paint-rank table captured during `resolve(layout)`. Returns `0` if unknown.
+    pub fn clayPaintRank(self: *const SemanticTree, layout: *clay_mod.LayoutContext, clay_id: u32) u32 {
+        return unpackRank(self.clayPackedRank(layout, clay_id));
+    }
+
+    fn clayPackedRank(self: *const SemanticTree, layout: *clay_mod.LayoutContext, clay_id: u32) u32 {
+        const elem_idx = layout.elementIndex(clay_id) orelse return 0;
+        if (elem_idx >= self.clay_element_ranks.len) return 0;
+        return self.clay_element_ranks[elem_idx];
+    }
+
+    fn packedRankForClayId(self: *const SemanticTree, clay_id: u32) u32 {
+        if (clay_id == 0) return 0;
+        for (self.clay_element_ids, 0..) |cid, idx| {
+            if (cid == clay_id) return self.clay_element_ranks[idx];
+        }
+        return 0;
+    }
+
+    /// Creates a `SemanticWriter` anchored at the exact Clay paint rank of `clay_id` (even when
+    /// the viewport itself is unannotated or wrapped in another annotated container), so
+    /// `ViewportHooks.describe` children inherit paint order, modal occlusion, and disabled state
+    /// relative to their owning viewport and later floating overlays. Call `writer.finish()` after emitting.
+    pub fn viewportWriter(self: *SemanticTree, clay_id: u32, clip_bounds: Bounds) SemanticWriter {
+        const vp_packed = self.packedRankForClayId(clay_id);
+        const vp_rank = unpackRank(vp_packed);
+        var insert_index: ?usize = null;
+        var owner_disabled = false;
+        if (clay_id != 0) {
+            for (self.clay_ids.items, 0..) |cid, i| {
+                if (cid == clay_id and self.nodes.items[i].disabled) {
+                    owner_disabled = true;
+                    break;
+                }
             }
         }
+        if (vp_rank != 0) {
+            var idx: usize = self.nodes.items.len;
+            for (self.paint_ranks.items, 0..) |r, i| {
+                const ur = unpackRank(r);
+                if (ur != 0 and ur > vp_rank) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < self.nodes.items.len) insert_index = idx;
+        }
+        return .{
+            .tree = self,
+            .clip_bounds = clip_bounds,
+            .insert_index = insert_index,
+            .owner_clay_id = clay_id,
+            .paint_rank = vp_packed,
+            .owner_disabled = owner_disabled,
+        };
+    }
+
+    /// Resolves all pending Clay annotations against post-layout bounding boxes, nested Clay
+    /// scissor/scroll clip ancestors, and exact Clay `zIndex` + tree pre-order paint order.
+    pub fn resolve(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
+        const a = self.arena.allocator();
+        const elem_count = layout.elementCount();
+        if (elem_count > 0) {
+            const n: usize = @intCast(elem_count);
+            const ids: []u32 = a.alloc(u32, n) catch &.{};
+            const ranks: []u32 = if (ids.len == n) (a.alloc(u32, n) catch &.{}) else &.{};
+            if (ids.len == n and ranks.len == n) {
+                const filled = layout.fillPaintRanks(ids, ranks);
+                self.clay_element_ids = ids[0..filled];
+                self.clay_element_ranks = ranks[0..filled];
+            }
+        }
+
+        const pending_len = self.pending.items.len;
+        if (pending_len == 0) return;
+
+        const SortItem = struct {
+            node: ResolvedNode,
+            clay_id: u32,
+            paint_rank: u32,
+            orig_idx: usize,
+
+            fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
+                const lr_raw = unpackRank(lhs.paint_rank);
+                const rr_raw = unpackRank(rhs.paint_rank);
+                const lr: u32 = if (lr_raw == 0) std.math.maxInt(u32) else lr_raw;
+                const rr: u32 = if (rr_raw == 0) std.math.maxInt(u32) else rr_raw;
+                if (lr != rr) return lr < rr;
+                return lhs.orig_idx < rhs.orig_idx;
+            }
+        };
+
+        const items = a.alloc(SortItem, pending_len) catch {
+            // OOM fallback: clear paint-rank table so routing does not assume sorted ranks.
+            self.clay_element_ids = &.{};
+            self.clay_element_ranks = &.{};
+            for (self.pending.items) |entry| {
+                const resolved = resolveEntry(layout, entry);
+                _ = self.appendWithMeta(resolved, entry.clay_id.id, 0);
+            }
+            return;
+        };
+
+        for (self.pending.items, 0..) |entry, idx| {
+            items[idx] = .{
+                .node = resolveEntry(layout, entry),
+                .clay_id = entry.clay_id.id,
+                .paint_rank = self.clayPackedRank(layout, entry.clay_id.id),
+                .orig_idx = idx,
+            };
+        }
+        std.mem.sortUnstable(SortItem, items, {}, SortItem.lessThan);
+        for (items) |it| {
+            _ = self.appendWithMeta(it.node, it.clay_id, it.paint_rank);
+        }
+    }
+
+    fn resolveEntry(layout: *clay_mod.LayoutContext, entry: PendingEntry) ResolvedNode {
+        if (layout.resolveElementBox(entry.clay_id)) |box| {
+            const bb = Bounds{ .x = box.x, .y = box.y, .w = box.w, .h = box.h };
+            const clip = Bounds{ .x = box.clip_x, .y = box.clip_y, .w = box.clip_w, .h = box.clip_h };
+            const vis_bounds = Bounds.intersect(bb, clip);
+            const visible = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
+            const clipped = !visible or !contains(clip, bb);
+            return .{
+                .id = entry.ann.id,
+                .role = entry.ann.role,
+                .label = entry.ann.label,
+                .value = entry.ann.value,
+                .bounds = bb,
+                .visible_bounds = vis_bounds,
+                .visible = visible,
+                .clipped = clipped,
+                .focused = entry.ann.focused,
+                .disabled = entry.ann.disabled,
+                .modal = entry.ann.modal,
+                .privacy = entry.ann.privacy,
+                .actions = entry.ann.actions,
+                .meta_json = entry.ann.meta_json,
+            };
+        }
+        const empty = Bounds{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        return .{
+            .id = entry.ann.id,
+            .role = entry.ann.role,
+            .label = entry.ann.label,
+            .value = entry.ann.value,
+            .bounds = empty,
+            .visible_bounds = empty,
+            .visible = false,
+            .clipped = true,
+            .focused = entry.ann.focused,
+            .disabled = entry.ann.disabled,
+            .modal = entry.ann.modal,
+            .privacy = entry.ann.privacy,
+            .actions = entry.ann.actions,
+            .meta_json = entry.ann.meta_json,
+        };
     }
 
     /// Focused node ID suitable for external/agent snapshots (`null` if focused node is `.hidden`).
@@ -362,6 +607,146 @@ pub const SemanticTree = struct {
             if (n.visible_bounds.containsPoint(x, y)) return n;
         }
         return null;
+    }
+
+    fn hasViewportBelow(self: *const SemanticTree, upper_idx: usize, min_idx: usize, x: f32, y: f32) bool {
+        var j = upper_idx;
+        while (j > min_idx) {
+            j -= 1;
+            const lower = &self.nodes.items[j];
+            if (!lower.visible or lower.occluded) continue;
+            if (lower.role.isViewport() and lower.visible_bounds.containsPoint(x, y)) return true;
+        }
+        return false;
+    }
+
+    fn blocksViewportRouting(self: *const SemanticTree, idx: usize, min_idx: usize, x: f32, y: f32, known_over_viewport: bool) bool {
+        const n = &self.nodes.items[idx];
+        if (n.modal or n.disabled or n.actions.any()) return true;
+        return switch (n.role) {
+            .button, .slider, .toggle, .input, .tab, .list_item, .dialog, .list, .grid, .link => true,
+            .panel => known_over_viewport or isFloatingRank(self.paint_ranks.items[idx]) or self.hasViewportBelow(idx, min_idx, x, y),
+            .viewport, .viewport_object => false,
+            // Non-interactive, non-disabled, non-modal HUD nodes (.text, .image, .progress, .custom)
+            // pass pointer events through unless wrapped in a capturing floating Clay root or container.
+            else => false,
+        };
+    }
+
+    fn hasDisabledViewportAtRank(self: *const SemanticTree, upper_idx: usize, min_idx: usize, rank: u32, x: f32, y: f32) bool {
+        if (rank == 0) return false;
+        var j = upper_idx;
+        while (j > min_idx) {
+            j -= 1;
+            if (unpackRank(self.paint_ranks.items[j]) != rank) break;
+            const lower = &self.nodes.items[j];
+            if (!lower.visible or lower.occluded) continue;
+            if (lower.role.isViewport() and lower.disabled and lower.visible_bounds.containsPoint(x, y)) return true;
+        }
+        return false;
+    }
+
+    /// Returns true when a pointer or wheel event at logical `(x, y)` may route to a
+    /// `GpuViewport` without being intercepted by an active modal barrier or an overlying
+    /// non-viewport semantic node (interactive controls, disabled overlays, dialogs, floating
+    /// panels, or panels painted over a viewport). Unannotated viewports with no covering
+    /// overlay or active modal barrier continue to return true.
+    pub fn canRouteToViewport(self: *const SemanticTree, x: f32, y: f32) bool {
+        const min_idx = self.modal_barrier_index orelse 0;
+        var i = self.nodes.items.len;
+        while (i > min_idx) {
+            i -= 1;
+            const n = &self.nodes.items[i];
+            if (!n.visible or n.occluded) continue;
+            if (!n.visible_bounds.containsPoint(x, y)) continue;
+            if (n.role.isViewport()) {
+                if (n.disabled) return false;
+                if (self.hasDisabledViewportAtRank(i, min_idx, unpackRank(self.paint_ranks.items[i]), x, y)) return false;
+                return true;
+            }
+            if (self.blocksViewportRouting(i, min_idx, x, y, false)) return false;
+        }
+        return self.modal_barrier_index == null;
+    }
+
+    /// Per-element Clay-aware viewport routing gate for a specific `GpuViewport` Clay element
+    /// (`vp_elem_id`) during raw pointer routing. Combines Clay's z-ordered floating
+    /// pointer-capture hit test with paint-rank-ordered semantic modal/overlay checks so
+    /// unannotated viewports inside annotated containers (`.dialog`, `.list`, `.panel`) remain
+    /// interactive while background viewports behind modals or overlays (including intervening
+    /// controls underneath a higher pass-through viewport) are blocked.
+    pub fn canRouteToViewportElement(
+        self: *const SemanticTree,
+        layout: *clay_mod.LayoutContext,
+        vp_elem_id: u32,
+        x: f32,
+        y: f32,
+    ) bool {
+        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, true);
+    }
+
+    /// Strict targeted-action variant of `canRouteToViewportElement`: also returns `false` if
+    /// another visible viewport overlaps `vp_elem_id` at `(x, y)` from a higher paint rank so
+    /// targeted `act` commands on a covered viewport fail with `target_occluded` instead of
+    /// silently hitting a different viewport on top.
+    pub fn canRouteToViewportTarget(
+        self: *const SemanticTree,
+        layout: *clay_mod.LayoutContext,
+        vp_elem_id: u32,
+        x: f32,
+        y: f32,
+    ) bool {
+        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, false);
+    }
+
+    fn canRouteToViewportElementImpl(
+        self: *const SemanticTree,
+        layout: *clay_mod.LayoutContext,
+        vp_elem_id: u32,
+        x: f32,
+        y: f32,
+        allow_higher_viewport: bool,
+    ) bool {
+        if (vp_elem_id != 0 and !layout.pointHitsElement(vp_elem_id, x, y)) return false;
+
+        const vp_rank = self.clayPaintRank(layout, vp_elem_id);
+        if (vp_rank == 0) return self.canRouteToViewport(x, y);
+
+        if (self.modal_barrier_index) |m| {
+            if (m < self.paint_ranks.items.len) {
+                const mr = unpackRank(self.paint_ranks.items[m]);
+                if (mr == 0 or mr > vp_rank) return false;
+            }
+        }
+
+        const min_idx = self.modal_barrier_index orelse 0;
+        var i = self.nodes.items.len;
+        while (i > min_idx) {
+            i -= 1;
+            const rank = unpackRank(self.paint_ranks.items[i]);
+            if (rank != 0 and rank < vp_rank) break;
+            const n = &self.nodes.items[i];
+            if (!n.visible or n.occluded) continue;
+            if (!n.visible_bounds.containsPoint(x, y)) continue;
+            if (n.role.isViewport()) {
+                if (rank == vp_rank) {
+                    if (n.disabled) return false;
+                    // Continue scanning remaining same-rank nodes so an enabled projected
+                    // `.viewport_object` cannot bypass its owning `.viewport`'s `disabled` flag.
+                    continue;
+                }
+                if (!allow_higher_viewport) return false;
+                // A higher viewport that declined the event does not excuse intervening controls
+                // between it and `vp_elem_id`: keep scanning down to `vp_rank`.
+                continue;
+            }
+            if (rank == 0) {
+                if (self.blocksViewportRouting(i, min_idx, x, y, false)) return false;
+            } else {
+                if (self.blocksViewportRouting(i, min_idx, x, y, true)) return false;
+            }
+        }
+        return true;
     }
 
     /// Writes semantic nodes as a JSON array.
@@ -706,4 +1091,463 @@ test "Role is non-exhaustive u8 and serializes named and unnamed values safely" 
     }
     try std.testing.expectEqualStrings("role.unknown", arr[expected.len].object.get("id").?.string);
     try std.testing.expectEqualStrings("custom", arr[expected.len].object.get("role").?.string);
+}
+
+test "SemanticTree.canRouteToViewport and viewportWriter respect modals, floating overlays, disabled overlays, and unannotated viewports" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, dummyMeasure, null);
+    defer layout.deinit();
+
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    // 1. Empty tree (unannotated GpuViewport, no overlays) -> allowed.
+    try std.testing.expect(tree.canRouteToViewport(400, 300));
+
+    // 2. Annotated viewport + floating non-modal toast + disabled button + HUD text + describe() viewport_object.
+    layout.beginLayout();
+    tree.reset();
+    const vp_id = clay_mod.id("stage.viewport");
+    const toast_id = clay_mod.id("notice.bar");
+    const undo_id = clay_mod.id("notice.undo");
+    const dis_id = clay_mod.id("overlay.disabled");
+    const hud_id = clay_mod.id("hud.fps");
+    clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+    clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+    tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .label = "Stage", .actions = .{ .click = true, .drag = true } });
+    clay_mod.closeElement();
+
+    clay_mod.openElement(.{
+        .id = toast_id,
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(220), .height = clay_mod.sizingFixed(60) }, .padding = clay_mod.paddingAll(8) },
+        .floating = .{ .offset = .{ .x = 290, .y = 270 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+    });
+    tree.annotate(toast_id, .{ .id = "notice.bar", .role = .panel, .label = "Notice" });
+    clay_mod.openElement(.{ .id = undo_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(36) } } });
+    tree.annotate(undo_id, .{ .id = "notice.undo", .role = .button, .label = "Undo", .actions = .{ .click = true } });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+
+    clay_mod.openElement(.{
+        .id = dis_id,
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } },
+        .floating = .{ .offset = .{ .x = 50, .y = 50 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+    });
+    tree.annotate(dis_id, .{ .id = "overlay.disabled", .role = .button, .label = "Disabled", .disabled = true });
+    clay_mod.closeElement();
+
+    clay_mod.openElement(.{
+        .id = hud_id,
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(20) } },
+        .floating = .{ .offset = .{ .x = 650, .y = 20 }, .zIndex = 5, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+    });
+    tree.annotate(hud_id, .{ .id = "hud.fps", .role = .text, .label = "60 FPS" });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    _ = layout.endLayout();
+    tree.resolve(layout);
+
+    // Simulate ViewportHooks.describe emitting a viewport_object overlapping notice.bar/notice.undo.
+    var vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+    vw.emit(.{ .id = "stage.focus_target", .role = .viewport_object, .label = "Beacon", .actions = .{ .click = true } }, .{ .x = 280, .y = 260, .w = 120, .h = 80 });
+    vw.finish();
+
+    // Because viewportWriter inserts right after stage.viewport, notice.undo wins hitTest over stage.focus_target.
+    try std.testing.expectEqualStrings("notice.undo", tree.hitTest(320, 295).?.id);
+    try std.testing.expect(!tree.canRouteToViewport(320, 295)); // notice.undo button
+    try std.testing.expect(!tree.canRouteToViewport(480, 300)); // notice.bar panel padding over viewport
+    try std.testing.expect(!tree.canRouteToViewport(80, 70)); // disabled button overlay (even with empty actions)
+    try std.testing.expect(tree.canRouteToViewport(680, 30)); // non-interactive HUD text passes through to viewport
+    try std.testing.expect(tree.canRouteToViewport(285, 265)); // unoccluded part of stage.focus_target
+    try std.testing.expect(tree.canRouteToViewport(150, 400)); // unoccluded viewport
+
+    // 3. Modal dialog occludes background viewport AND its viewportWriter children, trapping backdrop clicks too.
+    layout.beginLayout();
+    tree.reset();
+    const modal_id = clay_mod.id("presets.menu");
+    const item_id = clay_mod.id("preset.cinematic_orbit");
+    const modal_vp_id = clay_mod.id("modal.preview");
+    clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+    clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+    tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+    clay_mod.closeElement();
+
+    clay_mod.openElement(.{
+        .id = modal_id,
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(260) }, .padding = clay_mod.paddingAll(16), .layoutDirection = clay.CLAY_TOP_TO_BOTTOM, .childGap = 12 },
+        .floating = .{ .offset = .{ .x = 250, .y = 170 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+    });
+    tree.annotate(modal_id, .{ .id = "presets.menu", .role = .dialog, .label = "Presets", .modal = true });
+    clay_mod.openElement(.{ .id = item_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(40) } } });
+    tree.annotate(item_id, .{ .id = "preset.cinematic_orbit", .role = .button, .label = "Cinematic Orbit", .actions = .{ .click = true } });
+    clay_mod.closeElement();
+    clay_mod.openElement(.{ .id = modal_vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(160), .height = clay_mod.sizingFixed(100) } } });
+    tree.annotate(modal_vp_id, .{ .id = "modal.preview", .role = .viewport, .label = "Modal Preview", .actions = .{ .click = true } });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    _ = layout.endLayout();
+    tree.resolve(layout);
+
+    var bg_vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+    bg_vw.emit(.{ .id = "stage.focus_target", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 260, .y = 180, .w = 100, .h = 100 });
+    bg_vw.finish();
+    var fg_vw = tree.viewportWriter(modal_vp_id.id, .{ .x = 266, .y = 238, .w = 160, .h = 100 });
+    fg_vw.emit(.{ .id = "modal.preview_obj", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 280, .y = 250, .w = 40, .h = 40 });
+    fg_vw.finish();
+
+    try std.testing.expect(tree.find("stage.viewport").?.occluded);
+    try std.testing.expect(tree.find("stage.focus_target").?.occluded);
+    try std.testing.expect(!tree.find("modal.preview").?.occluded);
+    try std.testing.expect(!tree.find("modal.preview_obj").?.occluded);
+    try std.testing.expect(!tree.canRouteToViewport(50, 50)); // modal backdrop outside dialog
+    try std.testing.expect(!tree.canRouteToViewport(540, 420)); // modal dialog padding
+    try std.testing.expect(!tree.canRouteToViewport(300, 200)); // button inside modal (over stage.focus_target)
+    try std.testing.expect(tree.canRouteToViewport(300, 270)); // viewport inside modal IS unoccluded!
+}
+
+test "SemanticTree paint-order resolution and canRouteToViewportElement handle adversarial layouts (ADV-A..G)" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, dummyMeasure, null);
+    defer layout.deinit();
+
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const vp_id = clay_mod.id("stage.viewport");
+
+    // ADV-A: Floating modal attached to a toolbar declared BEFORE stage.viewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const bar_id = clay_mod.id("toolbar");
+        const modal_id = clay_mod.id("presets.menu");
+        const item_id = clay_mod.id("preset.orbit");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
+        clay_mod.openElement(.{ .id = bar_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingFixed(40) } } });
+        clay_mod.openElement(.{
+            .id = modal_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(220), .height = clay_mod.sizingFixed(160) }, .padding = clay_mod.paddingAll(10) },
+            .floating = .{ .offset = .{ .x = 100, .y = 100 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(modal_id, .{ .id = "presets.menu", .role = .dialog, .modal = true });
+        clay_mod.openElement(.{ .id = item_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(180), .height = clay_mod.sizingFixed(40) } } });
+        tree.annotate(item_id, .{ .id = "preset.orbit", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement(); // toolbar
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(tree.find("stage.viewport").?.occluded);
+        try std.testing.expect(!tree.canRouteToViewport(600, 500)); // backdrop
+        try std.testing.expect(!tree.canRouteToViewport(150, 120)); // inside modal
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 600, 500));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 150, 120));
+    }
+
+    // ADV-B: Non-modal floating Undo button declared BEFORE stage.viewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const undo_id = clay_mod.id("notice.undo");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{
+            .id = undo_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } },
+            .floating = .{ .offset = .{ .x = 300, .y = 300 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(undo_id, .{ .id = "notice.undo", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(!tree.canRouteToViewport(320, 320));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 320, 320));
+        try std.testing.expect(tree.canRouteToViewportElement(layout, vp_id.id, 50, 50));
+    }
+
+    // ADV-C: Unannotated viewport (and wrapper-annotated viewport) with describe() under a later floating Undo
+    // AND under a transparent modal container (zero background/border render commands).
+    {
+        layout.beginLayout();
+        tree.reset();
+        const wrap_id = clay_mod.id("stage.wrapper");
+        const undo_id = clay_mod.id("notice.undo");
+        const modal_id = clay_mod.id("transparent.modal");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = wrap_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(wrap_id, .{ .id = "stage.wrapper", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = undo_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } },
+            .floating = .{ .offset = .{ .x = 300, .y = 300 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(undo_id, .{ .id = "notice.undo", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = modal_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(120) } },
+            .floating = .{ .offset = .{ .x = 50, .y = 50 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(modal_id, .{ .id = "transparent.modal", .role = .dialog, .modal = true });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        vw.emit(.{ .id = "stage.obj_1", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 290, .y = 290, .w = 120, .h = 60 });
+        vw.emit(.{ .id = "stage.obj_2", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 400, .y = 400, .w = 60, .h = 60 });
+        vw.finish();
+
+        try std.testing.expect(tree.find("stage.obj_1").?.occluded);
+        try std.testing.expect(tree.find("stage.obj_2").?.occluded);
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 320, 320));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 700, 500));
+    }
+
+    // ADV-D: Container (.panel / .list) annotated AFTER its child viewport must NOT block the viewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const panel_id = clay_mod.id("outer.panel");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = panel_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        tree.annotate(panel_id, .{ .id = "outer.panel", .role = .list }); // annotated AFTER child!
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(tree.canRouteToViewport(400, 300));
+        try std.testing.expect(tree.canRouteToViewportElement(layout, vp_id.id, 400, 300));
+    }
+
+    // ADV-F & ADV-G: Unannotated GpuViewport inside a modal .dialog (ADV-F) and inside a .list (ADV-G),
+    // plus an unannotated capturing floating overlay blocking a viewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const modal_id = clay_mod.id("export.modal");
+        const modal_vp = clay_mod.id("export.unannotated_vp");
+        const unannotated_float = clay_mod.id("unannotated.float");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.closeElement(); // unannotated background viewport
+        clay_mod.openElement(.{
+            .id = modal_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(200) }, .padding = clay_mod.paddingAll(10) },
+            .floating = .{ .offset = .{ .x = 200, .y = 150 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(modal_id, .{ .id = "export.modal", .role = .dialog, .modal = true });
+        clay_mod.openElement(.{ .id = modal_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(120) } } });
+        clay_mod.closeElement(); // unannotated viewport inside modal!
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = unannotated_float,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(60), .height = clay_mod.sizingFixed(40) } },
+            .floating = .{ .offset = .{ .x = 220, .y = 170 }, .zIndex = 30, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        clay_mod.closeElement(); // unannotated floating overlay over part of modal_vp!
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        // Unannotated viewport inside modal works where unoccluded, blocked under higher unannotated float.
+        try std.testing.expect(tree.canRouteToViewportElement(layout, modal_vp.id, 350, 220));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, modal_vp.id, 240, 190));
+        // Unannotated background viewport is blocked on backdrop by the modal!
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 50, 50));
+    }
+
+    {
+        layout.beginLayout();
+        tree.reset();
+        const list_id = clay_mod.id("cards.list");
+        const list_vp = clay_mod.id("cards.unannotated_vp");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = list_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(list_id, .{ .id = "cards.list", .role = .list });
+        clay_mod.openElement(.{ .id = list_vp, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(240), .height = clay_mod.sizingFixed(160) } } });
+        clay_mod.closeElement(); // unannotated viewport inside .list!
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(tree.canRouteToViewportElement(layout, list_vp.id, 100, 80));
+    }
+
+    // Round 2 #1 & #3: Overlapping viewports with an intervening button between them.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const bot_id = clay_mod.id("vp.bottom");
+        const mid_btn = clay_mod.id("btn.between");
+        const top_id = clay_mod.id("vp.top");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = bot_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(300), .height = clay_mod.sizingFixed(300) } } });
+        tree.annotate(bot_id, .{ .id = "vp.bottom", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = mid_btn,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } },
+            .floating = .{ .offset = .{ .x = 50, .y = 50 }, .zIndex = 5, .pointerCaptureMode = clay.CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(mid_btn, .{ .id = "btn.between", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.openElement(.{
+            .id = top_id,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(200) } },
+            .floating = .{ .offset = .{ .x = 20, .y = 20 }, .zIndex = 10, .pointerCaptureMode = clay.CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(top_id, .{ .id = "vp.top", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        // At (80, 70): btn.between lies between vp.top and vp.bottom -> bottom must NOT pass!
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, bot_id.id, 80, 70));
+        // At (180, 180): vp.top overlaps vp.bottom (no button) -> raw fallthrough allowed, targeted strict blocked!
+        try std.testing.expect(tree.canRouteToViewportElement(layout, bot_id.id, 180, 180));
+        try std.testing.expect(!tree.canRouteToViewportTarget(layout, bot_id.id, 180, 180));
+    }
+
+    // Round 2 #2: Floating overlay attached inside nested clips (100px outer, 200px inner):
+    // Clay scissors floating root only to its immediate `root->clipElementId` (200px), so x=150
+    // hits the floating overlay and must block the viewport behind it.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const outer_clip = clay_mod.id("clip.outer");
+        const inner_clip = clay_mod.id("clip.inner");
+        const float_ov = clay_mod.id("clip.float");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .actions = .{ .click = true } });
+        clay_mod.openElement(.{
+            .id = outer_clip,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(100) } },
+            .clip = .{ .horizontal = true, .vertical = true },
+        });
+        clay_mod.openElement(.{
+            .id = inner_clip,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(100) } },
+            .clip = .{ .horizontal = true, .vertical = true },
+        });
+        clay_mod.openElement(.{
+            .id = float_ov,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(180), .height = clay_mod.sizingFixed(60) } },
+            .floating = .{
+                .offset = .{ .x = 0, .y = 0 },
+                .zIndex = 10,
+                .attachTo = clay.CLAY_ATTACH_TO_PARENT,
+                .clipTo = clay.CLAY_CLIP_TO_ATTACHED_PARENT,
+            },
+        });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(!layout.pointHitsElement(vp_id.id, 150, 30));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 150, 30));
+    }
+
+    // Round 2 #5: Disabled viewport propagates disabled state to viewportWriter children and blocks routing.
+    {
+        layout.beginLayout();
+        tree.reset();
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        tree.annotate(vp_id, .{ .id = "stage.viewport", .role = .viewport, .disabled = true, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        var vw = tree.viewportWriter(vp_id.id, .{ .x = 0, .y = 0, .w = 800, .h = 600 });
+        vw.emit(.{ .id = "stage.focus_target", .role = .viewport_object, .actions = .{ .click = true } }, .{ .x = 200, .y = 200, .w = 80, .h = 80 });
+        vw.finish();
+
+        try std.testing.expect(tree.find("stage.focus_target").?.disabled);
+        try std.testing.expect(!tree.canRouteToViewport(240, 240));
+        try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 240, 240));
+    }
+
+    // Round 2 #6: Calling pointHitsElement from inside Clay_OnHover must not corrupt Clay_SetPointerState traversal.
+    {
+        const HoverCtx = struct {
+            layout: *clay_mod.LayoutContext,
+            probe_id: u32,
+            sibling_hovered: bool = false,
+            fn onFirst(_: clay.Clay_ElementId, _: clay.Clay_PointerData, user_data: isize) callconv(.c) void {
+                const self: *@This() = @ptrFromInt(@as(usize, @bitCast(user_data)));
+                _ = self.layout.pointHitsElement(self.probe_id, 50, 50);
+            }
+            fn onSecond(_: clay.Clay_ElementId, _: clay.Clay_PointerData, user_data: isize) callconv(.c) void {
+                const self: *@This() = @ptrFromInt(@as(usize, @bitCast(user_data)));
+                self.sibling_hovered = true;
+            }
+        };
+        const a_id = clay_mod.id("hover.a");
+        const b_id = clay_mod.id("hover.b");
+        var hctx = HoverCtx{ .layout = layout, .probe_id = b_id.id };
+        const ud: isize = @bitCast(@intFromPtr(&hctx));
+
+        layout.beginLayout();
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = a_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(200) } } });
+        clay.Clay_OnHover(HoverCtx.onFirst, ud);
+        clay_mod.openElement(.{ .id = b_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(100) } } });
+        clay.Clay_OnHover(HoverCtx.onSecond, ud);
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+
+        layout.setPointerState(50, 50, false);
+        try std.testing.expect(hctx.sibling_hovered);
+        try std.testing.expect(layout.pointerOver(b_id));
+    }
+
+    // Round 2 #7: Floating `.panel` padding over an unannotated viewport blocks even in standalone canRouteToViewport.
+    {
+        layout.beginLayout();
+        tree.reset();
+        const float_panel = clay_mod.id("toast.panel");
+        clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.openElement(.{ .id = vp_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+        clay_mod.closeElement(); // unannotated viewport
+        clay_mod.openElement(.{
+            .id = float_panel,
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(60) } },
+            .floating = .{ .offset = .{ .x = 200, .y = 200 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+        });
+        tree.annotate(float_panel, .{ .id = "toast.panel", .role = .panel });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        try std.testing.expect(!tree.canRouteToViewport(250, 220));
+        try std.testing.expect(tree.canRouteToViewport(50, 50));
+    }
 }

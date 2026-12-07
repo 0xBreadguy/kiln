@@ -395,9 +395,489 @@ fn verifyHeadlessMaxElements(allocator: std.mem.Allocator) !void {
     _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"include_hidden\":true}", "\"id\":\"dense.last\"", error.DenseSnapshotMissingNode);
 }
 
+fn verifyHeadlessOverlayPointerRouting(allocator: std.mem.Allocator) !void {
+    const StageProbe = struct {
+        downs: u32 = 0,
+        moves: u32 = 0,
+        ups: u32 = 0,
+        wheels: u32 = 0,
+        emit_beacon: bool = true,
+
+        fn prepare(_: *anyopaque, _: viewport_mod.ViewportContext) viewport_mod.CompositeResult {
+            return .skip;
+        }
+        fn describe(raw: *anyopaque, vp: viewport_mod.ViewportContext, out: *semantics_mod.SemanticWriter) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.emit_beacon) return;
+            const cx = vp.logical.x + vp.logical.w * 0.5;
+            const cy = vp.logical.y + vp.logical.h * 0.5;
+            out.emit(.{
+                .id = "stage.focus_target",
+                .role = .viewport_object,
+                .label = "Focus Beacon",
+                .actions = .{ .click = true, .drag = true },
+            }, .{ .x = cx - 40, .y = cy - 40, .w = 80, .h = 80 });
+        }
+        fn onInput(raw: *anyopaque, input: viewport_mod.ViewportInput) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (input.kind) {
+                .pointer_down => self.downs += 1,
+                .pointer_move => self.moves += 1,
+                .pointer_up => self.ups += 1,
+                .wheel => self.wheels += 1,
+            }
+            return true;
+        }
+        fn hooks(self: *@This()) viewport_mod.ViewportHooks {
+            return .{ .ctx = self, .prepare = prepare, .describe = describe, .on_input = onInput };
+        }
+        fn reset(self: *@This()) void {
+            self.downs = 0;
+            self.moves = 0;
+            self.ups = 0;
+            self.wheels = 0;
+        }
+    };
+
+    const OverlayApp = struct {
+        stage: StageProbe = .{},
+        show_modal: bool = false,
+        close_modal_on_down: bool = false,
+        show_toast: bool = false,
+        show_disabled: bool = false,
+        show_slider: bool = false,
+        annotate_viewport: bool = true,
+        app_downs: u32 = 0,
+        app_moves: u32 = 0,
+        app_ups: u32 = 0,
+        app_wheels: u32 = 0,
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cl = clay_mod;
+            const vp_id = cl.id("stage.viewport");
+            cl.openElement(.{
+                .id = cl.id("ov.root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .backgroundColor = cl.rgba(12, 11, 14, 255),
+            });
+            const vp_elem = l.allocCustom(custom.CustomElement.gpuViewport(.{
+                .id = 77,
+                .hooks = self.stage.hooks(),
+                .retention = .dynamic,
+            }));
+            cl.openElement(.{
+                .id = vp_id,
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .custom = .{ .customData = vp_elem },
+            });
+            if (self.annotate_viewport) {
+                sem.annotate(vp_id, .{
+                    .id = "stage.viewport",
+                    .role = .viewport,
+                    .label = "Stage",
+                    .actions = .{ .click = true, .drag = true },
+                });
+            }
+            cl.closeElement();
+
+            if (self.show_toast) {
+                const bar_id = cl.id("notice.bar");
+                const undo_id = cl.id("notice.undo");
+                cl.openElement(.{
+                    .id = bar_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(200), .height = cl.sizingFixed(48) }, .padding = cl.paddingAll(6) },
+                    .backgroundColor = cl.rgba(30, 30, 36, 255),
+                    .floating = .{ .offset = .{ .x = 220, .y = 216 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(bar_id, .{ .id = "notice.bar", .role = .panel, .label = "Undo Notice" });
+                cl.openElement(.{
+                    .id = undo_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(36) } },
+                    .backgroundColor = cl.rgba(220, 160, 64, 255),
+                });
+                sem.annotate(undo_id, .{ .id = "notice.undo", .role = .button, .label = "Undo", .actions = .{ .click = true } });
+                cl.closeElement();
+                cl.closeElement();
+            }
+
+            if (self.show_disabled) {
+                const dis_id = cl.id("overlay.disabled");
+                cl.openElement(.{
+                    .id = dis_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(40) } },
+                    .backgroundColor = cl.rgba(50, 50, 56, 255),
+                    .floating = .{ .offset = .{ .x = 40, .y = 40 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(dis_id, .{ .id = "overlay.disabled", .role = .button, .label = "Disabled", .disabled = true, .actions = .{ .click = true } });
+                cl.closeElement();
+            }
+
+            if (self.show_slider) {
+                const sld_id = cl.id("overlay.slider");
+                cl.openElement(.{
+                    .id = sld_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(32) } },
+                    .backgroundColor = cl.rgba(60, 70, 90, 255),
+                    .floating = .{ .offset = .{ .x = 80, .y = 120 }, .zIndex = 10, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(sld_id, .{ .id = "overlay.slider", .role = .slider, .label = "Exposure", .actions = .{ .drag = true } });
+                cl.closeElement();
+            }
+
+            if (self.show_modal) {
+                const menu_id = cl.id("presets.menu");
+                const item_id = cl.id("preset.cinematic_orbit");
+                cl.openElement(.{
+                    .id = menu_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(240), .height = cl.sizingFixed(140) }, .padding = cl.paddingAll(12) },
+                    .backgroundColor = cl.rgba(24, 24, 30, 255),
+                    .floating = .{ .offset = .{ .x = 200, .y = 170 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(menu_id, .{ .id = "presets.menu", .role = .dialog, .label = "Presets", .modal = true });
+                cl.openElement(.{
+                    .id = item_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(200), .height = cl.sizingFixed(40) } },
+                    .backgroundColor = cl.rgba(80, 120, 200, 255),
+                });
+                sem.annotate(item_id, .{ .id = "preset.cinematic_orbit", .role = .button, .label = "Cinematic Orbit", .actions = .{ .click = true } });
+                cl.closeElement();
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_types.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev) {
+                .pointer_down => {
+                    self.app_downs += 1;
+                    if (self.close_modal_on_down) self.show_modal = false;
+                },
+                .pointer_move => self.app_moves += 1,
+                .pointer_up => self.app_ups += 1,
+                .wheel => self.app_wheels += 1,
+                else => {},
+            }
+        }
+        fn reset(self: *@This()) void {
+            self.stage.reset();
+            self.app_downs = 0;
+            self.app_moves = 0;
+            self.app_ups = 0;
+            self.app_wheels = 0;
+        }
+    };
+
+    var app = OverlayApp{};
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
+        .ctx = &app,
+        .update = OverlayApp.update,
+        .layout = OverlayApp.layout,
+        .on_event = OverlayApp.onEvent,
+    });
+    defer driver.deinit();
+
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+
+    // 1. Modal dialog over real GpuViewport (with ViewportHooks.describe beacon + modal closing on pointer_down)
+    app.show_modal = true;
+    app.close_modal_on_down = true;
+    driver.stepOne();
+    const beacon = driver.semantics().find("stage.focus_target") orelse return error.MissingBeacon;
+    if (!beacon.occluded) return error.BeaconNotOccludedByModal;
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"error\":\"target_occluded\"", error.OccludedBeaconClicked);
+
+    app.reset();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.cinematic_orbit\"}", "\"ok\":true", error.ModalClickFailed);
+    if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.ModalClickStolenByViewport;
+    if (app.app_downs != 1 or app.app_ups != 1) return error.ModalClickMissedApp;
+
+    // 2. Modal backdrop raw click must NOT reach occluded GpuViewport.
+    app.show_modal = true;
+    app.close_modal_on_down = false;
+    driver.stepOne();
+    app.reset();
+    driver.dispatchPointer(.pointer_down, 16, 16, .{ 0, 0 }, 1, .{});
+    driver.dispatchPointer(.pointer_up, 16, 16, .{ 0, 0 }, 1, .{});
+    if (app.stage.downs != 0 or app.stage.ups != 0 or app.app_downs != 1 or app.app_ups != 1) return error.ModalBackdropStolenByViewport;
+
+    // 3. Non-modal floating toast overlapping GpuViewport AND stage.focus_target + disabled overlay + floating slider drag.
+    app.show_modal = false;
+    app.show_toast = true;
+    app.show_disabled = true;
+    app.show_slider = true;
+    driver.stepOne();
+    app.reset();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"notice.undo\"}", "\"ok\":true", error.ToastClickFailed);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"notice.bar\",\"dy\":-90}", "\"ok\":true", error.ToastWheelFailed);
+    // Raw click over notice.undo (270, 240 — also inside stage.focus_target!)
+    driver.dispatchPointer(.pointer_down, 270, 240, .{ 0, 0 }, 1, .{});
+    driver.dispatchPointer(.pointer_up, 270, 240, .{ 0, 0 }, 1, .{});
+    // Raw click over disabled overlay (80, 60)
+    driver.dispatchPointer(.pointer_down, 80, 60, .{ 0, 0 }, 1, .{});
+    driver.dispatchPointer(.pointer_up, 80, 60, .{ 0, 0 }, 1, .{});
+    if (app.stage.downs != 0 or app.stage.ups != 0 or app.stage.wheels != 0) return error.OverlayStolenByViewport;
+    if (app.app_downs != 3 or app.app_ups != 3 or app.app_wheels != 1) return error.OverlayMissedApp;
+
+    // Targeted drag from floating slider off onto GpuViewport
+    app.reset();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"overlay.slider\",\"dx\":300,\"dy\":150,\"steps\":4}", "\"ok\":true", error.OverlayDragFailed);
+    if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.OverlayDragStolenByViewport;
+    if (app.app_downs != 1 or app.app_moves != 5 or app.app_ups != 1) return error.OverlayDragMissedApp;
+
+    // 4. Unoccluded click, wheel, and drag on GpuViewport / viewport_object STILL route to viewport.
+    app.show_toast = false;
+    app.show_disabled = false;
+    app.show_slider = false;
+    driver.stepOne();
+    app.reset();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"ok\":true", error.BeaconClickFailed);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"stage.viewport\",\"dy\":-120}", "\"ok\":true", error.ViewportWheelFailed);
+    if (app.stage.downs != 1 or app.stage.wheels != 1 or app.app_downs != 0 or app.app_wheels != 0) return error.UnoccludedViewportRoutingBroken;
+
+    // 5. Unannotated GpuViewport with no covering overlay still receives raw routed input.
+    app.annotate_viewport = false;
+    app.stage.emit_beacon = false;
+    driver.stepOne();
+    app.reset();
+    driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
+    driver.dispatchPointer(.pointer_up, 320, 240, .{ 0, 0 }, 1, .{});
+    if (app.stage.downs != 1 or app.stage.ups != 1 or app.app_downs != 0) return error.UnannotatedViewportRoutingBroken;
+
+    // 6. H3: Viewport drag capture holds with clamped UVs after pointer leaves the viewport box
+    //    (e.g. drags onto sidebar/outside window) and NEVER leaks stray pointer_up to app.on_event.
+    app.annotate_viewport = true;
+    app.stage.emit_beacon = true;
+    driver.stepOne();
+    app.reset();
+    driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
+    driver.dispatchPointer(.pointer_move, -50, 700, .{ -370, 460 }, 1, .{});
+    driver.dispatchPointer(.pointer_up, -50, 700, .{ 0, 0 }, 1, .{});
+    if (app.stage.downs != 1 or app.stage.moves != 1 or app.stage.ups != 1) return error.OutOfBoundsViewportDragDropped;
+    if (app.app_downs != 0 or app.app_moves != 0 or app.app_ups != 0) return error.OutOfBoundsViewportDragLeakedToApp;
+
+    // 7. M3: Targeted click on viewport whose `from` point lands on floating overlay returns `target_occluded`.
+    app.show_toast = true;
+    driver.stepOne();
+    app.reset();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.42,0.5]}", "\"error\":\"target_occluded\"", error.OccludedViewportPointNotRejected);
+    if (app.stage.downs != 0 or app.app_downs != 0) return error.OccludedViewportPointDispatched;
+
+    // 8. ADV-A & ADV-F: Floating modal declared BEFORE background viewport + unannotated GpuViewport
+    //    inside modal dialog + unannotated capturing floating overlay.
+    const AdvApp = struct {
+        bg_stage: StageProbe = .{},
+        modal_stage: StageProbe = .{},
+        app_downs: u32 = 0,
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cl = clay_mod;
+            cl.openElement(.{
+                .id = cl.id("adv.root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM },
+                .backgroundColor = cl.rgba(12, 11, 14, 255),
+            });
+            // Toolbar declared BEFORE stage.viewport, owning a floating modal with an unannotated GpuViewport inside!
+            cl.openElement(.{ .id = cl.id("adv.toolbar"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(32) } } });
+            const modal_id = cl.id("adv.modal");
+            cl.openElement(.{
+                .id = modal_id,
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(260), .height = cl.sizingFixed(180) }, .padding = cl.paddingAll(10) },
+                .floating = .{ .offset = .{ .x = 180, .y = 140 }, .zIndex = 20, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+            });
+            sem.annotate(modal_id, .{ .id = "adv.modal", .role = .dialog, .modal = true });
+            const mvp_elem = l.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 88, .hooks = self.modal_stage.hooks(), .retention = .dynamic }));
+            cl.openElement(.{ .id = cl.id("adv.modal_vp"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(200), .height = cl.sizingFixed(120) } }, .custom = .{ .customData = mvp_elem } });
+            cl.closeElement();
+            cl.closeElement();
+            cl.closeElement(); // toolbar
+
+            // Unannotated capturing floating pill over (50, 350, 80, 40)
+            cl.openElement(.{
+                .id = cl.id("adv.unannotated_float"),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(80), .height = cl.sizingFixed(40) } },
+                .floating = .{ .offset = .{ .x = 190, .y = 150 }, .zIndex = 30, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+            });
+            cl.closeElement();
+
+            // Background viewport declared AFTER modal in layout order, inside a .list container!
+            const list_id = cl.id("adv.list");
+            const bg_vp_id = cl.id("adv.bg_vp");
+            cl.openElement(.{ .id = list_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } } });
+            const bg_elem = l.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 89, .hooks = self.bg_stage.hooks(), .retention = .dynamic }));
+            cl.openElement(.{ .id = bg_vp_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .custom = .{ .customData = bg_elem } });
+            sem.annotate(bg_vp_id, .{ .id = "adv.bg_vp", .role = .viewport, .actions = .{ .click = true } });
+            cl.closeElement();
+            sem.annotate(list_id, .{ .id = "adv.list", .role = .list }); // annotated AFTER child!
+            cl.closeElement();
+            cl.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_types.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev == .pointer_down) self.app_downs += 1;
+        }
+    };
+
+    var adv = AdvApp{ .bg_stage = .{ .emit_beacon = false }, .modal_stage = .{ .emit_beacon = false } };
+    var adv_drv = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
+        .ctx = &adv,
+        .update = AdvApp.update,
+        .layout = AdvApp.layout,
+        .on_event = AdvApp.onEvent,
+    });
+    defer adv_drv.deinit();
+    adv_drv.stepOne();
+
+    // Background viewport declared AFTER modal in layout order must still be occluded by the higher-zIndex modal!
+    if (!(adv_drv.semantics().find("adv.bg_vp") orelse return error.MissingBgVp).occluded) return error.AdvABgVpNotOccluded;
+    // Backdrop click outside modal must NOT hit bg_stage!
+    adv_drv.dispatchPointer(.pointer_down, 550, 420, .{ 0, 0 }, 1, .{});
+    adv_drv.dispatchPointer(.pointer_up, 550, 420, .{ 0, 0 }, 1, .{});
+    if (adv.bg_stage.downs != 0 or adv.modal_stage.downs != 0 or adv.app_downs != 1) return error.AdvABackdropStolen;
+    // Click on unannotated viewport INSIDE modal works where unoccluded!
+    adv_drv.dispatchPointer(.pointer_down, 320, 220, .{ 0, 0 }, 1, .{});
+    adv_drv.dispatchPointer(.pointer_up, 320, 220, .{ 0, 0 }, 1, .{});
+    if (adv.modal_stage.downs != 1 or adv.bg_stage.downs != 0) return error.AdvFModalViewportBlocked;
+    // Click on unannotated higher-zIndex floating overlay over modal viewport is blocked!
+    adv_drv.dispatchPointer(.pointer_down, 220, 170, .{ 0, 0 }, 1, .{});
+    adv_drv.dispatchPointer(.pointer_up, 220, 170, .{ 0, 0 }, 1, .{});
+    if (adv.modal_stage.downs != 1 or adv.app_downs != 2) return error.UnannotatedFloatStolenByViewport;
+
+    // 9. Round 2 #1, #3, #4, #5:
+    //    - Top pass-through viewport declining click over intervening button must NOT fall through to bottom viewport.
+    //    - Targeted `act` on bottom viewport covered by top viewport must return `target_occluded`.
+    //    - Drag captured by top viewport that disappears mid-drag must NOT transfer move/up to bottom viewport.
+    //    - Disabled viewport propagates disabled to projected `.viewport_object`.
+    const StackApp = struct {
+        bot: StageProbe = .{ .emit_beacon = true },
+        top: StageProbe = .{ .emit_beacon = false },
+        show_top: bool = true,
+        top_accepts: bool = false,
+        show_mid_btn: bool = true,
+        bot_disabled: bool = false,
+        app_downs: u32 = 0,
+        app_moves: u32 = 0,
+        app_ups: u32 = 0,
+
+        fn topInput(raw: *anyopaque, input: viewport_mod.ViewportInput) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.top_accepts) return false;
+            return StageProbe.onInput(&self.top, input);
+        }
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cl = clay_mod;
+            cl.openElement(.{ .id = cl.id("stk.root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } } });
+            const bot_id = cl.id("stk.bot");
+            const bot_elem = l.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 91, .hooks = self.bot.hooks(), .retention = .dynamic }));
+            cl.openElement(.{ .id = bot_id, .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .custom = .{ .customData = bot_elem } });
+            sem.annotate(bot_id, .{ .id = "stk.bot", .role = .viewport, .disabled = self.bot_disabled, .actions = .{ .click = true, .drag = true } });
+            cl.closeElement();
+
+            if (self.show_mid_btn) {
+                const btn_id = cl.id("stk.mid_btn");
+                cl.openElement(.{
+                    .id = btn_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(60) } },
+                    .floating = .{ .offset = .{ .x = 200, .y = 180 }, .zIndex = 5, .pointerCaptureMode = clay.CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(btn_id, .{ .id = "stk.mid_btn", .role = .button, .actions = .{ .click = true } });
+                cl.closeElement();
+            }
+
+            if (self.show_top) {
+                const top_id = cl.id("stk.top");
+                var top_hooks = self.top.hooks();
+                top_hooks.ctx = self;
+                top_hooks.on_input = topInput;
+                const top_elem = l.allocCustom(custom.CustomElement.gpuViewport(.{ .id = 92, .hooks = top_hooks, .retention = .dynamic }));
+                cl.openElement(.{
+                    .id = top_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(300), .height = cl.sizingFixed(300) } },
+                    .floating = .{ .offset = .{ .x = 120, .y = 100 }, .zIndex = 10, .pointerCaptureMode = clay.CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH, .attachTo = clay.CLAY_ATTACH_TO_ROOT },
+                    .custom = .{ .customData = top_elem },
+                });
+                sem.annotate(top_id, .{ .id = "stk.top", .role = .viewport, .actions = .{ .click = true, .drag = true } });
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_types.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev) {
+                .pointer_down => self.app_downs += 1,
+                .pointer_move => self.app_moves += 1,
+                .pointer_up => self.app_ups += 1,
+                else => {},
+            }
+        }
+        fn reset(self: *@This()) void {
+            self.bot.reset();
+            self.top.reset();
+            self.app_downs = 0;
+            self.app_moves = 0;
+            self.app_ups = 0;
+        }
+    };
+
+    var stk = StackApp{};
+    var stk_drv = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
+        .ctx = &stk,
+        .update = StackApp.update,
+        .layout = StackApp.layout,
+        .on_event = StackApp.onEvent,
+    });
+    defer stk_drv.deinit();
+    stk_drv.stepOne();
+
+    // #1: Top pass-through viewport declines click over intervening button -> must go to app, NOT bottom viewport!
+    stk_drv.dispatchPointer(.pointer_down, 240, 200, .{ 0, 0 }, 1, .{});
+    stk_drv.dispatchPointer(.pointer_up, 240, 200, .{ 0, 0 }, 1, .{});
+    if (stk.bot.downs != 0 or stk.top.downs != 0 or stk.app_downs != 1) return error.InterveningButtonBypassed;
+
+    // #3: Targeted click on bottom viewport at point covered by top viewport must fail with `target_occluded`!
+    stk.show_mid_btn = false;
+    stk.top_accepts = true;
+    stk_drv.stepOne();
+    stk.reset();
+    _ = try runDriverCmd(&stk_drv, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stk.bot\",\"from\":[0.5,0.5]}", "\"error\":\"target_occluded\"", error.CoveredBottomViewportClickedTop);
+    if (stk.top.downs != 0 or stk.bot.downs != 0) return error.CoveredBottomViewportDispatched;
+
+    // #4: Drag captured by top viewport that disappears mid-drag must NOT transfer move/up to bottom viewport!
+    stk.reset();
+    stk_drv.dispatchPointer(.pointer_down, 250, 220, .{ 0, 0 }, 1, .{});
+    if (stk.top.downs != 1) return error.TopViewportDidNotCapture;
+    stk.show_top = false;
+    stk_drv.stepOne();
+    stk_drv.dispatchPointer(.pointer_move, 260, 230, .{ 10, 10 }, 1, .{});
+    stk_drv.dispatchPointer(.pointer_up, 260, 230, .{ 0, 0 }, 1, .{});
+    if (stk.bot.moves != 0 or stk.bot.ups != 0 or stk.app_moves != 0 or stk.app_ups != 0) return error.VanishedViewportDragTransferred;
+
+    // #5: Disabled bottom viewport disables its projected `stage.focus_target` too!
+    stk.bot_disabled = true;
+    stk_drv.stepOne();
+    stk.reset();
+    _ = try runDriverCmd(&stk_drv, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"error\":\"target_disabled\"", error.DisabledViewportObjectNotBlocked);
+    stk_drv.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
+    stk_drv.dispatchPointer(.pointer_up, 320, 240, .{ 0, 0 }, 1, .{});
+    if (stk.bot.downs != 0) return error.DisabledViewportReceivedRawClick;
+}
+
 fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
     try verifyHeadlessMaxElements(allocator);
+    try verifyHeadlessOverlayPointerRouting(allocator);
     var app = DemoApp{};
     var caps: gl_mod.GlCaps = .{};
 
@@ -497,6 +977,8 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
     var last_ts = std.Io.Clock.awake.now(io);
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
+    var pressed_buttons: std.StaticBitSet(256) = .empty;
+    var app_captured_pointer = false;
 
     while (running) {
         const wait_ms = pacer.status.waitTimeoutMs();
@@ -508,18 +990,43 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
                     .quit => running = false,
                     .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
                     .pointer_move => |p| {
-                        layout.setPointerState(p.x, p.y, false);
-                        _ = renderer.routeViewportInput(.pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0);
+                        layout.setPointerState(p.x, p.y, pressed_buttons.count() > 0);
+                        if (app_captured_pointer or frame_idx == 0 or
+                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0))
+                        {
+                            DemoApp.onEventCb(&app, cur);
+                        }
                     },
                     .pointer_down => |p| {
+                        const first_press = pressed_buttons.count() == 0;
+                        const btn = @backingInt(p.button);
+                        pressed_buttons.set(btn);
                         layout.setPointerState(p.x, p.y, true);
-                        if (!renderer.routeViewportInput(.pointer_down, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @backingInt(p.mods))) DemoApp.onEventCb(&app, cur);
+                        if (app_captured_pointer or frame_idx == 0 or
+                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_down, p.x, p.y, .{ 0, 0 }, btn, @backingInt(p.mods)))
+                        {
+                            if (first_press) app_captured_pointer = true;
+                            DemoApp.onEventCb(&app, cur);
+                        }
                     },
                     .pointer_up => |p| {
-                        layout.setPointerState(p.x, p.y, false);
-                        _ = renderer.routeViewportInput(.pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), @backingInt(p.mods));
+                        const btn = @backingInt(p.button);
+                        pressed_buttons.unset(btn);
+                        const still_down = pressed_buttons.count() > 0;
+                        layout.setPointerState(p.x, p.y, still_down);
+                        const was_app = app_captured_pointer;
+                        if (!still_down) app_captured_pointer = false;
+                        if (was_app or frame_idx == 0 or
+                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_up, p.x, p.y, .{ 0, 0 }, btn, @backingInt(p.mods)))
+                        {
+                            DemoApp.onEventCb(&app, cur);
+                        }
                     },
-                    .wheel => |w| _ = renderer.routeViewportInput(.wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @backingInt(w.mods)),
+                    .wheel => |w| if (frame_idx == 0 or
+                        !renderer.routeViewportInputChecked(layout, &sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @backingInt(w.mods)))
+                    {
+                        DemoApp.onEventCb(&app, cur);
+                    },
                     .key_down => |k| if (k.key == .escape) {
                         running = false;
                     } else DemoApp.onEventCb(&app, cur),

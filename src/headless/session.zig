@@ -79,6 +79,10 @@ pub const BackendHooks = struct {
     render_frame: *const fn (ctx: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void,
     viewport_info: *const fn (ctx: *anyopaque) ViewportInfo,
     route_viewport_input: ?*const fn (ctx: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, delta: [2]f32, button: u8, mods: u8) bool = null,
+    /// When true, `route_viewport_input` performs its own per-viewport Clay + `SemanticTree`
+    /// occlusion gating (e.g. `Renderer.routeViewportInputChecked`), so raw-coordinate pointer
+    /// dispatch lets the backend evaluate per-viewport paint rank directly.
+    viewport_input_gated: bool = false,
     resize: *const fn (ctx: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void,
     capture_png: ?*const fn (ctx: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void = null,
     probe_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 = null,
@@ -302,6 +306,8 @@ pub fn maskedPixelAt(
     return null;
 }
 
+const PointerCapture = enum(u8) { none, viewport, app };
+
 pub const AgentSession = struct {
     allocator: std.mem.Allocator,
     layout_ctx: *clay_mod.LayoutContext,
@@ -312,6 +318,9 @@ pub const AgentSession = struct {
     settled: bool = false,
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
+    pointer_capture: PointerCapture = .none,
+    pressed_buttons: std.StaticBitSet(256) = .empty,
+    last_pointer_pos: [2]f32 = .{ 0, 0 },
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -511,20 +520,31 @@ pub const AgentSession = struct {
                 const hit_box = node.visible_bounds;
                 const start_x = hit_box.x + hit_box.w * step.from_uv[0];
                 const start_y = hit_box.y + hit_box.h * step.from_uv[1];
+                var allow_viewport = false;
+                if (node.role.isViewport()) {
+                    const node_clay_id = self.semantics.clayIdForNode(node);
+                    const allowed = if (node_clay_id != 0)
+                        self.semantics.canRouteToViewportTarget(self.layout_ctx, node_clay_id, start_x, start_y)
+                    else
+                        self.semantics.canRouteToViewport(start_x, start_y);
+                    if (!allowed) return .{ .err_code = "target_occluded" };
+                    allow_viewport = true;
+                }
 
                 if (kind == .wheel) {
-                    self.dispatchPointer(backend, .wheel, start_x, start_y, .{ step.dx, step.dy }, 0, step.mods);
+                    self.dispatchPointerWithPolicy(backend, .wheel, start_x, start_y, .{ step.dx, step.dy }, 0, step.mods, allow_viewport);
                     self.stepOne(backend);
                     return .{ .hit_pos = .{ start_x, start_y } };
                 }
 
-                self.dispatchPointer(backend, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods);
-                self.dispatchPointer(backend, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods);
+                self.releaseActivePointer(backend);
+                self.dispatchPointerWithPolicy(backend, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(backend, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
                 if (kind == .drag) {
                     const fsteps: f32 = @floatFromInt(step.steps);
                     for (1..step.steps + 1) |si| {
                         const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                        self.dispatchPointer(backend, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods);
+                        self.dispatchPointerWithPolicy(backend, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods, allow_viewport);
                         self.stepOne(backend);
                     }
                 } else {
@@ -533,7 +553,7 @@ pub const AgentSession = struct {
                 }
                 const end_x = if (kind == .drag) start_x + step.dx else start_x;
                 const end_y = if (kind == .drag) start_y + step.dy else start_y;
-                self.dispatchPointer(backend, .pointer_up, end_x, end_y, .{ 0, 0 }, 1, step.mods);
+                self.dispatchPointerWithPolicy(backend, .pointer_up, end_x, end_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
                 self.stepOne(backend);
                 return .{ .hit_pos = .{ start_x, start_y } };
             },
@@ -669,7 +689,10 @@ pub const AgentSession = struct {
         }
     }
 
-    fn dispatchPointer(
+    /// Dispatches a raw-coordinate pointer or wheel event, routing to `backend.route_viewport_input`
+    /// only when no active modal barrier or overlying non-viewport semantic node blocks `(x, y)`
+    /// (and keeping press/drag capture consistent from `pointer_down` through `pointer_up`).
+    pub fn dispatchPointer(
         self: *AgentSession,
         backend: BackendHooks,
         kind: @FieldType(viewport_mod.ViewportInput, "kind"),
@@ -679,11 +702,105 @@ pub const AgentSession = struct {
         button: u8,
         mods: host_mod.Modifiers,
     ) void {
-        if (kind != .wheel) {
-            self.layout_ctx.setPointerState(x, y, kind == .pointer_down or (kind == .pointer_move and button != 0));
+        self.dispatchPointerWithPolicy(backend, kind, x, y, delta, button, mods, null);
+    }
+
+    fn releaseActivePointer(self: *AgentSession, backend: BackendHooks) void {
+        if (self.pressed_buttons.count() == 0) {
+            self.pointer_capture = .none;
+            return;
         }
-        if (backend.route_viewport_input) |route_fn| {
-            if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods))) return;
+        const held = self.pressed_buttons;
+        var it = held.iterator(.{});
+        while (it.next()) |btn_idx| {
+            self.dispatchPointerWithPolicy(
+                backend,
+                .pointer_up,
+                self.last_pointer_pos[0],
+                self.last_pointer_pos[1],
+                .{ 0, 0 },
+                @intCast(btn_idx),
+                .{},
+                null,
+            );
+        }
+        self.pointer_capture = .none;
+        self.pressed_buttons = .empty;
+    }
+
+    fn dispatchPointerWithPolicy(
+        self: *AgentSession,
+        backend: BackendHooks,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        x: f32,
+        y: f32,
+        delta: [2]f32,
+        button: u8,
+        mods: host_mod.Modifiers,
+        allow_viewport_override: ?bool,
+    ) void {
+        if (kind != .wheel) {
+            self.last_pointer_pos = .{ x, y };
+        }
+        const had_pressed = self.pressed_buttons.count() > 0;
+        const was_first_press = (kind == .pointer_down) and (!had_pressed or self.pointer_capture == .none);
+        const raw_allow = if (backend.viewport_input_gated) true else self.semantics.canRouteToViewport(x, y);
+
+        var owned_by_viewport = false;
+        const try_viewport: bool = switch (kind) {
+            .wheel => allow_viewport_override orelse raw_allow,
+            .pointer_move => switch (self.pointer_capture) {
+                .viewport => blk: {
+                    owned_by_viewport = true;
+                    break :blk true;
+                },
+                .app => false,
+                .none => allow_viewport_override orelse raw_allow,
+            },
+            .pointer_down => blk: {
+                if (!was_first_press) {
+                    self.pressed_buttons.set(button);
+                    owned_by_viewport = self.pointer_capture == .viewport;
+                    break :blk owned_by_viewport;
+                }
+                const allow = allow_viewport_override orelse raw_allow;
+                self.pressed_buttons.set(button);
+                self.pointer_capture = if (allow) .viewport else .app;
+                break :blk allow;
+            },
+            .pointer_up => blk: {
+                const active = self.pointer_capture;
+                self.pressed_buttons.unset(button);
+                if (self.pressed_buttons.count() == 0) self.pointer_capture = .none;
+                break :blk switch (active) {
+                    .viewport => inner: {
+                        owned_by_viewport = true;
+                        break :inner true;
+                    },
+                    .app => false,
+                    .none => allow_viewport_override orelse raw_allow,
+                };
+            },
+        };
+
+        if (kind != .wheel) {
+            const pointer_down = kind == .pointer_down or
+                (kind == .pointer_move and (button != 0 or self.pressed_buttons.count() > 0)) or
+                (kind == .pointer_up and self.pressed_buttons.count() > 0);
+            self.layout_ctx.setPointerState(x, y, pointer_down);
+        }
+
+        if (try_viewport) {
+            if (backend.route_viewport_input) |route_fn| {
+                if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods))) return;
+            }
+            // While an active press/drag is captured by a viewport, never leak stray move,
+            // secondary-button down, or pointer_up events to `app.on_event`.
+            if (owned_by_viewport) return;
+            // Initial press was not consumed by any viewport: hand off capture to `app.on_event`.
+            if (was_first_press and self.pointer_capture == .viewport) {
+                self.pointer_capture = .app;
+            }
         }
         const cb = self.app.on_event orelse return;
         const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
@@ -1253,4 +1370,356 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
         error.InvalidActionParam,
         sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[1]}", &out.writer),
     );
+}
+
+test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlays, disabled overlays, raw coordinates, and drags" {
+    const OverlayApp = struct {
+        show_modal: bool = false,
+        close_modal_on_down: bool = false,
+        show_toast: bool = false,
+        show_disabled_overlay: bool = false,
+        show_slider_overlay: bool = false,
+        annotate_viewport: bool = true,
+        app_downs: u32 = 0,
+        app_moves: u32 = 0,
+        app_ups: u32 = 0,
+        app_wheels: u32 = 0,
+        last_app_down: [2]f32 = .{ 0, 0 },
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const vp_id = clay_mod.id("stage.viewport");
+            clay_mod.openElement(.{
+                .id = clay_mod.id("root"),
+                .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } },
+            });
+            clay_mod.openElement(.{
+                .id = vp_id,
+                .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } },
+            });
+            if (self.annotate_viewport) {
+                sem.annotate(vp_id, .{
+                    .id = "stage.viewport",
+                    .role = .viewport,
+                    .label = "Stage",
+                    .actions = .{ .click = true, .drag = true },
+                });
+            }
+            clay_mod.closeElement();
+
+            if (self.show_toast) {
+                const toast_id = clay_mod.id("notice.bar");
+                const undo_id = clay_mod.id("notice.undo");
+                clay_mod.openElement(.{
+                    .id = toast_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(48) }, .padding = clay_mod.paddingAll(6) },
+                    .floating = .{ .offset = .{ .x = 200, .y = 200 }, .zIndex = 10, .attachTo = clay_mod.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(toast_id, .{ .id = "notice.bar", .role = .panel, .label = "Undo Toast" });
+                clay_mod.openElement(.{
+                    .id = undo_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(90), .height = clay_mod.sizingFixed(36) } },
+                });
+                sem.annotate(undo_id, .{ .id = "notice.undo", .role = .button, .label = "Undo", .actions = .{ .click = true } });
+                clay_mod.closeElement();
+                clay_mod.closeElement();
+            }
+
+            if (self.show_disabled_overlay) {
+                const dis_id = clay_mod.id("overlay.disabled_btn");
+                clay_mod.openElement(.{
+                    .id = dis_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } },
+                    .floating = .{ .offset = .{ .x = 40, .y = 40 }, .zIndex = 10, .attachTo = clay_mod.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(dis_id, .{ .id = "overlay.disabled_btn", .role = .button, .label = "Locked", .disabled = true, .actions = .{ .click = true } });
+                clay_mod.closeElement();
+            }
+
+            if (self.show_slider_overlay) {
+                const sld_id = clay_mod.id("overlay.slider");
+                clay_mod.openElement(.{
+                    .id = sld_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(32) } },
+                    .floating = .{ .offset = .{ .x = 120, .y = 120 }, .zIndex = 10, .attachTo = clay_mod.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(sld_id, .{ .id = "overlay.slider", .role = .slider, .label = "Exposure", .actions = .{ .drag = true } });
+                clay_mod.closeElement();
+            }
+
+            if (self.show_modal) {
+                const menu_id = clay_mod.id("presets.menu");
+                const item_id = clay_mod.id("preset.cinematic_orbit");
+                clay_mod.openElement(.{
+                    .id = menu_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(220), .height = clay_mod.sizingFixed(140) }, .padding = clay_mod.paddingAll(12) },
+                    .floating = .{ .offset = .{ .x = 180, .y = 140 }, .zIndex = 20, .attachTo = clay_mod.c.CLAY_ATTACH_TO_ROOT },
+                });
+                sem.annotate(menu_id, .{ .id = "presets.menu", .role = .dialog, .label = "Presets", .modal = true });
+                clay_mod.openElement(.{
+                    .id = item_id,
+                    .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(180), .height = clay_mod.sizingFixed(40) } },
+                });
+                sem.annotate(item_id, .{ .id = "preset.cinematic_orbit", .role = .button, .label = "Cinematic Orbit", .actions = .{ .click = true } });
+                clay_mod.closeElement();
+                clay_mod.closeElement();
+            }
+            clay_mod.closeElement();
+        }
+
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (ev) {
+                .pointer_down => |p| {
+                    self.app_downs += 1;
+                    self.last_app_down = .{ p.x, p.y };
+                    if (self.close_modal_on_down) self.show_modal = false;
+                },
+                .pointer_move => self.app_moves += 1,
+                .pointer_up => self.app_ups += 1,
+                .wheel => self.app_wheels += 1,
+                else => {},
+            }
+        }
+
+        fn resetCounts(self: *@This()) void {
+            self.app_downs = 0;
+            self.app_moves = 0;
+            self.app_ups = 0;
+            self.app_wheels = 0;
+        }
+    };
+
+    const ViewportMockBackend = struct {
+        vp_downs: u32 = 0,
+        vp_moves: u32 = 0,
+        vp_ups: u32 = 0,
+        vp_wheels: u32 = 0,
+        emit_object: bool = false,
+
+        fn render(raw: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
+            const b: *@This() = @ptrCast(@alignCast(raw));
+            if (b.emit_object) {
+                var w = sem.viewportWriter(clay_mod.id("stage.viewport").id, .{ .x = 0, .y = 0, .w = 600, .h = 400 });
+                defer w.finish();
+                w.emit(.{ .id = "stage.focus_target", .role = .viewport_object, .label = "Focus", .actions = .{ .click = true, .drag = true } }, .{ .x = 200, .y = 200, .w = 80, .h = 80 });
+            }
+        }
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 600, .height = 400, .dpr = 1.0 };
+        }
+        fn route(raw: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, _: [2]f32, _: u8, _: u8) bool {
+            const b: *@This() = @ptrCast(@alignCast(raw));
+            if (x < 0 or x > 600 or y < 0 or y > 400) return false;
+            switch (kind) {
+                .pointer_down => b.vp_downs += 1,
+                .pointer_move => b.vp_moves += 1,
+                .pointer_up => b.vp_ups += 1,
+                .wheel => b.vp_wheels += 1,
+            }
+            return true;
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        fn hooks(b: *@This()) BackendHooks {
+            return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .route_viewport_input = route, .resize = resize };
+        }
+        fn resetCounts(b: *@This()) void {
+            b.vp_downs = 0;
+            b.vp_moves = 0;
+            b.vp_ups = 0;
+            b.vp_wheels = 0;
+        }
+    };
+
+    const measure = struct {
+        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 600, .height = 400 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var app = OverlayApp{};
+    var backend = ViewportMockBackend{ .emit_object = true };
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = OverlayApp.update,
+        .layout = OverlayApp.layout,
+        .on_event = OverlayApp.onEvent,
+    });
+    defer sess.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Modal dialog button over GpuViewport (even closing modal on pointer_down!):
+    //    must deliver move/down/up to app.on_event and NEVER touch route_viewport_input.
+    app.show_modal = true;
+    app.close_modal_on_down = true;
+    sess.stepOne(backend.hooks());
+    // Clicking occluded viewport_object fails with target_occluded.
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_occluded\"") != null);
+
+    app.resetCounts();
+    backend.resetCounts();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.cinematic_orbit\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_moves);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 1), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 1), app.app_ups);
+
+    // 2. Modal backdrop raw click (outside dialog box, over stage.viewport): must NOT route to viewport.
+    app.show_modal = true;
+    app.close_modal_on_down = false;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 10, 10, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 10, 10, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .wheel, 10, 10, .{ 0, -120 }, 0, .{});
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_wheels);
+    try std.testing.expectEqual(@as(u32, 1), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 1), app.app_ups);
+    try std.testing.expectEqual(@as(u32, 1), app.app_wheels);
+
+    // 3. Non-modal floating toast overlapping stage.viewport AND stage.focus_target:
+    //    targeted click, targeted wheel, and raw coordinate click/wheel all go to app.on_event.
+    app.show_modal = false;
+    app.show_toast = true;
+    app.show_disabled_overlay = true;
+    app.show_slider_overlay = true;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"notice.undo\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"notice.bar\",\"dy\":-60}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    // Raw click inside notice.undo (220, 220 — also overlapping stage.focus_target!)
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 220, 220, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 220, 220, .{ 0, 0 }, 1, .{});
+    // Raw click on disabled floating overlay (60, 60)
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 60, 60, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 60, 60, .{ 0, 0 }, 1, .{});
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_wheels);
+    try std.testing.expectEqual(@as(u32, 3), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 3), app.app_ups);
+    try std.testing.expectEqual(@as(u32, 1), app.app_wheels);
+
+    // 4. Drag starting on floating slider over viewport and ending out on stage.viewport:
+    //    entire sequence (targeted AND raw) routes consistently to app.on_event.
+    app.resetCounts();
+    backend.resetCounts();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"overlay.slider\",\"dx\":250,\"dy\":100,\"steps\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_moves);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 1), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 5), app.app_moves); // 1 initial move + 4 drag steps
+    try std.testing.expectEqual(@as(u32, 1), app.app_ups);
+
+    app.resetCounts();
+    backend.resetCounts();
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 150, 130, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_move, 450, 350, .{ 300, 220 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 450, 350, .{ 0, 0 }, 1, .{});
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_moves);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 1), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 1), app.app_moves);
+    try std.testing.expectEqual(@as(u32, 1), app.app_ups);
+
+    // 5. Unoccluded click, wheel, and drag on stage.viewport & stage.focus_target STILL route to viewport
+    //    (including a viewport drag that crosses over a floating overlay mid-drag!).
+    app.show_toast = false;
+    app.show_disabled_overlay = false;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"stage.viewport\",\"from\":[0.8,0.8],\"dy\":-120}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"stage.viewport\",\"from\":[0.05,0.05],\"dx\":120,\"dy\":110,\"steps\":3}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 2), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 2), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 1), backend.vp_wheels);
+    try std.testing.expectEqual(@as(u32, 5), backend.vp_moves); // 1 initial move for click + 1 initial + 3 drag steps
+    try std.testing.expectEqual(@as(u32, 0), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 0), app.app_wheels);
+
+    // 6. Unannotated GpuViewport with no covering overlay still receives routed input.
+    app.annotate_viewport = false;
+    app.show_slider_overlay = false;
+    backend.emit_object = false;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 300, 200, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 300, 200, .{ 0, 0 }, 1, .{});
+    sess.dispatchPointer(backend.hooks(), .wheel, 300, 200, .{ 0, 60 }, 0, .{});
+    try std.testing.expectEqual(@as(u32, 1), backend.vp_downs);
+    try std.testing.expectEqual(@as(u32, 1), backend.vp_ups);
+    try std.testing.expectEqual(@as(u32, 1), backend.vp_wheels);
+    try std.testing.expectEqual(@as(u32, 0), app.app_downs);
+
+    // 7. M3: Targeted click on viewport whose `from` point is covered by a non-modal overlay
+    //    must return `target_occluded` rather than silently clicking the overlay underneath.
+    app.annotate_viewport = true;
+    app.show_toast = true;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    out.clearRetainingCapacity();
+    // notice.bar sits at (200, 200, 200, 48) inside 600x400 -> (0.4, 0.55) = (240, 220)
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.4,0.55]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_occluded\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
+
+    // 8. H3 + L1 + L2 + L3: Viewport drag capture moving out of bounds (x=700 > 600),
+    //    multi-button >= 7 without aliasing, secondary button not leaking to app, and
+    //    `act` cleanly releasing an in-progress raw viewport drag.
+    app.show_toast = false;
+    sess.stepOne(backend.hooks());
+    app.resetCounts();
+    backend.resetCounts();
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 300, 200, .{ 0, 0 }, 8, .{});
+    sess.dispatchPointer(backend.hooks(), .pointer_down, 700, 200, .{ 0, 0 }, 9, .{}); // out of bounds secondary button
+    sess.dispatchPointer(backend.hooks(), .pointer_move, 700, 200, .{ 400, 0 }, 8, .{}); // out of bounds move
+    sess.dispatchPointer(backend.hooks(), .pointer_up, 700, 200, .{ 0, 0 }, 8, .{}); // button 9 still held!
+    try std.testing.expectEqual(PointerCapture.viewport, sess.pointer_capture);
+    try std.testing.expectEqual(@as(u32, 0), app.app_downs);
+    try std.testing.expectEqual(@as(u32, 0), app.app_moves);
+    try std.testing.expectEqual(@as(u32, 0), app.app_ups);
+    // Interrupting raw drag with `act click` releases held button 9 cleanly before starting the click.
+    sess.last_pointer_pos = .{ 300, 200 };
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(PointerCapture.none, sess.pointer_capture);
+    try std.testing.expectEqual(@as(u32, 2), backend.vp_ups); // 1 released raw drag + 1 from act click
+    try std.testing.expectEqual(@as(u32, 0), app.app_ups);
 }
