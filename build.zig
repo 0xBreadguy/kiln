@@ -218,12 +218,44 @@ pub fn build(b: *std.Build) void {
     agent_tests.root_module.linkSystemLibrary("m", .{});
     const run_agent_tests = b.addRunArtifact(agent_tests);
 
-    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, and companion module tests");
+    const minimal_ui_tests = b.addTest(.{
+        .name = "kiln-example-minimal-ui",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/minimal_ui.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+    minimal_ui_tests.root_module.linkSystemLibrary("m", .{});
+    const run_minimal_ui_tests = b.addRunArtifact(minimal_ui_tests);
+
+    const controls_inspector_tests = b.addTest(.{
+        .name = "kiln-example-controls-inspector",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/controls_inspector.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = atlas_kiln_mod },
+                .{ .name = "kiln-behaviors", .module = kiln_behaviors_mod },
+            },
+        }),
+    });
+    controls_inspector_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    controls_inspector_tests.root_module.linkSystemLibrary("m", .{});
+    const run_controls_inspector_tests = b.addRunArtifact(controls_inspector_tests);
+
+    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, companion module tests, and pure-CPU example tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_behaviors_tests.step);
     test_step.dependOn(&run_atlas_tests.step);
     test_step.dependOn(&run_agent_tests.step);
+    test_step.dependOn(&run_minimal_ui_tests.step);
+    test_step.dependOn(&run_controls_inspector_tests.step);
 
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)

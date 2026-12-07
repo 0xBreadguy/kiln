@@ -25,8 +25,9 @@ zig build -Doptimize=ReleaseFast test
 zig build test-headless
 zig build -Doptimize=ReleaseFast test-headless
 
-# Zero-import wasm32-freestanding smoke check for kiln-core (mvp + generic+simd128)
+# Zero-import wasm32-freestanding smoke checks for kiln-core and kiln-behaviors (mvp + generic+simd128)
 zig build smoke-core
+zig build smoke-behaviors
 
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench

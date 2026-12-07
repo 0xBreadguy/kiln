@@ -45,8 +45,10 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln.gfx.pass` | Batchable consumer `CustomPass` (`emit` + `draw`) with paint-ordered `queueSdfRect`, `queueImage`, `queueText`, and `queuePassInstance` so custom instanced materials share Kiln's frame VBO without per-element draw calls. |
 | `kiln.text` | Manifest-driven `KLA1` pre-baked font atlas (LZ4 metrics/kerning + `GL_COMPRESSED_R11_EAC` blocks with automatic `GL_R8` fallback), linear-time `wrapWords` / `fitText`, and quarter-pixel tracking in Clay's `fontId`. |
 | `kiln-core` | Freestanding, libc-free pure-Zig subset (`json.{cursor,scan}`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, `text.eac_r11`) that builds with zero imports on `wasm32-freestanding`. |
-| `kiln.headless` | Surfaceless EGL (Linux) and headless CGL (macOS) offscreen host up to 4K+, exact rational `VirtualClock`, async PBO `ReadbackRing`, pure-Zig parallel PNG encoder, and an NDJSON `snapshot / act / seek / resize / export_frame` driver. |
-| `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with 4 Hz idle event pacing. |
+| `kiln-behaviors` | Opt-in freestanding, zero-rendering interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`), zero imports on `wasm32-freestanding`. |
+| `kiln.headless` | Renderer-agnostic `AgentSession`, pure-CPU `CpuDriver` (`TestHarness`), surfaceless EGL (Linux) / headless CGL (macOS) offscreen host up to 4K+, exact rational `VirtualClock`, async PBO `ReadbackRing`, pure-Zig parallel PNG encoder, and an NDJSON `snapshot / act / seek / resize / export_frame` driver with privacy masking and policy gates. |
+| `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
+| `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with `text_input`, clipboard/paste, cursor hints, file drop, and 4 Hz idle event pacing. |
 
 A few highlights worth calling out:
 
@@ -71,8 +73,9 @@ zig build test-headless
 # ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
 zig build bench
 
-# Build freestanding kiln-core for wasm32-freestanding (mvp + generic+simd128, zero imports)
+# Build freestanding kiln-core and kiln-behaviors for wasm32-freestanding (mvp + generic+simd128, zero imports)
 zig build smoke-core
+zig build smoke-behaviors
 
 # Build or run the interactive SDL3 multi-pass HDR viewport demo
 zig build build-demo
@@ -133,9 +136,19 @@ const atlas = kiln_build.addBakeAtlasStep(b, kiln_dep.artifact("kiln-bake-atlas"
 });
 exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 
-// Freestanding / wasm32-freestanding targets can import only the libc-free core:
+// Freestanding / wasm32-freestanding targets can import only the libc-free modules:
 wasm.root_module.addImport("kiln-core", kiln_dep.module("kiln-core"));
+wasm.root_module.addImport("kiln-behaviors", kiln_dep.module("kiln-behaviors"));
+
+// Desktop / tooling binaries can opt into live Unix-socket + stdio MCP attachment:
+exe.root_module.addImport("kiln-agent", kiln_dep.module("kiln-agent"));
 ```
+
+Starter examples and consumer agent guidance:
+
+- [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver` (~95 lines).
+- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping, privacy redaction, and batched semantic `act` (~160 lines).
+- [skills/kiln/SKILL.md](skills/kiln/SKILL.md) — concise consumer skill for AI coding agents building with Kiln.
 
 **Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
 
