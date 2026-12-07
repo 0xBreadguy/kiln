@@ -19,6 +19,12 @@ pub const Config = struct {
     fps_den: u64 = 1,
     seed: u64 = 0x4B49_4C4E_0000_0001,
     max_elements: i32 = 2048,
+
+    pub fn validate(self: Config) !f32 {
+        const safe_dpr = try session_mod.validateViewport(self.width, self.height, self.dpr);
+        try clay_mod.validateMaxElements(self.max_elements);
+        return safe_dpr;
+    }
 };
 
 pub const CpuDriver = struct {
@@ -32,7 +38,7 @@ pub const CpuDriver = struct {
     last_command_count: i32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config, atlas_blob: ?[]const u8, app: session_mod.AppCallbacks) !CpuDriver {
-        const safe_dpr = try session_mod.validateViewport(cfg.width, cfg.height, cfg.dpr);
+        const safe_dpr = try cfg.validate();
         const atlas: ?*text_atlas.TextAtlas = if (atlas_blob) |blob|
             try text_atlas.TextAtlas.init(allocator, blob, .{ .upload = false })
         else
@@ -294,4 +300,39 @@ test "CpuDriver drives layout, spring settle, hitTest, and semantic act with zer
     const r_png = try drv.commandAlloc(std.testing.allocator, "{\"op\":\"snapshot\",\"png\":\"nope.png\"}");
     defer std.testing.allocator.free(r_png);
     try std.testing.expect(std.mem.find(u8, r_png, "\"error\":\"capture_unsupported\"") != null);
+}
+
+test "CpuDriver validates max_elements and supports custom capacity > 2048" {
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            for (0..2500) |i| {
+                const elem_id = clay_mod.idIndexed("cell", @intCast(i));
+                clay_mod.openElement(.{ .id = elem_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(4), .height = clay_mod.sizingFixed(4) } } });
+                if (i == 2499) sem.annotate(elem_id, .{ .id = "cell.2499", .role = .list_item, .label = "Last Cell" });
+                clay_mod.closeElement();
+            }
+            clay_mod.closeElement();
+        }
+    };
+
+    var app = App{};
+    const cbs: session_mod.AppCallbacks = .{ .ctx = &app, .update = App.update, .layout = App.layout };
+    for ([_]i32{ std.math.minInt(i32), -1, 0, clay_mod.MIN_LAYOUT_ELEMENTS - 1, clay_mod.MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
+        try std.testing.expectError(
+            error.InvalidMaxElements,
+            CpuDriver.init(std.testing.allocator, .{ .width = 320, .height = 240, .max_elements = bad }, null, cbs),
+        );
+    }
+
+    var drv = try CpuDriver.init(std.testing.allocator, .{ .width = 320, .height = 240, .max_elements = 8192 }, null, cbs);
+    defer drv.deinit();
+    drv.stepOne();
+    try std.testing.expectEqual(@as(i32, 8192), drv.layout_ctx.maxElements());
+    try std.testing.expect(drv.layout_ctx.elementCount() >= 2502);
+    const last = drv.find("cell.2499").?;
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), last.bounds.w, 0.5);
 }
