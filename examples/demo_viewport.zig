@@ -334,8 +334,70 @@ fn runDriverCmd(driver: *kiln.headless.driver.HeadlessDriver, resp: *std.Io.Writ
     return out;
 }
 
+fn verifyHeadlessMaxElements(allocator: std.mem.Allocator) !void {
+    const DenseApp = struct {
+        const CELL_COUNT: u32 = 2500;
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const cl = clay_mod;
+            cl.openElement(.{
+                .id = cl.id("dense.root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .backgroundColor = cl.rgba(10, 10, 12, 255),
+            });
+            for (0..CELL_COUNT) |i| {
+                const cell_id = cl.idIndexed("dense.cell", @intCast(i));
+                cl.openElement(.{
+                    .id = cell_id,
+                    .layout = .{ .sizing = .{ .width = cl.sizingFixed(4), .height = cl.sizingFixed(4) } },
+                });
+                if (i == CELL_COUNT - 1) {
+                    sem.annotate(cell_id, .{ .id = "dense.last", .role = .list_item, .label = "Last Dense Cell" });
+                }
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+    };
+
+    var app = DenseApp{};
+    const cbs: kiln.headless.driver.AppCallbacks = .{
+        .ctx = &app,
+        .update = DenseApp.update,
+        .layout = DenseApp.layout,
+    };
+    for ([_]i32{ std.math.minInt(i32), -1, 0, clay_mod.MIN_LAYOUT_ELEMENTS - 1, clay_mod.MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
+        if (kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 320, .height = 240, .max_elements = bad }, null, cbs)) |drv_val| {
+            var drv = drv_val;
+            drv.deinit();
+            return error.ExpectedInvalidMaxElements;
+        } else |err| if (err != error.InvalidMaxElements) return err;
+    }
+
+    var driver = try kiln.headless.driver.HeadlessDriver.init(
+        allocator,
+        .{ .width = 320, .height = 240, .dpr = 1.0, .max_elements = 8192 },
+        null,
+        cbs,
+    );
+    defer driver.deinit();
+    if (driver.layout_ctx.maxElements() != 8192) return error.MaxElementsNotApplied;
+
+    driver.stepOne();
+    if (driver.layout_ctx.elementCount() < @as(i32, @intCast(DenseApp.CELL_COUNT)) + 2) return error.DenseLayoutTruncated;
+    const last = driver.semantics().find("dense.last") orelse return error.DenseLastNodeMissing;
+    if (@abs(last.bounds.w - 4.0) > 0.5) return error.DenseLastBoundsMismatch;
+
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"include_hidden\":true}", "\"id\":\"dense.last\"", error.DenseSnapshotMissingNode);
+}
+
 fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
+    try verifyHeadlessMaxElements(allocator);
     var app = DemoApp{};
     var caps: gl_mod.GlCaps = .{};
 

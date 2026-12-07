@@ -334,6 +334,21 @@ fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.c) void {
     }
 }
 
+/// Minimum Clay layout element capacity: `Clay_SetMaxElementCount(n)` sets
+/// `maxMeasureTextCacheWordCount = n * 2`, and `Clay__MeasureTextCached` (`deps/clay.h`)
+/// indexes buckets via `id % (maxMeasureTextCacheWordCount / 32)`, which divides by zero for `n < 16`.
+pub const MIN_LAYOUT_ELEMENTS: i32 = 16;
+/// Upper bound on Clay layout element capacity (~187 MiB arena on 64-bit), keeping
+/// `Clay_SetMaxElementCount()` (`maxElementCount * 2` in `i32`), `Clay__Array_Allocate_Arena()`
+/// (`capacity * itemSize` in `u32`), and `Clay_MinMemorySize()` (`u32` return) overflow-free.
+pub const MAX_LAYOUT_ELEMENTS: i32 = 262_144;
+
+pub fn validateMaxElements(max_elements: i32) !void {
+    if (max_elements < MIN_LAYOUT_ELEMENTS or max_elements > MAX_LAYOUT_ELEMENTS) {
+        return error.InvalidMaxElements;
+    }
+}
+
 pub const LayoutConfig = struct {
     width: f32 = 1920.0,
     height: f32 = 1080.0,
@@ -355,6 +370,7 @@ pub const LayoutContext = struct {
         measure_fn: MeasureTextFn,
         measure_user_data: ?*anyopaque,
     ) !*LayoutContext {
+        try validateMaxElements(cfg.max_elements);
         const self = try allocator.create(LayoutContext);
         errdefer allocator.destroy(self);
 
@@ -431,6 +447,11 @@ pub const LayoutContext = struct {
     pub fn elementCount(self: *LayoutContext) i32 {
         self.makeCurrent();
         return kiln_clay_element_count();
+    }
+
+    pub fn maxElements(self: *LayoutContext) i32 {
+        self.makeCurrent();
+        return c.Clay_GetMaxElementCount();
     }
 
     pub fn frameAllocator(self: *LayoutContext) std.mem.Allocator {
@@ -604,6 +625,47 @@ test "LayoutContext supports concurrent multi-threaded layout sessions via threa
     for (0..4) |i| threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ i, &failed });
     for (threads) |t| t.join();
     try std.testing.expect(!failed.load(.acquire));
+}
+
+test "LayoutContext validates max_elements bounds and supports custom capacity > 2048" {
+    for ([_]i32{ std.math.minInt(i32), -1, 0, MIN_LAYOUT_ELEMENTS - 1, MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
+        try std.testing.expectError(error.InvalidMaxElements, validateMaxElements(bad));
+        try std.testing.expectError(
+            error.InvalidMaxElements,
+            LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240, .max_elements = bad }, testMeasure, null),
+        );
+    }
+
+    const min_ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240, .max_elements = MIN_LAYOUT_ELEMENTS }, testMeasure, null);
+    defer min_ctx.deinit();
+    try std.testing.expectEqual(MIN_LAYOUT_ELEMENTS, min_ctx.maxElements());
+    min_ctx.beginLayout();
+    openElement(.{ .id = id("min.root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() } } });
+    text("hi", .{ .textColor = rgba(255, 255, 255, 255), .fontId = 0, .fontSize = 16 });
+    closeElement();
+    try std.testing.expect(min_ctx.endLayout().length > 0);
+
+    const big_ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 640, .height = 480, .max_elements = 8192 }, testMeasure, null);
+    defer big_ctx.deinit();
+    try std.testing.expectEqual(@as(i32, 8192), big_ctx.maxElements());
+
+    const child_count: u32 = 2500;
+    big_ctx.beginLayout();
+    openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() } } });
+    for (0..child_count) |i| {
+        openElement(.{
+            .id = idIndexed("item", @intCast(i)),
+            .layout = .{ .sizing = .{ .width = sizingFixed(4), .height = sizingFixed(4) } },
+        });
+        closeElement();
+    }
+    closeElement();
+    _ = big_ctx.endLayout();
+
+    try std.testing.expect(big_ctx.elementCount() >= @as(i32, @intCast(child_count)) + 2);
+    const last = big_ctx.getElementData(idIndexed("item", child_count - 1));
+    try std.testing.expect(last.found);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), last.boundingBox.width, 0.5);
 }
 
 test "Clay C ABI struct sizes and field offsets match clay.h" {

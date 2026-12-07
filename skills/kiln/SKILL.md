@@ -76,6 +76,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
    - Attach `drv.setPolicyGate(allow_fn, ctx)` to guard destructive actions.
 2. **Pixel-accurate headless GPU tests (`HeadlessDriver`):**
    - Uses surfaceless Mesa EGL (Linux) or headless CGL (macOS) with zero SDL3 dependency.
+   - Configure `SessionConfig.max_elements` (default `2048`, valid `16..=262_144`, matching `CpuDriver.Config.max_elements`) when verifying high-element-count layouts.
    - Always confine PNG captures via `SessionConfig.output_dir`; paths are relative-only and symlink-jailed.
    - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
 3. **Live interactive apps (`kiln-agent`):**

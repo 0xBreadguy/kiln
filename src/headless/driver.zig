@@ -34,9 +34,16 @@ pub const SessionConfig = struct {
     fps_num: u64 = 60,
     fps_den: u64 = 1,
     seed: u64 = 0x4B49_4C4E_0000_0001,
+    max_elements: i32 = 2048,
     clear_color: [4]f32 = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 },
     /// Trusted directory confining NDJSON `snapshot`/`export_frame` PNG writes (null = current working directory).
     output_dir: ?[]const u8 = null,
+
+    pub fn validate(self: SessionConfig) !f32 {
+        const safe_dpr = try session_mod.validateViewport(self.width, self.height, self.dpr);
+        try clay_mod.validateMaxElements(self.max_elements);
+        return safe_dpr;
+    }
 };
 
 pub const HeadlessDriver = struct {
@@ -62,7 +69,7 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, cfg: SessionConfig, atlas_blob: ?[]const u8, app: AppCallbacks) !HeadlessDriver {
-        const safe_dpr = try session_mod.validateViewport(cfg.width, cfg.height, cfg.dpr);
+        const safe_dpr = try cfg.validate();
         var out_dir_fd = try pinOutputDir(cfg.output_dir);
         errdefer out_dir_fd.close(std.Io.Threaded.global_single_threaded.io());
 
@@ -85,7 +92,11 @@ pub const HeadlessDriver = struct {
             @import("../text/atlas.zig").TextAtlas.measureCallback
         else
             fallbackMeasure;
-        const layout_ctx = try clay_mod.LayoutContext.init(allocator, .{ .width = logical_w, .height = logical_h }, measure_fn, renderer.text_atlas);
+        const layout_ctx = try clay_mod.LayoutContext.init(allocator, .{
+            .width = logical_w,
+            .height = logical_h,
+            .max_elements = cfg.max_elements,
+        }, measure_fn, renderer.text_atlas);
         errdefer layout_ctx.deinit();
 
         const clock = clock_mod.VirtualClock.init(cfg.fps_num, cfg.fps_den, cfg.seed);
@@ -354,4 +365,17 @@ test "processNdjsonStream handles EOF without newline, oversized lines, flushes,
     r = .fixed("x\n");
     h.fail = true;
     try std.testing.expectError(error.WriteFailed, processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb));
+}
+
+test "HeadlessDriver.SessionConfig exposes max_elements with parity and fail-fast validation" {
+    const cpu_cfg: @import("cpu_driver.zig").Config = .{};
+    const gpu_cfg: SessionConfig = .{};
+    try std.testing.expectEqual(cpu_cfg.max_elements, gpu_cfg.max_elements);
+    try std.testing.expectEqual(@as(i32, 2048), gpu_cfg.max_elements);
+    try std.testing.expectEqual(@as(f32, 1.0), try gpu_cfg.validate());
+    try std.testing.expectEqual(@as(f32, 1.0), try (SessionConfig{ .max_elements = 8192 }).validate());
+
+    for ([_]i32{ std.math.minInt(i32), -1, 0, clay_mod.MIN_LAYOUT_ELEMENTS - 1, clay_mod.MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
+        try std.testing.expectError(error.InvalidMaxElements, (SessionConfig{ .max_elements = bad }).validate());
+    }
 }
