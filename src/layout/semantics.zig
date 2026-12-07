@@ -168,6 +168,16 @@ inline fn isFloatingRank(packed_rank: u32) bool {
     return (packed_rank & PAINT_FLOATING_BIT) != 0;
 }
 
+const NodeMeta = struct {
+    clay_id: u32 = 0,
+    paint_rank: u32 = 0,
+};
+
+const ViewportRouteScope = union(enum) {
+    any,
+    element: struct { rank: u32, allow_higher: bool },
+};
+
 /// Passed to `ViewportHooks.describe` so 3D/custom GPU viewports can publish projected 2D
 /// handles, targets, and telemetry directly into Kiln's semantic snapshot.
 pub const SemanticWriter = struct {
@@ -188,67 +198,46 @@ pub const SemanticWriter = struct {
     emitted_modal_offset: ?usize = null,
 
     pub fn emit(self: *SemanticWriter, ann: Annotation, bounds: Bounds) void {
-        const vis_bounds = Bounds.intersect(bounds, self.clip_bounds);
-        const vis = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
-        const clipped = !vis or !contains(self.clip_bounds, bounds);
-        var resolved = ResolvedNode{
-            .id = self.tree.dupe(ann.id),
-            .role = ann.role,
-            .label = self.tree.dupe(ann.label),
-            .value = self.tree.dupe(ann.value),
-            .bounds = bounds,
-            .visible_bounds = vis_bounds,
-            .visible = vis,
-            .clipped = clipped,
-            .occluded = self.occluded,
-            .focused = ann.focused,
-            .disabled = ann.disabled or self.owner_disabled,
-            .modal = ann.modal,
-            .privacy = ann.privacy,
-            .actions = ann.actions,
-            .meta_json = self.tree.dupeOpt(ann.meta_json),
+        var resolved = buildResolvedNode(
+            self.tree.dupeAnnotation(ann),
+            bounds,
+            self.clip_bounds,
+            self.occluded,
+            self.owner_disabled,
+        );
+        const meta = NodeMeta{ .clay_id = self.owner_clay_id, .paint_rank = self.paint_rank };
+        const idx = self.insert_index orelse {
+            _ = self.tree.appendWithMeta(resolved, meta);
+            return;
         };
-        if (self.insert_index) |idx| {
-            const clamped_idx = @min(idx, self.tree.nodes.items.len -| self.emitted_count);
-            const before_later_modal = if (self.tree.modal_barrier_index) |m| clamped_idx <= m else false;
-            if (before_later_modal) {
-                resolved.occluded = true;
-            }
-            // Append BEFORE mutating earlier nodes or modal offsets so an OOM leaves tree state clean.
-            if (!self.tree.appendRaw(resolved, self.owner_clay_id, self.paint_rank)) return;
-            const prev_emitted = self.emitted_count;
-            if (resolved.modal and resolved.visible and !resolved.occluded) {
-                for (self.tree.nodes.items[0..clamped_idx]) |*prev| prev.occluded = true;
-                const tail_start = self.tree.nodes.items.len - 1 - prev_emitted;
-                const tail_end = self.tree.nodes.items.len - 1;
-                for (self.tree.nodes.items[tail_start..tail_end]) |*prev| prev.occluded = true;
-                self.emitted_modal_offset = prev_emitted;
-            }
-            if (resolved.focused) {
-                if (resolved.occluded) {
-                    if (self.tree.focus_id == null) {
-                        self.tree.focus_id = resolved.id;
-                        self.tree.focus_privacy = resolved.privacy;
-                    }
-                } else {
-                    const base_len = self.tree.nodes.items.len - 1 - prev_emitted;
-                    var has_later_focus = false;
-                    for (self.tree.nodes.items[clamped_idx..base_len]) |later| {
-                        if (later.focused) {
-                            has_later_focus = true;
-                            break;
-                        }
-                    }
-                    if (!has_later_focus) {
-                        self.tree.focus_id = resolved.id;
-                        self.tree.focus_privacy = resolved.privacy;
-                    }
-                }
-            }
-            self.emitted_count = prev_emitted + 1;
-        } else {
-            _ = self.tree.appendWithMeta(resolved, self.owner_clay_id, self.paint_rank);
+        const clamped_idx = @min(idx, self.tree.nodes.items.len -| self.emitted_count);
+        if (self.tree.modal_barrier_index) |m| {
+            if (clamped_idx <= m) resolved.occluded = true;
         }
+        // Append BEFORE mutating earlier nodes or modal offsets so an OOM leaves tree state clean.
+        if (!self.tree.appendRaw(resolved, meta)) return;
+        const prev_emitted = self.emitted_count;
+        self.applyDeferredState(resolved, clamped_idx, prev_emitted);
+        self.emitted_count = prev_emitted + 1;
+    }
+
+    fn applyDeferredState(self: *SemanticWriter, resolved: ResolvedNode, clamped_idx: usize, prev_emitted: usize) void {
+        const items = self.tree.nodes.items;
+        const base_len = items.len - 1 - prev_emitted;
+        if (resolved.modal and resolved.visible and !resolved.occluded) {
+            for (items[0..clamped_idx]) |*prev| prev.occluded = true;
+            for (items[base_len .. items.len - 1]) |*prev| prev.occluded = true;
+            self.emitted_modal_offset = prev_emitted;
+        }
+        if (!resolved.focused) return;
+        if (resolved.occluded) {
+            if (self.tree.focus_id == null) self.tree.setFocus(resolved);
+            return;
+        }
+        for (items[clamped_idx..base_len]) |later| {
+            if (later.focused) return;
+        }
+        self.tree.setFocus(resolved);
     }
 
     /// Commits any deferred paint-order insertion in one O(N + K) in-place rotation.
@@ -265,11 +254,9 @@ pub const SemanticWriter = struct {
         const base_len = total - count;
         const clamped_idx = @min(idx, base_len);
         if (clamped_idx < base_len) {
-            const tail_len = total - clamped_idx;
-            const rot = tail_len - count;
+            const rot = (total - clamped_idx) - count;
             std.mem.rotate(ResolvedNode, self.tree.nodes.items[clamped_idx..total], rot);
-            std.mem.rotate(u32, self.tree.clay_ids.items[clamped_idx..total], rot);
-            std.mem.rotate(u32, self.tree.paint_ranks.items[clamped_idx..total], rot);
+            std.mem.rotate(NodeMeta, self.tree.meta.items[clamped_idx..total], rot);
         }
         if (self.tree.modal_barrier_index) |m| {
             if (clamped_idx <= m) {
@@ -286,12 +273,33 @@ pub const SemanticWriter = struct {
     }
 };
 
+fn buildResolvedNode(ann: Annotation, bounds: Bounds, clip: Bounds, occluded: bool, force_disabled: bool) ResolvedNode {
+    const vis_bounds = Bounds.intersect(bounds, clip);
+    const vis = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
+    return .{
+        .id = ann.id,
+        .role = ann.role,
+        .label = ann.label,
+        .value = ann.value,
+        .bounds = bounds,
+        .visible_bounds = vis_bounds,
+        .visible = vis,
+        .clipped = !vis or !contains(clip, bounds),
+        .occluded = occluded,
+        .focused = ann.focused,
+        .disabled = ann.disabled or force_disabled,
+        .modal = ann.modal,
+        .privacy = ann.privacy,
+        .actions = ann.actions,
+        .meta_json = ann.meta_json,
+    };
+}
+
 pub const SemanticTree = struct {
     arena: std.heap.ArenaAllocator,
     pending: std.ArrayList(PendingEntry) = .empty,
     nodes: std.ArrayList(ResolvedNode) = .empty,
-    clay_ids: std.ArrayList(u32) = .empty,
-    paint_ranks: std.ArrayList(u32) = .empty,
+    meta: std.ArrayList(NodeMeta) = .empty,
     clay_element_ids: []u32 = &.{},
     clay_element_ranks: []u32 = &.{},
     focus_id: ?[]const u8 = null,
@@ -317,8 +325,7 @@ pub const SemanticTree = struct {
         _ = self.arena.reset(.retain_capacity);
         self.pending = .empty;
         self.nodes = .empty;
-        self.clay_ids = .empty;
-        self.paint_ranks = .empty;
+        self.meta = .empty;
         self.clay_element_ids = &.{};
         self.clay_element_ranks = &.{};
         self.focus_id = null;
@@ -326,6 +333,11 @@ pub const SemanticTree = struct {
         self.modal_barrier_index = null;
         self.pre_resolve_len = 0;
         self.truncated = false;
+    }
+
+    fn setFocus(self: *SemanticTree, node: ResolvedNode) void {
+        self.focus_id = node.id;
+        self.focus_privacy = node.privacy;
     }
 
     fn dupe(self: *SemanticTree, s: []const u8) []const u8 {
@@ -345,79 +357,52 @@ pub const SemanticTree = struct {
         };
     }
 
+    fn dupeAnnotation(self: *SemanticTree, ann: Annotation) Annotation {
+        var copy = ann;
+        copy.id = self.dupe(ann.id);
+        copy.label = self.dupe(ann.label);
+        copy.value = self.dupe(ann.value);
+        copy.meta_json = self.dupeOpt(ann.meta_json);
+        return copy;
+    }
+
     /// Annotate a Clay element during layout. Resolved after `endLayout()`.
     pub fn annotate(self: *SemanticTree, clay_id: clay.Clay_ElementId, ann: Annotation) void {
-        const a = self.arena.allocator();
-        self.pending.append(a, .{
+        self.pending.append(self.arena.allocator(), .{
             .clay_id = clay_id,
-            .ann = .{
-                .id = self.dupe(ann.id),
-                .role = ann.role,
-                .label = self.dupe(ann.label),
-                .value = self.dupe(ann.value),
-                .focused = ann.focused,
-                .disabled = ann.disabled,
-                .modal = ann.modal,
-                .privacy = ann.privacy,
-                .actions = ann.actions,
-                .meta_json = self.dupeOpt(ann.meta_json),
-            },
+            .ann = self.dupeAnnotation(ann),
         }) catch {
             self.truncated = true;
         };
     }
 
     pub fn appendResolved(self: *SemanticTree, node: ResolvedNode) void {
-        _ = self.appendWithMeta(node, 0, 0);
+        _ = self.appendWithMeta(node, .{});
     }
 
-    fn appendRaw(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
+    fn appendRaw(self: *SemanticTree, node: ResolvedNode, m: NodeMeta) bool {
         const a = self.arena.allocator();
         self.nodes.ensureUnusedCapacity(a, 1) catch {
             self.truncated = true;
             return false;
         };
-        self.clay_ids.ensureUnusedCapacity(a, 1) catch {
-            self.truncated = true;
-            return false;
-        };
-        self.paint_ranks.ensureUnusedCapacity(a, 1) catch {
+        self.meta.ensureUnusedCapacity(a, 1) catch {
             self.truncated = true;
             return false;
         };
         self.nodes.appendAssumeCapacity(node);
-        self.clay_ids.appendAssumeCapacity(clay_id);
-        self.paint_ranks.appendAssumeCapacity(paint_rank);
+        self.meta.appendAssumeCapacity(m);
         return true;
     }
 
-    fn appendWithMeta(self: *SemanticTree, node: ResolvedNode, clay_id: u32, paint_rank: u32) bool {
-        const a = self.arena.allocator();
-        self.nodes.ensureUnusedCapacity(a, 1) catch {
-            self.truncated = true;
-            return false;
-        };
-        self.clay_ids.ensureUnusedCapacity(a, 1) catch {
-            self.truncated = true;
-            return false;
-        };
-        self.paint_ranks.ensureUnusedCapacity(a, 1) catch {
-            self.truncated = true;
-            return false;
-        };
-
+    fn appendWithMeta(self: *SemanticTree, node: ResolvedNode, m: NodeMeta) bool {
+        if (!self.appendRaw(node, m)) return false;
+        const new_idx = self.nodes.items.len - 1;
         if (node.modal and node.visible and !node.occluded) {
-            for (self.nodes.items) |*prev| prev.occluded = true;
-            self.modal_barrier_index = self.nodes.items.len;
+            for (self.nodes.items[0..new_idx]) |*prev| prev.occluded = true;
+            self.modal_barrier_index = new_idx;
         }
-        if (node.focused and (!node.occluded or self.focus_id == null)) {
-            self.focus_id = node.id;
-            self.focus_privacy = node.privacy;
-        }
-
-        self.nodes.appendAssumeCapacity(node);
-        self.clay_ids.appendAssumeCapacity(clay_id);
-        self.paint_ranks.appendAssumeCapacity(paint_rank);
+        if (node.focused and (!node.occluded or self.focus_id == null)) self.setFocus(node);
         return true;
     }
 
@@ -433,8 +418,7 @@ pub const SemanticTree = struct {
         const off = ptr - base;
         if (off % stride != 0) return 0;
         const idx = off / stride;
-        if (idx >= self.clay_ids.items.len) return 0;
-        return self.clay_ids.items[idx];
+        return if (idx < self.meta.items.len) self.meta.items[idx].clay_id else 0;
     }
 
     /// O(1) Clay paint-rank lookup for `clay_id` using `layout`'s element hash map and the
@@ -445,8 +429,7 @@ pub const SemanticTree = struct {
 
     fn clayPackedRank(self: *const SemanticTree, layout: *clay_mod.LayoutContext, clay_id: u32) u32 {
         const elem_idx = layout.elementIndex(clay_id) orelse return 0;
-        if (elem_idx >= self.clay_element_ranks.len) return 0;
-        return self.clay_element_ranks[elem_idx];
+        return if (elem_idx < self.clay_element_ranks.len) self.clay_element_ranks[elem_idx] else 0;
     }
 
     fn packedRankForClayId(self: *const SemanticTree, clay_id: u32) u32 {
@@ -464,45 +447,22 @@ pub const SemanticTree = struct {
     pub fn viewportWriter(self: *SemanticTree, clay_id: u32, clip_bounds: Bounds) SemanticWriter {
         const vp_packed = self.packedRankForClayId(clay_id);
         const vp_rank = unpackRank(vp_packed);
-        var insert_index: ?usize = null;
         var owner_disabled = false;
         var last_owner_idx: ?usize = null;
         if (clay_id != 0) {
-            for (self.clay_ids.items, 0..) |cid, i| {
-                if (cid == clay_id) {
+            for (self.meta.items, 0..) |m, i| {
+                if (m.clay_id == clay_id) {
                     last_owner_idx = i;
                     if (self.nodes.items[i].disabled) owner_disabled = true;
                 }
             }
         }
-        if (vp_rank != 0) {
-            const scan_start = @min(self.pre_resolve_len, self.paint_ranks.items.len);
-            var idx: usize = self.nodes.items.len;
-            for (self.paint_ranks.items[scan_start..], scan_start..) |r, i| {
-                const ur = unpackRank(r);
-                const eff_r: u32 = if (ur == 0) std.math.maxInt(u32) else ur;
-                if (eff_r > vp_rank) {
-                    idx = i;
-                    break;
-                }
-            }
-            if (idx < self.nodes.items.len) insert_index = idx;
-        } else if (last_owner_idx) |owner_idx| {
-            if (owner_idx + 1 < self.nodes.items.len) insert_index = owner_idx + 1;
-        }
+        const insert_index = self.findViewportInsertIndex(vp_rank, last_owner_idx);
         const occluded = blk: {
-            if (self.modal_barrier_index) |m| {
-                if (insert_index) |idx| {
-                    break :blk idx <= m;
-                }
-                if (last_owner_idx) |owner_idx| {
-                    break :blk self.nodes.items[owner_idx].occluded;
-                }
-                if (vp_rank == 0 and self.truncated) {
-                    break :blk true;
-                }
-            }
-            break :blk false;
+            const m = self.modal_barrier_index orelse break :blk false;
+            if (insert_index) |idx| break :blk idx <= m;
+            if (last_owner_idx) |owner_idx| break :blk self.nodes.items[owner_idx].occluded;
+            break :blk vp_rank == 0 and self.truncated;
         };
         return .{
             .tree = self,
@@ -515,56 +475,65 @@ pub const SemanticTree = struct {
         };
     }
 
+    fn findViewportInsertIndex(self: *const SemanticTree, vp_rank: u32, last_owner_idx: ?usize) ?usize {
+        if (vp_rank != 0) {
+            const scan_start = @min(self.pre_resolve_len, self.meta.items.len);
+            for (self.meta.items[scan_start..], scan_start..) |m, i| {
+                const ur = unpackRank(m.paint_rank);
+                if ((if (ur == 0) std.math.maxInt(u32) else ur) > vp_rank) return i;
+            }
+            return null;
+        }
+        const owner_idx = last_owner_idx orelse return null;
+        return if (owner_idx + 1 < self.nodes.items.len) owner_idx + 1 else null;
+    }
+
+    fn capturePaintRanks(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
+        const elem_count = layout.elementCount();
+        if (elem_count <= 0) return;
+        const a = self.arena.allocator();
+        const n: usize = @intCast(elem_count);
+        const ids = a.alloc(u32, n) catch {
+            self.truncated = true;
+            return;
+        };
+        const ranks = a.alloc(u32, n) catch {
+            self.truncated = true;
+            return;
+        };
+        const filled = layout.fillPaintRanks(ids, ranks);
+        self.clay_element_ids = ids[0..filled];
+        self.clay_element_ranks = ranks[0..filled];
+    }
+
     /// Resolves all pending Clay annotations against post-layout bounding boxes, nested Clay
     /// scissor/scroll clip ancestors, and exact Clay `zIndex` + tree pre-order paint order.
     pub fn resolve(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
-        const a = self.arena.allocator();
-        const elem_count = layout.elementCount();
-        if (elem_count > 0) {
-            const n: usize = @intCast(elem_count);
-            const ids: []u32 = a.alloc(u32, n) catch blk: {
-                self.truncated = true;
-                break :blk &.{};
-            };
-            const ranks: []u32 = if (ids.len == n) (a.alloc(u32, n) catch blk: {
-                self.truncated = true;
-                break :blk &.{};
-            }) else &.{};
-            if (ids.len == n and ranks.len == n) {
-                const filled = layout.fillPaintRanks(ids, ranks);
-                self.clay_element_ids = ids[0..filled];
-                self.clay_element_ranks = ranks[0..filled];
-            }
-        }
-
+        self.capturePaintRanks(layout);
         self.pre_resolve_len = self.nodes.items.len;
         const pending_len = self.pending.items.len;
         if (pending_len == 0) return;
 
         const SortItem = struct {
             node: ResolvedNode,
-            clay_id: u32,
-            paint_rank: u32,
+            meta: NodeMeta,
             orig_idx: usize,
 
             fn lessThan(_: void, lhs: @This(), rhs: @This()) bool {
-                const lr_raw = unpackRank(lhs.paint_rank);
-                const rr_raw = unpackRank(rhs.paint_rank);
+                const lr_raw = unpackRank(lhs.meta.paint_rank);
+                const rr_raw = unpackRank(rhs.meta.paint_rank);
                 const lr: u32 = if (lr_raw == 0) std.math.maxInt(u32) else lr_raw;
                 const rr: u32 = if (rr_raw == 0) std.math.maxInt(u32) else rr_raw;
-                if (lr != rr) return lr < rr;
-                return lhs.orig_idx < rhs.orig_idx;
+                return if (lr != rr) lr < rr else lhs.orig_idx < rhs.orig_idx;
             }
         };
 
-        const items = a.alloc(SortItem, pending_len) catch {
+        const items = self.arena.allocator().alloc(SortItem, pending_len) catch {
             self.truncated = true;
-            // OOM fallback: clear paint-rank table so routing does not assume sorted ranks.
             self.clay_element_ids = &.{};
             self.clay_element_ranks = &.{};
             for (self.pending.items) |entry| {
-                const resolved = resolveEntry(layout, entry);
-                _ = self.appendWithMeta(resolved, entry.clay_id.id, 0);
+                _ = self.appendWithMeta(resolveEntry(layout, entry), .{ .clay_id = entry.clay_id.id });
             }
             return;
         };
@@ -572,64 +541,31 @@ pub const SemanticTree = struct {
         for (self.pending.items, 0..) |entry, idx| {
             items[idx] = .{
                 .node = resolveEntry(layout, entry),
-                .clay_id = entry.clay_id.id,
-                .paint_rank = self.clayPackedRank(layout, entry.clay_id.id),
+                .meta = .{ .clay_id = entry.clay_id.id, .paint_rank = self.clayPackedRank(layout, entry.clay_id.id) },
                 .orig_idx = idx,
             };
         }
         std.mem.sortUnstable(SortItem, items, {}, SortItem.lessThan);
-        for (items) |it| {
-            _ = self.appendWithMeta(it.node, it.clay_id, it.paint_rank);
-        }
+        for (items) |it| _ = self.appendWithMeta(it.node, it.meta);
     }
 
     fn resolveEntry(layout: *clay_mod.LayoutContext, entry: PendingEntry) ResolvedNode {
         if (layout.resolveElementBox(entry.clay_id)) |box| {
-            const bb = Bounds{ .x = box.x, .y = box.y, .w = box.w, .h = box.h };
-            const clip = Bounds{ .x = box.clip_x, .y = box.clip_y, .w = box.clip_w, .h = box.clip_h };
-            const vis_bounds = Bounds.intersect(bb, clip);
-            const visible = vis_bounds.w > 0.0 and vis_bounds.h > 0.0;
-            const clipped = !visible or !contains(clip, bb);
-            return .{
-                .id = entry.ann.id,
-                .role = entry.ann.role,
-                .label = entry.ann.label,
-                .value = entry.ann.value,
-                .bounds = bb,
-                .visible_bounds = vis_bounds,
-                .visible = visible,
-                .clipped = clipped,
-                .focused = entry.ann.focused,
-                .disabled = entry.ann.disabled,
-                .modal = entry.ann.modal,
-                .privacy = entry.ann.privacy,
-                .actions = entry.ann.actions,
-                .meta_json = entry.ann.meta_json,
-            };
+            return buildResolvedNode(
+                entry.ann,
+                .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
+                .{ .x = box.clip_x, .y = box.clip_y, .w = box.clip_w, .h = box.clip_h },
+                false,
+                false,
+            );
         }
         const empty = Bounds{ .x = 0, .y = 0, .w = 0, .h = 0 };
-        return .{
-            .id = entry.ann.id,
-            .role = entry.ann.role,
-            .label = entry.ann.label,
-            .value = entry.ann.value,
-            .bounds = empty,
-            .visible_bounds = empty,
-            .visible = false,
-            .clipped = true,
-            .focused = entry.ann.focused,
-            .disabled = entry.ann.disabled,
-            .modal = entry.ann.modal,
-            .privacy = entry.ann.privacy,
-            .actions = entry.ann.actions,
-            .meta_json = entry.ann.meta_json,
-        };
+        return buildResolvedNode(entry.ann, empty, empty, false, false);
     }
 
     /// Focused node ID suitable for external/agent snapshots (`null` if focused node is `.hidden`).
     pub fn publicFocusId(self: *const SemanticTree) ?[]const u8 {
-        if (self.focus_privacy == .hidden) return null;
-        return self.focus_id;
+        return if (self.focus_privacy == .hidden) null else self.focus_id;
     }
 
     /// Direct exact-ID lookup across all resolved nodes (for internal app/test queries).
@@ -647,30 +583,22 @@ pub const SemanticTree = struct {
         if (query.len == 0) return .not_found;
         var id_match: ?*const ResolvedNode = null;
         var label_match: ?*const ResolvedNode = null;
-        var id_count: usize = 0;
-        var label_count: usize = 0;
-
         for (self.nodes.items) |*n| {
             if (n.privacy == .hidden) continue;
             if (std.mem.eql(u8, n.id, query)) {
-                id_count += 1;
+                if (id_match != null) return .ambiguous;
                 id_match = n;
             }
             if (n.label.len > 0 and std.mem.eql(u8, n.label, query)) {
-                label_count += 1;
+                if (label_match != null) return .ambiguous;
                 label_match = n;
             }
         }
-
-        if (id_count > 1 or label_count > 1) return .ambiguous;
         if (id_match) |by_id| {
-            if (label_match) |by_label| {
-                if (by_label != by_id) return .ambiguous;
-            }
+            if (label_match) |by_label| if (by_label != by_id) return .ambiguous;
             return .{ .found = by_id };
         }
-        if (label_match) |by_label| return .{ .found = by_label };
-        return .not_found;
+        return if (label_match) |by_label| .{ .found = by_label } else .not_found;
     }
 
     /// Returns the topmost visible, non-occluded, non-disabled interactive node
@@ -703,8 +631,7 @@ pub const SemanticTree = struct {
         while (j > min_idx) {
             j -= 1;
             const lower = &self.nodes.items[j];
-            if (!lower.visible or lower.occluded) continue;
-            if (lower.role.isViewport() and lower.visible_bounds.containsPoint(x, y)) return true;
+            if (lower.visible and !lower.occluded and lower.role.isViewport() and lower.visible_bounds.containsPoint(x, y)) return true;
         }
         return false;
     }
@@ -714,10 +641,8 @@ pub const SemanticTree = struct {
         if (n.modal or n.disabled or n.actions.any()) return true;
         return switch (n.role) {
             .button, .slider, .toggle, .input, .tab, .list_item, .dialog, .list, .grid, .link => true,
-            .panel => known_over_viewport or isFloatingRank(self.paint_ranks.items[idx]) or self.hasViewportBelow(idx, min_idx, x, y),
+            .panel => known_over_viewport or isFloatingRank(self.meta.items[idx].paint_rank) or self.hasViewportBelow(idx, min_idx, x, y),
             .viewport, .viewport_object => false,
-            // Non-interactive, non-disabled, non-modal HUD nodes (.text, .image, .progress, .custom)
-            // pass pointer events through unless wrapped in a capturing floating Clay root or container.
             else => false,
         };
     }
@@ -727,44 +652,22 @@ pub const SemanticTree = struct {
         var j = upper_idx;
         while (j > min_idx) {
             j -= 1;
-            if (unpackRank(self.paint_ranks.items[j]) != rank) break;
+            if (unpackRank(self.meta.items[j].paint_rank) != rank) break;
             const lower = &self.nodes.items[j];
-            if (!lower.visible or lower.occluded) continue;
-            if (lower.role.isViewport() and lower.disabled and lower.visible_bounds.containsPoint(x, y)) return true;
+            if (lower.visible and !lower.occluded and lower.role.isViewport() and lower.disabled and lower.visible_bounds.containsPoint(x, y)) return true;
         }
         return false;
     }
 
     /// Returns true when a pointer or wheel event at logical `(x, y)` may route to a
     /// `GpuViewport` without being intercepted by an active modal barrier or an overlying
-    /// non-viewport semantic node (interactive controls, disabled overlays, dialogs, floating
-    /// panels, or panels painted over a viewport). Unannotated viewports with no covering
-    /// overlay or active modal barrier continue to return true.
+    /// non-viewport semantic node.
     pub fn canRouteToViewport(self: *const SemanticTree, x: f32, y: f32) bool {
-        if (self.truncated) return false;
-        const min_idx = self.modal_barrier_index orelse 0;
-        var i = self.nodes.items.len;
-        while (i > min_idx) {
-            i -= 1;
-            const n = &self.nodes.items[i];
-            if (!n.visible or n.occluded) continue;
-            if (!n.visible_bounds.containsPoint(x, y)) continue;
-            if (n.role.isViewport()) {
-                if (n.disabled) return false;
-                if (self.hasDisabledViewportAtRank(i, min_idx, unpackRank(self.paint_ranks.items[i]), x, y)) return false;
-                return true;
-            }
-            if (self.blocksViewportRouting(i, min_idx, x, y, false)) return false;
-        }
-        return self.modal_barrier_index == null;
+        return self.scanViewportRoute(.any, x, y);
     }
 
     /// Per-element Clay-aware viewport routing gate for a specific `GpuViewport` Clay element
-    /// (`vp_elem_id`) during raw pointer routing. Combines Clay's z-ordered floating
-    /// pointer-capture hit test with paint-rank-ordered semantic modal/overlay checks so
-    /// unannotated viewports inside annotated containers (`.dialog`, `.list`, `.panel`) remain
-    /// interactive while background viewports behind modals or overlays (including intervening
-    /// controls underneath a higher pass-through viewport) are blocked.
+    /// (`vp_elem_id`) during raw pointer routing.
     pub fn canRouteToViewportElement(
         self: *const SemanticTree,
         layout: *clay_mod.LayoutContext,
@@ -776,9 +679,7 @@ pub const SemanticTree = struct {
     }
 
     /// Strict targeted-action variant of `canRouteToViewportElement`: also returns `false` if
-    /// another visible viewport overlaps `vp_elem_id` at `(x, y)` from a higher paint rank so
-    /// targeted `act` commands on a covered viewport fail with `target_occluded` instead of
-    /// silently hitting a different viewport on top.
+    /// another visible viewport overlaps `vp_elem_id` at `(x, y)` from a higher paint rank.
     pub fn canRouteToViewportTarget(
         self: *const SemanticTree,
         layout: *clay_mod.LayoutContext,
@@ -801,43 +702,42 @@ pub const SemanticTree = struct {
         if (vp_elem_id != 0 and !layout.pointHitsElement(vp_elem_id, x, y)) return false;
 
         const vp_rank = self.clayPaintRank(layout, vp_elem_id);
-        if (vp_rank == 0) return self.canRouteToViewport(x, y);
+        if (vp_rank == 0) return self.scanViewportRoute(.any, x, y);
+        if (self.modalBlocksRank(vp_rank)) return false;
+        return self.scanViewportRoute(.{ .element = .{ .rank = vp_rank, .allow_higher = allow_higher_viewport } }, x, y);
+    }
 
-        if (self.modal_barrier_index) |m| {
-            if (m < self.paint_ranks.items.len) {
-                const mr = unpackRank(self.paint_ranks.items[m]);
-                if (mr == 0 or mr > vp_rank) return false;
-            }
-        }
+    fn modalBlocksRank(self: *const SemanticTree, vp_rank: u32) bool {
+        const m = self.modal_barrier_index orelse return false;
+        if (m >= self.meta.items.len) return false;
+        const mr = unpackRank(self.meta.items[m].paint_rank);
+        return mr == 0 or mr > vp_rank;
+    }
 
+    fn scanViewportRoute(self: *const SemanticTree, scope: ViewportRouteScope, x: f32, y: f32) bool {
+        if (self.truncated) return false;
         const min_idx = self.modal_barrier_index orelse 0;
         var i = self.nodes.items.len;
         while (i > min_idx) {
             i -= 1;
-            const rank = unpackRank(self.paint_ranks.items[i]);
-            if (rank != 0 and rank < vp_rank) break;
+            const rank = unpackRank(self.meta.items[i].paint_rank);
+            if (scope == .element and rank != 0 and rank < scope.element.rank) break;
             const n = &self.nodes.items[i];
-            if (!n.visible or n.occluded) continue;
-            if (!n.visible_bounds.containsPoint(x, y)) continue;
+            if (!n.visible or n.occluded or !n.visible_bounds.containsPoint(x, y)) continue;
             if (n.role.isViewport()) {
-                if (rank == vp_rank) {
-                    if (n.disabled) return false;
-                    // Continue scanning remaining same-rank nodes so an enabled projected
-                    // `.viewport_object` cannot bypass its owning `.viewport`'s `disabled` flag.
-                    continue;
+                switch (scope) {
+                    .any => return !n.disabled and !self.hasDisabledViewportAtRank(i, min_idx, rank, x, y),
+                    .element => |el| {
+                        if (rank == el.rank and n.disabled) return false;
+                        if (rank != el.rank and !el.allow_higher) return false;
+                        continue;
+                    },
                 }
-                if (!allow_higher_viewport) return false;
-                // A higher viewport that declined the event does not excuse intervening controls
-                // between it and `vp_elem_id`: keep scanning down to `vp_rank`.
-                continue;
             }
-            if (rank == 0) {
-                if (self.blocksViewportRouting(i, min_idx, x, y, false)) return false;
-            } else {
-                if (self.blocksViewportRouting(i, min_idx, x, y, true)) return false;
-            }
+            const known_over = scope == .element and rank != 0;
+            if (self.blocksViewportRouting(i, min_idx, x, y, known_over)) return false;
         }
-        return true;
+        return scope == .element or self.modal_barrier_index == null;
     }
 
     /// Writes semantic nodes as a JSON array.
@@ -848,57 +748,51 @@ pub const SemanticTree = struct {
         try writer.writeByte('[');
         var first = true;
         for (self.nodes.items) |n| {
-            if (n.privacy == .hidden) continue;
-            if (!include_clipped and !n.visible) continue;
+            if (n.privacy == .hidden or (!include_clipped and !n.visible)) continue;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writer.writeAll("{\"id\":");
-            try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
-            try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
-            try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
-            try writer.writeAll(",\"value\":");
-            try std.json.Stringify.encodeJsonString(if (n.privacy == .secret) REDACTED_VALUE else n.value, .{}, writer);
-            try writer.print(
-                ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible_bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible\":{},\"clipped\":{},\"occluded\":{},\"focused\":{},\"disabled\":{}",
-                .{
-                    n.bounds.x,
-                    n.bounds.y,
-                    n.bounds.w,
-                    n.bounds.h,
-                    n.visible_bounds.x,
-                    n.visible_bounds.y,
-                    n.visible_bounds.w,
-                    n.visible_bounds.h,
-                    n.visible,
-                    n.clipped,
-                    n.occluded,
-                    n.focused,
-                    n.disabled,
-                },
-            );
-            if (n.modal) try writer.writeAll(",\"modal\":true");
-            if (n.privacy == .secret) try writer.writeAll(",\"privacy\":\"secret\"");
-            try writer.writeAll(",\"actions\":[");
-            var afirst = true;
-            inline for (.{ "click", "adjust", "drag", "focus", "text" }) |act| {
-                if (@field(n.actions, act)) {
-                    if (!afirst) try writer.writeByte(',');
-                    afirst = false;
-                    try writer.writeAll("\"" ++ act ++ "\"");
-                }
-            }
-            try writer.writeByte(']');
-            if (n.privacy != .secret) {
-                if (n.meta_json) |m| if (m.len > 0) {
-                    try writer.writeAll(",\"meta\":");
-                    try writer.writeAll(m);
-                };
-            }
-            try writer.writeByte('}');
+            try writeSingleNodeJson(writer, n);
         }
         try writer.writeByte(']');
     }
 };
+
+fn writeSingleNodeJson(writer: *std.Io.Writer, n: ResolvedNode) !void {
+    try writer.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+    try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
+    try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
+    try writer.writeAll(",\"value\":");
+    try std.json.Stringify.encodeJsonString(if (n.privacy == .secret) REDACTED_VALUE else n.value, .{}, writer);
+    try writer.print(
+        ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible_bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible\":{},\"clipped\":{},\"occluded\":{},\"focused\":{},\"disabled\":{}",
+        .{
+            n.bounds.x,         n.bounds.y,         n.bounds.w,         n.bounds.h,
+            n.visible_bounds.x, n.visible_bounds.y, n.visible_bounds.w, n.visible_bounds.h,
+            n.visible,          n.clipped,          n.occluded,         n.focused,
+            n.disabled,
+        },
+    );
+    if (n.modal) try writer.writeAll(",\"modal\":true");
+    if (n.privacy == .secret) try writer.writeAll(",\"privacy\":\"secret\"");
+    try writer.writeAll(",\"actions\":[");
+    var afirst = true;
+    inline for (.{ "click", "adjust", "drag", "focus", "text" }) |act| {
+        if (@field(n.actions, act)) {
+            if (!afirst) try writer.writeByte(',');
+            afirst = false;
+            try writer.writeAll("\"" ++ act ++ "\"");
+        }
+    }
+    try writer.writeByte(']');
+    if (n.privacy != .secret) {
+        if (n.meta_json) |m| if (m.len > 0) {
+            try writer.writeAll(",\"meta\":");
+            try writer.writeAll(m);
+        };
+    }
+    try writer.writeByte('}');
+}
 
 fn contains(outer: Bounds, inner: Bounds) bool {
     return inner.x >= outer.x - 0.5 and inner.y >= outer.y - 0.5 and
@@ -2152,7 +2046,7 @@ test "SemanticWriter modal occlusion edge cases: direct occluded, manual modal, 
             .focused = false,
             .disabled = false,
             .actions = .{ .click = true },
-        }, vp_id.id, 0);
+        }, .{ .clay_id = vp_id.id });
         _ = tree.appendWithMeta(.{
             .id = "oom.modal.dlg",
             .role = .dialog,
@@ -2166,7 +2060,7 @@ test "SemanticWriter modal occlusion edge cases: direct occluded, manual modal, 
             .disabled = false,
             .modal = true,
             .actions = .{},
-        }, modal_id.id, 0);
+        }, .{ .clay_id = modal_id.id });
 
         var w_ann = tree.viewportWriter(vp_id.id, vb);
         try std.testing.expect(w_ann.occluded);
