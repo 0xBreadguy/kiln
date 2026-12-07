@@ -59,8 +59,8 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 
 ## 4. Staying on Kiln's GPU Fast Paths
 
-- **Retained replay:** When layout geometry has not changed, check `renderer.retainedFrameValid()` and call `renderer.replayStable()`, or mutate hover/selection/progress slots via `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()`.
-  - Avoid mutating `Renderer.textures` during replayable frames — texture uploads/evictions bump the cache revision and invalidate retained replay.
+- **Retained replay:** When layout geometry has not changed, check `renderer.retainedFrameValid()` and call `renderer.replayStable()`, or mutate hover/selection/progress slots via `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()`. Call `renderer.resize(fb_w, fb_h, logical_w, logical_h)` on viewport resizes or `renderer.invalidateRetained()` whenever external state invalidates the retained draw list.
+  - Avoid mutating `Renderer.textures` during replayable frames — texture uploads/evictions bump the cache revision and invalidate retained replay for frames with built-in images or `draw`-bearing `CustomPass`es.
 - **Custom GPU rendering — pick the right escape hatch:**
   - Repeated custom widgets (meters, curves, waveforms, custom cards): use `CustomPass` (`emit` + `draw`, `retention = .retained`) so non-overlapping instances batch into one draw call on Kiln's frame VBO.
   - Offscreen multi-pass / 3D / HDR / shader scenes: use `GpuViewport` (`prepare` + `composite`) with `.retention = .{ .keyed = state_hash }` whenever the scene isn't animating every frame.
@@ -94,5 +94,5 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 - **Using a bare `union` in `CustomElement`:** Keep `CustomElement.payload` a tagged union (`union(CustomKind)`).
 - **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `text` / `focus` with `action_not_supported` unless the node's `ActionFlags` advertises that capability.
 - **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.
-- **Calling `replayStable()` / `replayPatched()` unconditionally:** Always gate on `renderer.retainedFrameValid()`, especially after `invalidateGlState()`, resizes, or texture uploads.
+- **Calling `replayStable()` / `replayPatched()` unconditionally:** Always gate on `renderer.retainedFrameValid()`, especially before the first `render()`, after `resize()` / `invalidateRetained()` / `setMainFbo()`, or after texture uploads/evictions.
 - **Calling `glGetError()` inside steady-state frame loops:** Keep `glGetError()` restricted to init/debug paths.

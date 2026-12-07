@@ -381,8 +381,15 @@ pub const Renderer = struct {
     text_draws: usize = 0,
     image_draws: usize = 0,
     pass_draws: usize = 0,
+    has_retained_frame: bool = false,
     has_dynamic_viewport: bool = false,
     has_dynamic_pass: bool = false,
+    /// True when the retained frame may depend on `textures` (built-in images or a `draw`-bearing
+    /// `CustomPass`). Emit-only `CustomPass`es that never call `queueImage` / `queuePassInstance`
+    /// and `AppCustomDraw` callbacks (which rerun on every replay) do not set this flag.
+    has_texture_deps: bool = false,
+    /// `params.transparent_clear` from the last `render()`, preserved by `replayStable` / `replayPatched`.
+    last_transparent_clear: bool = false,
 
     /// True while `render()` walks the Clay command list: the only time `queue*` calls are valid.
     frame_open: bool = false,
@@ -477,7 +484,9 @@ pub const Renderer = struct {
     }
 
     pub fn setMainFbo(self: *Renderer, fbo: gl.GLuint) void {
+        if (self.main_fbo == fbo) return;
         self.main_fbo = fbo;
+        self.invalidateRetained();
     }
 
     pub fn deinit(self: *Renderer) void {
@@ -622,8 +631,11 @@ pub const Renderer = struct {
         self.text_batch_start = 0;
         self.rect_batch_start = 0;
         self.pending_clip = null;
+        self.has_retained_frame = true;
         self.has_dynamic_viewport = false;
         self.has_dynamic_pass = false;
+        self.has_texture_deps = false;
+        self.last_transparent_clear = params.transparent_clear;
         self.emit_ran = false;
         self.frame_time_secs = params.time_secs;
         self.frame_dt_secs = params.dt_secs;
@@ -704,12 +716,42 @@ pub const Renderer = struct {
         self.setScissor(false);
     }
 
-    /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
-    /// `CustomPass.emit` does not rerun; `CustomPass.draw` reruns with the same `PassRun` and
-    /// `frame.replay == true`. Check `retainedFrameValid()` first: if textures changed since the
-    /// frame was built, its image draws are skipped rather than sampling a stale GL texture name.
+    /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload, preserving
+    /// `transparent_clear` from the last `render()` (so `clear_color` is ignored when the last
+    /// `render()` used `transparent_clear = true`). `CustomPass.emit` does not rerun;
+    /// `CustomPass.draw` reruns with the same `PassRun` and `frame.replay == true`. Check
+    /// `retainedFrameValid()` first: calls before the first `render()` or after
+    /// `invalidateRetained()` / `resize()` / `setMainFbo()` are ignored, and if textures changed
+    /// since the frame was built, built-in image draws are skipped rather than sampling a stale GL
+    /// texture name (consumer `CustomPass.draw` callbacks still run if the gate is bypassed).
     pub fn replayStable(self: *Renderer, clear_color: [4]f32) void {
         self.replay("replayStable", clear_color, false);
+    }
+
+    /// Marks the retained frame invalid so `retainedFrameValid()` returns `false` until the next
+    /// `render()`. Safe to call without a current GL context (zero allocations, zero GL calls) and
+    /// safe to call from inside `render()` callbacks (e.g. `CustomPass.emit` / `draw`) to mark the
+    /// current frame non-replayable.
+    pub fn invalidateRetained(self: *Renderer) void {
+        self.has_retained_frame = false;
+        self.dirty_rect_count = 0;
+    }
+
+    /// Updates framebuffer and logical canvas dimensions and, when they change, invalidates the
+    /// retained frame so `retainedFrameValid()` returns `false` until the next `render()`.
+    /// Unchanged dimensions are a no-op so hosts forwarding redundant configure events keep replay.
+    /// Safe to call without a current GL context; the updated virtual resolution uniform is
+    /// uploaded on the next `render()`.
+    pub fn resize(self: *Renderer, fb_w: i32, fb_h: i32, logical_w: f32, logical_h: f32) void {
+        if (self.busy("resize")) return;
+        const new_fb_w = @max(fb_w, 1);
+        const new_fb_h = @max(fb_h, 1);
+        const new_lw = @max(logical_w, 1.0);
+        const new_lh = @max(logical_h, 1.0);
+        if (new_fb_w == self.fb_w and new_fb_h == self.fb_h and
+            new_lw == self.logical_w and new_lh == self.logical_h) return;
+        self.setDimensions(new_fb_w, new_fb_h, new_lw, new_lh);
+        self.invalidateRetained();
     }
 
     /// True when the retained frame contains content that must be rebuilt every frame
@@ -719,13 +761,23 @@ pub const Renderer = struct {
     }
 
     /// True when `replayStable()` / `replayPatched()` would reproduce the last `render()`.
-    /// False when the frame has dynamic content, or when it draws images and the texture cache
-    /// has changed since (any upload, removal, or eviction): call `render()` again instead.
+    /// False before the first `render()`, after `invalidateRetained()`, `resize()` (when dimensions
+    /// change), or `setMainFbo()` (when the FBO changes), while a frame is active, when the frame
+    /// has dynamic content, or when the frame references textures (built-in images or a
+    /// `draw`-bearing `CustomPass`) and `textures` has changed since (any upload, removal, or
+    /// eviction): call `render()` again instead.
     pub fn retainedFrameValid(self: *const Renderer) bool {
-        if (self.in_frame or self.hasDynamicContent()) return false;
-        return !self.imagesStale();
+        if (!self.has_retained_frame or self.in_frame or self.hasDynamicContent()) return false;
+        return !self.texturesStale();
     }
 
+    fn texturesStale(self: *const Renderer) bool {
+        return self.has_texture_deps and self.textures.revision_counter != self.image_revision_snapshot;
+    }
+
+    /// Narrower than `texturesStale()`: `submitFrame` skips only Kiln-owned built-in `.images`
+    /// draws (whose raw GL texture names were recorded in `image_groups`), whereas consumer
+    /// `CustomPass.draw` callbacks still execute if a caller bypasses `retainedFrameValid()`.
     fn imagesStale(self: *const Renderer) bool {
         return self.image_groups.items.len != 0 and self.textures.revision_counter != self.image_revision_snapshot;
     }
@@ -808,6 +860,7 @@ pub const Renderer = struct {
         const b = Bounds.fromLogical(bounds);
         if (self.isClipped(b)) return;
         if (pass.retention == .dynamic) self.has_dynamic_pass = true;
+        self.has_texture_deps = true;
 
         // One pass pointer per batch; text already pending under this instance must draw first.
         if (self.pass_batch_pass) |active| {
@@ -821,9 +874,11 @@ pub const Renderer = struct {
         if (!self.pass_layer.insert(self.allocator, b, self.boundsTileMask(b))) self.flushBatches();
     }
 
-    /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`.
+    /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`,
+    /// or `null` when no retained frame is active (before `render()`, after `invalidateRetained()` /
+    /// `resize()`, or while a frame is being built/replayed).
     pub fn findRectSlot(self: *const Renderer, elem_id: u32) ?usize {
-        if (elem_id == 0) return null;
+        if (!self.has_retained_frame or self.in_frame or elem_id == 0) return null;
         for (self.rect_elem_ids.items, 0..) |id, idx| {
             if (id == elem_id) return idx;
         }
@@ -855,7 +910,13 @@ pub const Renderer = struct {
     }
 
     /// Updates a retained SDF rect's fill color in-place for O(dirty) `replayPatched()` uploads.
+    /// Ignored when no retained frame is active or while a frame is being built/replayed.
     pub fn patchRectColor(self: *Renderer, slot: usize, fill_top: [4]u8, fill_bottom: [4]u8) void {
+        if (self.busy("patchRectColor")) return;
+        if (!self.has_retained_frame) {
+            misuse("patchRectColor() ignored: no valid retained frame; call render() first");
+            return;
+        }
         if (slot >= self.rect_instances.items.len) return;
         const inst = &self.rect_instances.items[slot];
         if (std.mem.eql(u8, &inst.color_top, &fill_top) and std.mem.eql(u8, &inst.color_bottom, &fill_bottom)) return;
@@ -865,7 +926,13 @@ pub const Renderer = struct {
     }
 
     /// Updates a retained SDF rect's progress/meter fill fraction and accent color in-place.
+    /// Ignored when no retained frame is active or while a frame is being built/replayed.
     pub fn patchRectFillFraction(self: *Renderer, slot: usize, fill_frac: f32, accent: [4]u8) void {
+        if (self.busy("patchRectFillFraction")) return;
+        if (!self.has_retained_frame) {
+            misuse("patchRectFillFraction() ignored: no valid retained frame; call render() first");
+            return;
+        }
         if (slot >= self.rect_instances.items.len) return;
         const inst = &self.rect_instances.items[slot];
         inst.params[1] = fill_frac;
@@ -874,13 +941,18 @@ pub const Renderer = struct {
     }
 
     /// Uploads only dirty patched `SdfInstance` ranges via `glBufferSubData` and replays the
-    /// retained GPU draw list without running Clay layout or rebuilding/orphaning the frame VBO.
+    /// retained GPU draw list without running Clay layout or rebuilding/orphaning the frame VBO,
+    /// preserving `transparent_clear` from the last `render()`.
     pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
         self.replay("replayPatched", clear_color, true);
     }
 
     fn replay(self: *Renderer, comptime what: []const u8, clear_color: [4]f32, comptime patch: bool) void {
         if (self.busy(what)) return;
+        if (!self.has_retained_frame) {
+            misuse(what ++ "() ignored: no valid retained frame; call render() first");
+            return;
+        }
         self.in_frame = true;
         defer self.in_frame = false;
         // Texture uploads between frames rebind unit 0 behind the binding cache.
@@ -895,7 +967,7 @@ pub const Renderer = struct {
             }
             self.dirty_rect_count = 0;
         }
-        self.clear(clear_color, false);
+        self.clear(clear_color, self.last_transparent_clear);
         self.setBlend(true);
         self.submitFrame(false);
         self.setScissor(false);
@@ -1072,6 +1144,7 @@ pub const Renderer = struct {
 
     noinline fn emitPass(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, ref: custom.CustomPassRef) void {
         if (ref.pass.retention == .dynamic) self.has_dynamic_pass = true;
+        if (ref.pass.draw != null) self.has_texture_deps = true;
         const frame = self.passFrame(self.pending_clip, false);
         ref.pass.emit(ref.pass.ctx, self, boxRect(bb), elem_id, ref.data, &frame);
         self.emit_ran = true;
@@ -1204,6 +1277,7 @@ pub const Renderer = struct {
         if (box.w <= 0.0 or box.h <= 0.0 or tint[3] == 0) return;
         const bounds = Bounds.fromLogical(box);
         if (self.isClipped(bounds)) return;
+        self.has_texture_deps = true;
         // Resolving by key every frame keeps the entry's LRU stamp fresh and never trusts a raw
         // GL name across frames.
         const tex = self.textures.lookup(image.key) orelse return;

@@ -233,6 +233,8 @@ pub const HeadlessDriver = struct {
         self.dpr = safe_dpr;
         const lw = @as(f32, @floatFromInt(self.egl.width)) / self.dpr;
         const lh = @as(f32, @floatFromInt(self.egl.height)) / self.dpr;
+        self.renderer.resize(self.egl.width, self.egl.height, lw, lh);
+        self.renderer.invalidateRetained();
         self.layout_ctx.setDimensions(lw, lh);
         self.session.pacer.invalidate();
     }
