@@ -72,6 +72,21 @@ pub fn build(b: *std.Build) void {
     const kiln_mod = createKilnModule(b, "kiln", kiln_core_mod, target, optimize, requested_android_api, true);
 
     // -------------------------------------------------------------------------
+    // 1b. Opt-in `kiln-agent` module (Unix-domain socket attachment + stdio MCP)
+    //     Zero bytes and zero syscalls unless explicitly imported by a consumer.
+    // -------------------------------------------------------------------------
+    _ = b.addModule("kiln-agent", .{
+        .root_source_file = b.path("src/agent.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "kiln", .module = kiln_mod },
+            .{ .name = "kiln-core", .module = kiln_core_mod },
+        },
+    });
+
+    // -------------------------------------------------------------------------
     // 2. Host build-time font baker: `kiln-bake-atlas`
     // -------------------------------------------------------------------------
     const kiln_host_mod = createKilnModule(b, null, kiln_core_mod, b.graph.host, .fast, requested_android_api, false);
@@ -168,10 +183,27 @@ pub fn build(b: *std.Build) void {
     atlas_tests.root_module.linkSystemLibrary("m", .{});
     const run_atlas_tests = b.addRunArtifact(atlas_tests);
 
-    const test_step = b.step("test", "Run Kiln unit tests and KLA1 baked-atlas round-trip tests");
+    const agent_tests = b.addTest(.{
+        .name = "kiln-agent-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/agent.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = atlas_kiln_mod },
+                .{ .name = "kiln-core", .module = kiln_core_mod },
+            },
+        }),
+    });
+    agent_tests.root_module.linkSystemLibrary("m", .{});
+    const run_agent_tests = b.addRunArtifact(agent_tests);
+
+    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, and companion module tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_atlas_tests.step);
+    test_step.dependOn(&run_agent_tests.step);
 
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)

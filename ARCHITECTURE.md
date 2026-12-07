@@ -8,7 +8,7 @@ Reference for Kiln's package structure, module split, layout and renderer contra
 
 ```text
 kiln/
-├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
+├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-agent`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
 ├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.17.1)
 ├── LICENSE
 ├── README.md
@@ -27,6 +27,7 @@ kiln/
 ├── src/
 │   ├── root.zig                     # Native `kiln` module entrypoint (re-exports `kiln-core`)
 │   ├── core.zig                     # Freestanding `kiln-core` module entrypoint (libc/thread/OS-free)
+│   ├── agent.zig                    # Opt-in `kiln-agent` module entrypoint (Unix-socket attachment + stdio MCP)
 │   ├── motion.zig                   # Spring, SmoothFloat, SmoothRgb, Fade, Tween, Rgb
 │   ├── loop.zig                     # FramePacer, FrameStatus, FrameTelemetry (4 Hz idle pacing)
 │   ├── pool.zig                     # Shared persistent futex worker pool (PNG, readback, EAC-R11, LZ4)
@@ -56,14 +57,17 @@ kiln/
 │   ├── host/
 │   │   ├── host.zig                 # Backend-agnostic WindowConfig, Key, KeyShortcut, Modifiers, InputSource, CursorShape, Event
 │   │   └── sdl3.zig                 # Thin SDL3 desktop host (Wayland/X11 GLES, macOS Cocoa GL 4.1, text input, clipboard, cursors, file drop)
-│   └── headless/
-│       ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
-│       ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
-│       ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
-│       ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
-│       ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
-│       ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
-│       └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   ├── headless/
+│   │   ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
+│   │   ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
+│   │   ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
+│   │   ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
+│   │   ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
+│   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
+│   │   └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   └── agent/
+│       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`) & client/discovery
+│       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
@@ -79,13 +83,14 @@ kiln/
 
 ## 2. Core vs. Native Split (`kiln-core` / `kiln`)
 
-Kiln exports two Zig modules from `build.zig`:
+Kiln exports separate Zig modules from `build.zig` so consumers pay zero bytes and zero syscalls for layers they do not import:
 
 - **`kiln-core` (`src/core.zig`):** Pure Zig with zero libc, OS, or thread dependencies. Leaves `.target`, `.optimize`, and `.link_libc` unset so it inherits its importer's configuration. Verified with zero host imports on `wasm32-freestanding` (both `mvp` and `generic+simd128`) by `zig build smoke-core`.
   - Exports: `json.cursor`, `json.scan`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, and `text.eac_r11` (`src/text/eac_r11_codec.zig`).
 - **`kiln` (`src/root.zig`):** Full native engine linking libc and Clay's C implementation. Re-exports `kiln-core` as `kiln.core` and mirrors every freestanding namespace with identical types (`kiln.motion == kiln.core.motion`, `kiln.json == kiln.core.json`, `kiln.loop == kiln.core.loop`, `kiln.layout.format == kiln.core.layout.format`, `kiln.headless.clock == kiln.core.headless.clock`, `kiln.text.lz4 == kiln.core.text.lz4`).
   - `kiln.text.eac_r11` is a comptime-verified strict superset of `kiln.core.text.eac_r11` that adds thread-pool parallel `encodeImage` and `compressStream`.
-  - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,driver}`, and `kiln.pool`.
+  - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,session,cpu_driver,driver}`, and `kiln.pool`.
+- **`kiln-agent` (`src/agent.zig`, opt-in):** Live desktop/host agent attachment over per-user `0o700`/`0o600` Unix-domain sockets (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`, stale-PID cleanup) plus an embeddable stdio JSON-RPC 2.0 MCP server (`McpServer`) exposing built-in `kiln_*` tools and consumer-registered `CustomTool` handlers. Never imported by `kiln` or `kiln-core`.
 
 ---
 
