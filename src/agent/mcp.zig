@@ -57,7 +57,7 @@ pub const Transport = union(enum) {
 
 pub const ServerConfig = struct {
     server_name: []const u8 = "kiln-mcp",
-    server_version: []const u8 = "1.0.0",
+    server_version: []const u8 = "1.1.0",
     /// Optional top-level MCP `initialize` `result.instructions` guidance string.
     /// Omitted from the `initialize` response when `null`.
     instructions: ?[]const u8 = null,
