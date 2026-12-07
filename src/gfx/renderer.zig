@@ -1523,7 +1523,7 @@ pub const Renderer = struct {
 
     fn setActiveUnit(self: *Renderer, unit: usize) void {
         if (self.active_unit == unit) return;
-        gl.glActiveTexture(@intCast(gl.GL_TEXTURE0 + unit));
+        gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
         self.active_unit = unit;
     }
 

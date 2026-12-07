@@ -4,6 +4,7 @@
 const std = @import("std");
 const gl = @import("../gfx/gl.zig").c;
 const pool = @import("../pool.zig");
+const tmp_name = @import("../tmp_name.zig");
 
 fn readFramebufferRaw(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {
     if (width <= 0 or height <= 0) return error.InvalidSize;
@@ -819,8 +820,6 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
     }
 }
 
-var g_tmp_seq: std.atomic.Value(u32) = .init(0);
-
 /// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.
 /// Walks every parent component one segment at a time with `follow_symlinks = false` (`O_NOFOLLOW`),
 /// then writes an exclusively created sibling temp file (`O_CREAT | O_EXCL`) and atomically renames it.
@@ -853,20 +852,21 @@ pub fn writeBytesAtomicInDir(base_dir: std.Io.Dir, rel_path: []const u8, bytes: 
         }
     }
 
-    var tmp_buf: [40]u8 = undefined;
-    const tid: u64 = @intCast(std.Thread.getCurrentId());
-    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Clock.real.now(io).nanoseconds)));
-    var tmp_name: []const u8 = undefined;
+    var tmp_buf: [64]u8 = undefined;
+    var tmp_file_name: []const u8 = undefined;
     const file = for (0..16) |_| {
-        tmp_name = std.fmt.bufPrint(&tmp_buf, ".kiln.{x:0>16}.{x:0>8}.tmp", .{ ns ^ tid, g_tmp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
-        break cur_dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| if (err == error.PathAlreadyExists) continue else return err;
+        const sfx = tmp_name.next();
+        tmp_file_name = std.fmt.bufPrint(&tmp_buf, ".kiln.{x:0>8}.{x:0>8}.{x:0>16}.tmp", .{
+            @as(u32, @truncate(sfx.pid)), sfx.seq, sfx.ns,
+        }) catch return error.UnsafeOutputPath;
+        break cur_dir.createFile(io, tmp_file_name, .{ .exclusive = true }) catch |err| if (err == error.PathAlreadyExists) continue else return err;
     } else return error.PathAlreadyExists;
-    errdefer cur_dir.deleteFile(io, tmp_name) catch {};
+    errdefer cur_dir.deleteFile(io, tmp_file_name) catch {};
     {
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);
     }
-    try cur_dir.rename(tmp_name, cur_dir, basename, io);
+    try cur_dir.rename(tmp_file_name, cur_dir, basename, io);
 }
 
 fn captureFramebufferPngBytes(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, height: i32) ![]u8 {

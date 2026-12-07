@@ -67,6 +67,7 @@ test {
     _ = headless.driver;
     _ = host.sdl3;
     _ = pool;
+    _ = @import("tmp_name.zig");
 }
 
 test "kiln re-exports kiln-core declarations with identical types" {

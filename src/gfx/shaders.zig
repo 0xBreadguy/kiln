@@ -3,6 +3,7 @@
 const std = @import("std");
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
+const tmp_name = @import("../tmp_name.zig");
 
 pub const QUAD_VERT_SRC =
     \\#version 300 es
@@ -516,20 +517,18 @@ pub const ProgramCache = struct {
         const dir = cacheDir();
         if (dir.len == 0 or !caps.has_program_binary) return self;
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return self,
-        };
+        var dir_z_buf: [512]u8 = undefined;
+        const dir_z = std.mem.printSentinel(&dir_z_buf, "{s}", .{dir}, 0) catch return self;
+        const rc = std.c.mkdir(dir_z.ptr, 0o755);
+        if (rc != 0 and std.c.errno(rc) != .EXIST) return self;
 
-        var w: std.Io.Writer = .fixed(&self.driver_sig_buf);
-        w.print("{s}|{s}|{s}|{s}", .{
+        const sig = std.fmt.bufPrint(&self.driver_sig_buf, "{s}|{s}|{s}|{s}", .{
             gl_mod.getString(gl.GL_VENDOR),
             gl_mod.getString(gl.GL_RENDERER),
             gl_mod.getString(gl.GL_VERSION),
             gl_mod.getString(gl.GL_SHADING_LANGUAGE_VERSION),
-        }) catch {};
-        self.driver_sig_len = w.end;
+        }) catch return self;
+        self.driver_sig_len = sig.len;
         self.dir = dir;
         self.enabled = self.driver_sig_len > 0;
         return self;
@@ -586,12 +585,31 @@ pub const ProgramCache = struct {
     fn tryLoadBinary(self: *ProgramCache, path: []const u8) ?gl.GLuint {
         if (comptime gl_mod.is_macos) return null;
         if (comptime !@hasDecl(gl, "glProgramBinary")) return null;
-        if (!std.Io.Dir.path.isAbsolute(path)) return null;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES)) catch return null;
-        defer self.allocator.free(raw);
+        if (path.len == 0 or path[0] != '/') return null;
 
-        const decoded = decodeCachedBinary(raw) orelse return null;
+        var path_z_buf: [640]u8 = undefined;
+        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return null;
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+
+        const max_bytes = CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES;
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(self.allocator);
+        var chunk: [16384]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fd, &chunk, chunk.len);
+            if (n == 0) break;
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                return null;
+            }
+            const got: usize = @intCast(n);
+            if (raw.items.len + got > max_bytes) return null;
+            raw.appendSlice(self.allocator, chunk[0..got]) catch return null;
+        }
+
+        const decoded = decodeCachedBinary(raw.items) orelse return null;
         const prog = gl.glCreateProgram();
         if (prog == 0) return null;
         gl.glProgramBinary(prog, decoded.format, decoded.bytes.ptr, @intCast(decoded.bytes.len));
@@ -622,20 +640,36 @@ pub const ProgramCache = struct {
         const encoded = encodeCachedBinary(self.allocator, bin_fmt, bin_buf[0..@intCast(actual_len)]) catch return;
         defer self.allocator.free(encoded);
 
-        const io = std.Io.Threaded.global_single_threaded.io();
+        // TLS-free: `std.Io.Threaded` and `std.Thread.getCurrentId()` pull native ELF TLS on Android < 29.
         var tmp_buf: [640]u8 = undefined;
-        const tid = std.Thread.getCurrentId();
-        const ns = std.Io.Clock.awake.now(io).nanoseconds;
-        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.tmp", .{ path, tid, ns }) catch return;
-        const tmp_file = std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true }) catch return;
-        const wrote = tmp_file.writeStreamingAll(io, encoded);
-        tmp_file.close(io);
-        if (wrote) |_| {
-            std.Io.Dir.renameAbsolute(tmp_path, path, io) catch {
-                std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-            };
-        } else |_| {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+        var path_z_buf: [640]u8 = undefined;
+        const sfx = tmp_name.next();
+        const tmp_path_z = std.mem.printSentinel(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ path, sfx.pid, sfx.seq, sfx.ns }, 0) catch return;
+        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return;
+        const fd = std.c.open(tmp_path_z.ptr, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+        }, @as(c_uint, 0o644));
+        if (fd < 0) return;
+
+        var off: usize = 0;
+        while (off < encoded.len) {
+            const n = std.c.write(fd, encoded[off..].ptr, encoded.len - off);
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            off += @intCast(n);
+        }
+        const close_rc = std.c.close(fd);
+        if (off == encoded.len and close_rc == 0) {
+            if (std.c.rename(tmp_path_z.ptr, path_z.ptr) != 0) _ = std.c.unlink(tmp_path_z.ptr);
+        } else {
+            _ = std.c.unlink(tmp_path_z.ptr);
         }
     }
 };

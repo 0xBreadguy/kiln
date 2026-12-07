@@ -13,6 +13,7 @@ const lz4 = @import("kiln-core").text.lz4;
 const eac_r11 = @import("eac_r11.zig"); // native superset of kiln-core codec
 const gl_mod = @import("../gfx/gl.zig");
 const clay = @import("../layout/clay.zig").c;
+const tmp_name = @import("../tmp_name.zig");
 
 pub const DEFAULT_ATLAS_W: usize = 2048;
 pub const MAX_ATLAS_DIM: usize = 4096;
@@ -329,28 +330,44 @@ pub fn inflateAtlasBitmap(allocator: std.mem.Allocator, parsed: ParsedAtlas) ![]
     return bitmap;
 }
 
-// Optional background preload (before EGL context exists)
+// Optional background preload (before EGL context exists), kept TLS-free for Android API < 29.
 const bitmap_allocator = std.heap.page_allocator;
-var preload_mutex: std.Io.Mutex = .init;
+var preload_lock: std.atomic.Value(bool) = .init(false);
 var preloaded: ?struct { blob_ptr: usize, blob_len: usize, eac: []u8 } = null;
 
+inline fn lockPreload() void {
+    while (preload_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+}
+
+inline fn unlockPreload() void {
+    preload_lock.store(false, .release);
+}
+
 pub fn preloadAtlas(blob: []const u8) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    preload_mutex.lockUncancelable(io);
-    defer preload_mutex.unlock(io);
-    if (preloaded != null) return;
+    lockPreload();
+    const already = preloaded != null;
+    unlockPreload();
+    if (already) return;
+
     const parsed = try parseAtlasBlob(blob);
+    const eac = try inflateAtlasEac(bitmap_allocator, parsed);
+
+    lockPreload();
+    defer unlockPreload();
+    if (preloaded != null) {
+        bitmap_allocator.free(eac);
+        return;
+    }
     preloaded = .{
         .blob_ptr = @intFromPtr(blob.ptr),
         .blob_len = blob.len,
-        .eac = try inflateAtlasEac(bitmap_allocator, parsed),
+        .eac = eac,
     };
 }
 
 fn takePreloaded(blob: []const u8) ?[]u8 {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    preload_mutex.lockUncancelable(io);
-    defer preload_mutex.unlock(io);
+    lockPreload();
+    defer unlockPreload();
     const ready = preloaded orelse return null;
     if (ready.blob_ptr != @intFromPtr(blob.ptr) or ready.blob_len != blob.len) return null;
     preloaded = null;
@@ -464,15 +481,14 @@ pub const TextAtlas = struct {
     pub fn uploadGl(self: *TextAtlas, use_r11_eac: bool) !void {
         if (comptime builtin.is_test) return;
         const gl = gl_mod.c;
-        const io = std.Io.Threaded.global_single_threaded.io();
 
-        const t_inflate = std.Io.Clock.awake.now(io);
+        const t_inflate = tmp_name.monotonicNs();
         const parsed = try parseAtlasBlob(self.source_blob);
         const eac_bytes = takePreloaded(self.source_blob) orelse try inflateAtlasEac(bitmap_allocator, parsed);
         defer bitmap_allocator.free(eac_bytes);
-        self.inflate_ns = @intCast(@max(@as(i96, 0), t_inflate.untilNow(io, .awake).nanoseconds));
+        self.inflate_ns = tmp_name.monotonicNs() -| t_inflate;
 
-        const t_upload = std.Io.Clock.awake.now(io);
+        const t_upload = tmp_name.monotonicNs();
         gl.glGenTextures(1, &self.tex_id);
         errdefer {
             gl.glDeleteTextures(1, &self.tex_id);
@@ -508,7 +524,7 @@ pub const TextAtlas = struct {
             gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
             self.uploaded_compressed = false;
         }
-        self.upload_ns = @intCast(@max(@as(i96, 0), t_upload.untilNow(io, .awake).nanoseconds));
+        self.upload_ns = tmp_name.monotonicNs() -| t_upload;
     }
 
     pub fn deinitEx(self: *TextAtlas, gl_valid: bool) void {

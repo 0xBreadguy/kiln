@@ -14,7 +14,7 @@
 
 Kiln is a standalone **Zig 0.17.1 + Clay v0.14 + instanced GLES3/OpenGL UI micro-engine** engineered for both tiny binaries and bare-metal speed.
 
-It's built for apps that want sub-millisecond UI frames, single-digit draw calls, small binaries (~0.94 MB stripped with embedded fonts; 78 KiB for freestanding `kiln-core` wasm), and deterministic headless verification — without pulling in Chromium, Flutter, or a heavy runtime.
+It's built for apps that want sub-millisecond UI frames, single-digit draw calls, small binaries (~0.95 MB stripped with embedded fonts; 78 KiB for freestanding `kiln-core` wasm), and deterministic headless verification — without pulling in Chromium, Flutter, or a heavy runtime.
 
 ## Performance
 
@@ -31,7 +31,7 @@ Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build
 | 4K PNG encode (pure-Zig SIMD + parallel / 10% damage stream) | **2.36 ms** (3.52 GPix/s) / **0.51 ms** (**16.16 GPix/s**, 806 KiB) | `BIT_EXACT` |
 | `KLA1` font atlas bake (`2048×432`, 3 fonts / 13 faces) | **4.21 ms** EAC-R11 + **0.22 ms** LZ4 (291 KiB) | `rmse=0.503`, `zero_leaks=0` |
 
-**Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GL renderer, headless CGL/EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **937 KB** (**915 KiB**) in `ReleaseFast` on macOS `arm64`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **78 KiB** (`simd128`) / **103 KiB** (`mvp`).
+**Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GL renderer, headless CGL/EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **954 KB** (**932 KiB**) in `ReleaseFast` on macOS `arm64`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **78 KiB** (`simd128`) / **103 KiB** (`mvp`).
 
 See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-performance-guidelines--design-trade-offs) for practical tips on staying on Kiln's fast paths (`replayPatched`, `.keyed` viewports, `CustomPass`, font subsetting) and its intentional design trade-offs.
 
@@ -137,7 +137,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 wasm.root_module.addImport("kiln-core", kiln_dep.module("kiln-core"));
 ```
 
-**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig emits Zig-side `threadlocal` globals (including `std` Debug `Mutex`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`.
+**Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
 

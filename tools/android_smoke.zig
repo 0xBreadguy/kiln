@@ -1,6 +1,7 @@
 //! `zig build smoke-android`: PIC static library that an Android NDK clang driver links into a
 //! shared object (`-shared -Wl,-z,defs`). Exercises the Zig <-> C Clay measure-text trampoline,
-//! Clay's emulated-TLS `Clay__currentContext`, and `kiln.motion.Spring` float math.
+//! Clay's emulated-TLS `Clay__currentContext`, and `kiln.motion.Spring` float math. The exported
+//! `kiln_android_smoke_render` keeps the GPU renderer path in the archive for CI's TLS gate.
 //!
 //! `kiln_android_smoke_probe()` returns `ALL_OK` (0x7) when every check passes.
 const std = @import("std");
@@ -77,4 +78,29 @@ pub export fn kiln_android_smoke_probe() u32 {
     spring.advance(4.0, false);
     if (spring.isSettled() and @abs(spring.value - 1.0) < 0.01) mask |= 1 << 2;
     return mask;
+}
+
+/// Link-reachability probe for the GPU path real Android apps ship: renderer init (including
+/// the `glProgramBinary` disk cache), KLA1 atlas load, and a frame render. Never called by the
+/// smoke test; exporting it pulls that code into the archive so CI's TLS gate inspects it.
+/// Requires a current GLES 3 context. Returns 1 on success, 0 on failure.
+pub export fn kiln_android_smoke_render(atlas_ptr: ?[*]const u8, atlas_len: usize, fb_w: i32, fb_h: i32) u32 {
+    const a = std.heap.c_allocator;
+    const blob: ?[]const u8 = if (atlas_ptr) |p| p[0..atlas_len] else null;
+    const w: f32 = @floatFromInt(@max(fb_w, 1));
+    const h: f32 = @floatFromInt(@max(fb_h, 1));
+    const r = kiln.gfx.renderer.Renderer.init(a, .{
+        .fb_width = fb_w,
+        .fb_height = fb_h,
+        .logical_width = w,
+        .logical_height = h,
+    }, blob) catch return 0;
+    defer r.deinit();
+    r.render(.{ .length = 0, .capacity = 0, .internalArray = null }, .{
+        .logical_w = w,
+        .logical_h = h,
+        .fb_w = fb_w,
+        .fb_h = fb_h,
+    });
+    return 1;
 }
