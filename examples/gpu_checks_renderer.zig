@@ -476,9 +476,12 @@ fn checkCards(env: CheckEnv) !void {
         if (brightest < 200) return fail("card {d} label missing over the pass quad (max red {d})", .{ i, brightest });
     }
 
-    // A consumer texture upload between frames rebinds unit 0 behind the renderer's cache;
-    // replay must still sample the text atlas, rerun draw (not emit), and match render() exactly.
+    // A consumer texture upload between frames rebinds unit 0 behind the renderer's cache and
+    // invalidates retained replay for CustomPass frames; an explicit replay still restores unit 0
+    // for the text atlas, reruns draw (not emit), and matches render() when the pass does not
+    // sample TextureCache.
     try uploadSolid(r, "chk/clobber", .{ 255, 0, 255, 255 });
+    if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after texture upload on CustomPass frame", .{});
     r.replayStable(CLEAR);
     try expectNoGlError("card replayStable");
     if (qp.emit_calls != CARD_COUNT) return fail("replayStable() reran emit", .{});
@@ -706,6 +709,317 @@ fn checkReplayAfterUpload(env: CheckEnv) !void {
 }
 
 // -----------------------------------------------------------------------------
+// Retained replay contract: initial state, invalidateRetained, resize, setMainFbo,
+// CustomPass (draw vs emit-only), missing-key images, and transparent_clear preservation
+// -----------------------------------------------------------------------------
+const EmitOnlyPass = struct {
+    pass: pass_mod.CustomPass = undefined,
+    emits: usize = 0,
+    invalidate_in_emit: bool = false,
+
+    fn init(self: *EmitOnlyPass) void {
+        self.* = .{};
+        self.pass = .{ .ctx = self, .emit = emit };
+    }
+
+    fn emit(raw: *anyopaque, r: *Renderer, box: LogicalRect, elem_id: u32, _: ?*const anyopaque, _: *const pass_mod.PassFrame) void {
+        const self: *EmitOnlyPass = @ptrCast(@alignCast(raw));
+        self.emits += 1;
+        const fill = [4]f32{ 0.2, 0.3, 0.4, 1.0 };
+        r.queueSdfRect(box, elem_id, .{ .fill_top = fill, .fill_bottom = fill });
+        if (self.invalidate_in_emit) {
+            self.invalidate_in_emit = false;
+            r.invalidateRetained();
+        }
+    }
+};
+
+fn buildOverlayScene(layout: *cl.LayoutContext, badge_col: [4]f32) clay.Clay_RenderCommandArray {
+    layout.beginLayout();
+    cl.openElement(.{
+        .id = cl.id("overlay-root"),
+        .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(40) },
+    });
+    cl.openElement(.{
+        .id = cl.id("overlay-badge"),
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(60) } },
+        .custom = .{ .customData = layout.allocCustom(custom.CustomElement.sdfRect(.{
+            .fill_top = badge_col,
+            .fill_bottom = badge_col,
+        })) },
+    });
+    cl.closeElement();
+    cl.closeElement();
+    return layout.endLayout();
+}
+
+fn fillSentinel(fbo: gl.GLuint, rgba: [4]u8) void {
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+    gl.glDisable(gl.GL_SCISSOR_TEST);
+    gl.glClearColor(
+        @as(f32, @floatFromInt(rgba[0])) / 255.0,
+        @as(f32, @floatFromInt(rgba[1])) / 255.0,
+        @as(f32, @floatFromInt(rgba[2])) / 255.0,
+        @as(f32, @floatFromInt(rgba[3])) / 255.0,
+    );
+    gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+}
+
+fn checkRetainedContractAndTransparentClear(env: CheckEnv) !void {
+    const r = env.r;
+    const layout = env.layout;
+    const sentinel = [4]u8{ 204, 51, 153, 255 };
+    const clear_bg = LogicalRect{ .x = 240, .y = 180, .w = 160, .h = 120 };
+    const badge_box = LogicalRect{ .x = 40, .y = 40, .w = 120, .h = 60 };
+
+    // 1. Fresh renderer before the first render() must not report a valid retained frame, and
+    //    replayStable / replayPatched must be true no-ops (leaving sentinel FBO pixels untouched).
+    if (r.retainedFrameValid()) return fail("fresh renderer before first render() reported retainedFrameValid() == true", .{});
+    fillSentinel(env.fbo, sentinel);
+    r.replayStable(CLEAR);
+    r.replayPatched(CLEAR);
+    try expectNoGlError("replay before first render");
+    if (r.draws != 0) return fail("replay before first render issued {d} draws, want 0", .{r.draws});
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "sentinel untouched before first render", clear_bg, 0, sentinel, 0);
+    }
+
+    // 2. Static frame -> invalidateRetained() -> resize() -> setMainFbo() lifecycle.
+    const badge_blue = [4]f32{ 40.0 / 255.0, 120.0 / 255.0, 220.0 / 255.0, 1.0 };
+    const badge_blue_u8 = [4]u8{ 40, 120, 220, 255 };
+    const badge_amber_u8 = [4]u8{ 230, 160, 30, 255 };
+    const badge_green_u8 = [4]u8{ 30, 200, 110, 255 };
+
+    r.render(buildOverlayScene(layout, badge_blue), PARAMS);
+    if (!r.retainedFrameValid()) return fail("static overlay frame reported retainedFrameValid() == false", .{});
+    const badge_id = cl.id("overlay-badge").id;
+    const initial_slot = r.findRectSlot(badge_id) orelse return fail("findRectSlot() missed overlay-badge after render()", .{});
+    const draws_before_invalidate = r.draws;
+
+    r.invalidateRetained();
+    if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after invalidateRetained()", .{});
+    if (r.findRectSlot(badge_id) != null) return fail("findRectSlot() returned slot after invalidateRetained()", .{});
+    // Patching and replaying after invalidateRetained() must be ignored (sentinel untouched, draws unchanged).
+    fillSentinel(env.fbo, sentinel);
+    r.patchRectColor(initial_slot, badge_amber_u8, badge_amber_u8);
+    r.replayStable(CLEAR);
+    r.replayPatched(CLEAR);
+    try expectNoGlError("replay after invalidateRetained");
+    if (r.draws != draws_before_invalidate) return fail("replay after invalidateRetained mutated draws ({d} -> {d})", .{ draws_before_invalidate, r.draws });
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "sentinel untouched after invalidateRetained (bg)", clear_bg, 0, sentinel, 0);
+        try expectRegion(s, "sentinel untouched after invalidateRetained (badge)", badge_box, 0, sentinel, 0);
+    }
+
+    // Same-size resize() and same-FBO setMainFbo() preserve validity; changed values invalidate.
+    r.render(buildOverlayScene(layout, badge_blue), PARAMS);
+    if (!r.retainedFrameValid()) return fail("re-rendered static frame reported retainedFrameValid() == false", .{});
+    r.resize(W, H, W, H);
+    if (!r.retainedFrameValid()) return fail("no-op same-size resize() invalidated retained frame", .{});
+    r.setMainFbo(env.fbo);
+    if (!r.retainedFrameValid()) return fail("no-op same-FBO setMainFbo() invalidated retained frame", .{});
+    r.resize(W + 64, H + 64, @floatFromInt(W + 64), @floatFromInt(H + 64));
+    if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after resize()", .{});
+    if (r.findRectSlot(badge_id) != null) return fail("findRectSlot() returned slot after resize()", .{});
+    r.resize(W, H, W, H);
+    if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after second resize()", .{});
+
+    r.render(buildOverlayScene(layout, badge_blue), PARAMS);
+    if (!r.retainedFrameValid()) return fail("re-rendered static frame before setMainFbo() invalid", .{});
+    r.setMainFbo(env.fbo + 999);
+    if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after setMainFbo() changed FBO", .{});
+    r.setMainFbo(env.fbo);
+
+    // 3. Transparent overlay replay: transparent_clear=true must be preserved on replayStable and
+    //    replayPatched for both alpha=0 clear_color and opaque default clear_color.
+    const transparent_zero_params = kiln.gfx.renderer.RenderFrameParams{
+        .logical_w = W,
+        .logical_h = H,
+        .fb_w = W,
+        .fb_h = H,
+        .clear_color = .{ 0, 0, 0, 0 },
+        .transparent_clear = true,
+        .headless = true,
+    };
+
+    r.render(buildOverlayScene(layout, badge_blue), transparent_zero_params);
+    try expectNoGlError("transparent overlay render (zero clear_color)");
+    if (!r.retainedFrameValid()) return fail("transparent overlay frame reported retainedFrameValid() == false", .{});
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "transparent render bg", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+        try expectRegion(s, "transparent render badge", badge_box, 2, badge_blue_u8, 2);
+    }
+
+    r.replayStable(.{ 0, 0, 0, 0 });
+    try expectNoGlError("transparent replayStable (zero clear_color)");
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "transparent replayStable bg (zero clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+        try expectRegion(s, "transparent replayStable badge", badge_box, 2, badge_blue_u8, 2);
+    }
+
+    // Pass an OPAQUE clear_color to render(transparent_clear=true) and replayStable/replayPatched:
+    // replay must preserve transparent_clear=true (alpha == 0) rather than forcing alpha == 255.
+    const transparent_opaque_col_params = kiln.gfx.renderer.RenderFrameParams{
+        .logical_w = W,
+        .logical_h = H,
+        .fb_w = W,
+        .fb_h = H,
+        .clear_color = CLEAR,
+        .transparent_clear = true,
+        .headless = true,
+    };
+    r.render(buildOverlayScene(layout, badge_blue), transparent_opaque_col_params);
+    r.replayStable(CLEAR);
+    try expectNoGlError("transparent replayStable (opaque clear_color)");
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "transparent replayStable bg (opaque clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+        try expectRegion(s, "transparent replayStable badge (opaque clear)", badge_box, 2, badge_blue_u8, 2);
+    }
+
+    const badge_slot = r.findRectSlot(badge_id) orelse return fail("findRectSlot() missed overlay-badge on transparent frame", .{});
+    r.patchRectColor(badge_slot, badge_amber_u8, badge_amber_u8);
+    r.replayPatched(.{ 0, 0, 0, 0 });
+    try expectNoGlError("transparent replayPatched (zero clear_color)");
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "transparent replayPatched bg (zero clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+        try expectRegion(s, "transparent replayPatched badge (amber)", badge_box, 2, badge_amber_u8, 2);
+    }
+
+    r.patchRectColor(badge_slot, badge_green_u8, badge_green_u8);
+    r.replayPatched(CLEAR);
+    try expectNoGlError("transparent replayPatched (opaque clear_color)");
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "transparent replayPatched bg (opaque clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+        try expectRegion(s, "transparent replayPatched badge (green)", badge_box, 2, badge_green_u8, 2);
+    }
+
+    // Empty frame with transparent_clear=true is retained and preserves alpha==0 on replay.
+    r.render(std.mem.zeroes(clay.Clay_RenderCommandArray), transparent_opaque_col_params);
+    if (!r.retainedFrameValid()) return fail("empty transparent frame reported retainedFrameValid() == false", .{});
+    r.replayStable(CLEAR);
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "empty transparent replay bg", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
+    }
+
+    // Switching back to transparent_clear=false restores opaque clearing on render and replay.
+    r.render(buildOverlayScene(layout, badge_blue), PARAMS);
+    r.replayStable(CLEAR);
+    {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, "opaque replay bg", clear_bg, 0, .{ 10, 9, 8, 255 }, 0);
+    }
+
+    // 4. Retained draw-bearing CustomPass invalidates on TextureCache upload, removal, and LRU
+    //    eviction even when image_groups is empty; emit-only CustomPass without images stays valid.
+    const small_r = try Renderer.initWithAtlas(env.allocator, .{
+        .fb_width = W,
+        .fb_height = H,
+        .logical_width = W,
+        .logical_height = H,
+        .textures = .{ .max_textures = 2 },
+    }, r.text_atlas, r.caps);
+    defer small_r.deinit();
+    small_r.setMainFbo(env.fbo);
+
+    if (small_r.retainedFrameValid()) return fail("small_r before first render() reported retainedFrameValid() == true", .{});
+
+    var qp: QuadPass = undefined;
+    qp.init();
+    defer qp.deinit();
+    const lbl: []const u8 = "P0";
+
+    const renderSinglePass = struct {
+        fn run(ren: *Renderer, l: *cl.LayoutContext, pass_ptr: *const pass_mod.CustomPass, data: ?*const anyopaque) void {
+            l.beginLayout();
+            openRoot("pass-tex-root", 20, 0, null);
+            cl.openElement(.{
+                .id = cl.id("pass-tex-box"),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(80), .height = cl.sizingFixed(80) } },
+                .custom = .{ .customData = l.allocCustom(custom.CustomElement.customPass(pass_ptr, data)) },
+            });
+            cl.closeElement();
+            cl.closeElement();
+            ren.render(l.endLayout(), PARAMS);
+        }
+    }.run;
+
+    // Seed 2 textures before building the CustomPass frame (fills max_textures = 2).
+    try uploadSolid(small_r, "evict/a", .{ 10, 20, 30, 255 });
+    try uploadSolid(small_r, "evict/b", .{ 40, 50, 60, 255 });
+
+    // Instanced .retained CustomPass with zero built-in images.
+    renderSinglePass(small_r, layout, &qp.pass, @ptrCast(&lbl));
+    if (small_r.image_groups.items.len != 0) return fail("expected zero image_groups on CustomPass frame", .{});
+    if (!small_r.retainedFrameValid()) return fail("fresh CustomPass frame reported retainedFrameValid() == false", .{});
+
+    // Eviction (3rd texture with max_textures=2, after nextFrame() inside render()) evicts an
+    // older entry and invalidates retained replay.
+    try uploadSolid(small_r, "evict/c", .{ 70, 80, 90, 255 });
+    if (small_r.textures.texture_count != 2 or
+        (small_r.textures.lookup("evict/a") != null and small_r.textures.lookup("evict/b") != null))
+    {
+        return fail("expected LRU eviction of evict/a or evict/b (texture_count={d})", .{small_r.textures.texture_count});
+    }
+    if (small_r.retainedFrameValid()) return fail("retainedFrameValid() still true on CustomPass frame after TextureCache eviction", .{});
+
+    // Re-render and verify remove() invalidates.
+    renderSinglePass(small_r, layout, &qp.pass, @ptrCast(&lbl));
+    if (!small_r.retainedFrameValid()) return fail("re-rendered CustomPass frame reported retainedFrameValid() == false", .{});
+    small_r.textures.remove("evict/c", true);
+    if (small_r.retainedFrameValid()) return fail("retainedFrameValid() still true on CustomPass frame after TextureCache remove()", .{});
+
+    // Emit-only .retained CustomPass (instance_stride == 0, draw == null, no queueImage) stays
+    // replayable across unrelated texture uploads, avoiding unnecessary rebuilds during streaming.
+    var emit_only: EmitOnlyPass = undefined;
+    emit_only.init();
+    renderSinglePass(small_r, layout, &emit_only.pass, null);
+    if (!small_r.retainedFrameValid()) return fail("emit-only CustomPass frame reported retainedFrameValid() == false", .{});
+    try uploadSolid(small_r, "evict/d", .{ 90, 100, 110, 255 });
+    if (!small_r.retainedFrameValid()) return fail("unrelated upload invalidated emit-only CustomPass with no image/draw deps", .{});
+
+    // Calling invalidateRetained() from inside CustomPass.emit marks the built frame non-replayable.
+    emit_only.invalidate_in_emit = true;
+    renderSinglePass(small_r, layout, &emit_only.pass, null);
+    if (small_r.retainedFrameValid()) return fail("invalidateRetained() inside CustomPass.emit was overwritten by render()", .{});
+
+    // A missing-key Clay IMAGE still marks the frame texture-dependent so uploading that key later
+    // invalidates retained replay and lets the newly loaded image appear.
+    layout.beginLayout();
+    openRoot("missing-img-root", 20, 0, null);
+    cl.openElement(.{
+        .id = cl.id("missing-img"),
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
+        .image = .{ .imageData = layout.allocCustom(custom.Image{ .key = "evict/late" }) },
+    });
+    cl.closeElement();
+    cl.closeElement();
+    small_r.render(layout.endLayout(), PARAMS);
+    if (small_r.image_groups.items.len != 0) return fail("missing-key image populated image_groups", .{});
+    if (!small_r.retainedFrameValid()) return fail("missing-key image frame reported retainedFrameValid() == false", .{});
+    try uploadSolid(small_r, "evict/late", .{ 255, 200, 0, 255 });
+    if (small_r.retainedFrameValid()) return fail("uploading a previously missing image key failed to invalidate retained frame", .{});
+
+    try expectNoGlError("retained contract and transparent clear checks");
+}
+
+// -----------------------------------------------------------------------------
 // glProgramBinary disk cache: cold write (temp file + atomic rename) then warm reload
 // -----------------------------------------------------------------------------
 fn checkProgramBinaryCache(allocator: std.mem.Allocator, caps: kiln.gfx.gl.GlCaps) !void {
@@ -766,9 +1080,10 @@ pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []cons
 
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
     if (builtin.optimize == .debug) {
-        std.debug.print("[kiln-verify:renderer-ext] note: 7 `kiln.gfx.renderer: ... ignored` warnings below are expected (misuse guards under test)\n", .{});
+        std.debug.print("[kiln-verify:renderer-ext] note: 12 `kiln.gfx.renderer: ... ignored` warnings below are expected (misuse guards under test)\n", .{});
     }
     const env = CheckEnv{ .allocator = allocator, .fbo = egl.fbo, .r = r, .layout = layout };
+    try checkRetainedContractAndTransparentClear(env);
     try checkCards(env);
     try checkReplayAfterUpload(env);
     try checkPaintOrder(env);
@@ -778,7 +1093,7 @@ pub fn verifyRendererExtensions(allocator: std.mem.Allocator, atlas_blob: []cons
     try expectNoGlError("renderer extension checks");
 
     std.debug.print(
-        "[kiln-verify:renderer-ext] PASS: 16 textures -> 2 image draws (bit-exact), 40-card CustomPass -> 1 draw, 4-lane paint order, replayStable/replayPatched pixel-identical, stale-texture replay skipped safely, program-binary cache write+reload\n",
+        "[kiln-verify:renderer-ext] PASS: 16 textures -> 2 image draws (bit-exact), 40-card CustomPass -> 1 draw, 4-lane paint order, replayStable/replayPatched pixel-identical + transparent_clear preserved, retainedFrameValid contract (init/invalidateRetained/resize/setMainFbo/CustomPass/missing-image), stale-texture replay skipped safely, program-binary cache write+reload\n",
         .{},
     );
 }
