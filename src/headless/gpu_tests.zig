@@ -639,3 +639,126 @@ test "HeadlessDriver GpuViewport describe() viewport_object inherits modal occlu
 
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "ViewportInput.source propagates .agent through HeadlessDriver/AgentSession and defaults to .user on direct routing (issue #56)" {
+    const SourceProbe = struct {
+        events: [16]kiln.gfx.viewport.ViewportInput = undefined,
+        count: usize = 0,
+        last_prepare_time: f64 = -1.0,
+
+        fn prepare(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_prepare_time = vp.time_secs;
+            return .skip;
+        }
+        fn onInput(raw: *anyopaque, input: kiln.gfx.viewport.ViewportInput) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.count < self.events.len) {
+                self.events[self.count] = input;
+                self.count += 1;
+            }
+            return true;
+        }
+        fn reset(self: *@This()) void {
+            self.count = 0;
+        }
+        fn hooks(self: *@This()) kiln.gfx.viewport.ViewportHooks {
+            return .{ .ctx = self, .prepare = prepare, .on_input = onInput };
+        }
+    };
+    const ProbeApp = struct {
+        vp: SourceProbe = .{},
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *kiln.layout.clay.LayoutContext, sem: *kiln.layout.semantics.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const cl = kiln.layout.clay;
+            const custom = kiln.layout.custom;
+            const vp_id = cl.id("stage.vp");
+            cl.openElement(.{
+                .id = cl.id("root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .backgroundColor = cl.rgba(16, 18, 24, 255),
+            });
+            cl.openElement(.{
+                .id = vp_id,
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .custom = .{ .customData = l.allocCustom(custom.CustomElement.gpuViewport(.{
+                    .id = 1,
+                    .hooks = self.vp.hooks(),
+                    .retention = .dynamic,
+                })) },
+            });
+            sem.annotate(vp_id, .{
+                .id = "stage.vp",
+                .role = .viewport,
+                .label = "Stage",
+                .actions = .{ .click = true, .drag = true },
+            });
+            cl.closeElement();
+            cl.closeElement();
+        }
+    };
+
+    var app = ProbeApp{};
+    var driver = try kiln.headless.driver.HeadlessDriver.init(
+        std.testing.allocator,
+        .{ .width = 200, .height = 200, .dpr = 1.0 },
+        null,
+        .{ .ctx = &app, .update = ProbeApp.update, .layout = ProbeApp.layout },
+    );
+    defer driver.deinit();
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+    driver.stepOne();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Agent `act` drag (including move/down/drag steps/up) and wheel all carry `.agent`.
+    app.vp.reset();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"drag\",\"target\":\"stage.vp\",\"from\":[0.5,0.5],\"dx\":180,\"dy\":0,\"steps\":2}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(usize, 5), app.vp.count); // move + down + 2 drag moves (one clamped out of bounds) + up
+    for (app.vp.events[0..app.vp.count]) |ev| {
+        try std.testing.expectEqual(kiln.host.types.InputSource.agent, ev.source);
+    }
+
+    app.vp.reset();
+    out.clearRetainingCapacity();
+    try driver.handleCommandJson("{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"stage.vp\",\"dy\":-60}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(usize, 1), app.vp.count);
+    try std.testing.expectEqual(kiln.host.types.InputSource.agent, app.vp.events[0].source);
+
+    // 2. Direct `Renderer.routeViewportInput` and `routeViewportInputChecked` default to `.user` (including captured drag).
+    app.vp.reset();
+    try std.testing.expect(driver.renderer.routeViewportInput(.pointer_down, 100, 100, .{ 0, 0 }, 1, 0));
+    try std.testing.expect(driver.renderer.routeViewportInputChecked(driver.layout_ctx, driver.semantics(), .pointer_down, 100, 100, .{ 0, 0 }, 1, 0));
+    try std.testing.expect(driver.renderer.routeViewportInputChecked(driver.layout_ctx, driver.semantics(), .pointer_move, 260, 100, .{ 160, 0 }, 1, 0));
+    try std.testing.expect(driver.renderer.routeViewportInputChecked(driver.layout_ctx, driver.semantics(), .pointer_up, 260, 100, .{ 0, 0 }, 1, 0));
+    try std.testing.expectEqual(@as(usize, 4), app.vp.count);
+    for (app.vp.events[0..app.vp.count]) |ev| {
+        try std.testing.expectEqual(kiln.host.types.InputSource.user, ev.source);
+    }
+
+    // 3. Explicit `.programmatic` source propagates through both unchecked and checked (including captured drag).
+    app.vp.reset();
+    try std.testing.expect(driver.renderer.routeViewportInputWithSource(.wheel, 100, 100, .{ 0, 12 }, 0, 0, .programmatic));
+    try std.testing.expect(driver.renderer.routeViewportInputCheckedWithSource(driver.layout_ctx, driver.semantics(), .pointer_down, 100, 100, .{ 0, 0 }, 1, 0, .programmatic));
+    try std.testing.expect(driver.renderer.routeViewportInputCheckedWithSource(driver.layout_ctx, driver.semantics(), .pointer_move, 280, 100, .{ 180, 0 }, 1, 0, .programmatic));
+    try std.testing.expect(driver.renderer.routeViewportInputCheckedWithSource(driver.layout_ctx, driver.semantics(), .pointer_up, 280, 100, .{ 0, 0 }, 1, 0, .programmatic));
+    try std.testing.expectEqual(@as(usize, 4), app.vp.count);
+    for (app.vp.events[0..app.vp.count]) |ev| {
+        try std.testing.expectEqual(kiln.host.types.InputSource.programmatic, ev.source);
+    }
+
+    // 4. `HeadlessDriver` propagates `AgentSession.timeSecs()` (with `syncClock` offset) into `ViewportContext.time_secs`.
+    driver.session.syncClock(42.5);
+    driver.stepOne();
+    try std.testing.expectApproxEqAbs(@as(f64, 42.5), app.vp.last_prepare_time, 1e-6);
+
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}

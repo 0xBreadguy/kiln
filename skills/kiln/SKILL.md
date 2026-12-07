@@ -81,6 +81,9 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
    - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
 3. **Live interactive apps (`kiln-agent`):**
    - Call `server.pollOnce(&session, backend)` once per frame in your SDL3 event loop — strictly non-blocking (`0o700` per-user dir, `0o600` per-PID `.sock`, automatic stale-PID cleanup).
+   - Prevent `AgentSession.stepOne()` from rewinding your live app's monotonic clock by setting `AppCallbacks.now_secs` (auto-synced before stepping frames) or calling `session.syncClock(elapsed_secs)` before `pollOnce()` (preserves deterministic `VirtualClock` timing when unused; explicit `seek`/`export_frame` `time_ms` still targets the requested timestamp). After `pollOnce()`, pass `@max(elapsed_secs, session.timeSecs())` to your live `update()` loop so host frames never step behind multi-tick agent commands.
+   - Coalesce multi-step `{"op":"act","steps":[...]}` commands into one undo entry using optional `AppCallbacks.on_batch_begin` / `on_batch_end` (`BatchBegin` / `BatchEnd`, always paired for non-empty `steps` arrays even on mid-batch errors or policy refusals; skipped for empty `steps: []` and single-step `act`).
+   - Distinguish human vs. agent viewport interactions in `GpuViewport.on_input` via `ViewportInput.source` (`.user` default on `Renderer.routeViewportInput` / `routeViewportInputChecked`; forward `source` from `BackendHooks.route_viewport_input` via `routeViewportInputCheckedWithSource` so agent clicks/drags arrive as `.agent`).
    - Expose your app to MCP clients by embedding `kiln_agent.mcp.McpServer` over stdio with `Transport.unix_socket` or `Transport.in_process`, optional `ServerConfig.instructions`, configurable `max_line_bytes` (`1..=16 MiB`, default `1 MiB`), and optional domain `CustomTool` handlers.
 
 ## 6. Target Purity Guardrails

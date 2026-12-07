@@ -22,6 +22,8 @@ pub const MAX_DRAG_STEPS: u32 = 120;
 pub const MAX_BATCH_STEPS: usize = 64;
 pub const MAX_ACTION_ARGS: usize = 16;
 pub const MAX_ACTION_DELTA: f32 = 16_384.0;
+/// Upper clamp for live-host clock timestamps so `timeMs()` always stays finite and JSON-safe.
+pub const MAX_LIVE_TIME_SECS: f64 = 1.0e12;
 
 pub const SemanticAction = struct {
     /// Target node ID (`""` for unfocused/global actions).
@@ -54,6 +56,23 @@ pub const PolicyAction = struct {
 
 pub const AllowFn = *const fn (ctx: ?*anyopaque, act: PolicyAction) bool;
 
+/// Descriptor passed to `AppCallbacks.on_batch_begin` before step 0 of a non-empty `act.steps` batch.
+pub const BatchBegin = struct {
+    step_count: usize,
+    source: host_mod.InputSource = .agent,
+};
+
+/// Descriptor passed to `AppCallbacks.on_batch_end` after a non-empty `act.steps` batch completes or stops on error.
+/// `error_code` may borrow a consumer-returned `ActionResult.err` slice and is only guaranteed valid during the callback.
+pub const BatchEnd = struct {
+    step_count: usize,
+    steps_executed: usize,
+    ok: bool,
+    failed_step: ?usize = null,
+    error_code: ?[]const u8 = null,
+    source: host_mod.InputSource = .agent,
+};
+
 pub const AppCallbacks = struct {
     ctx: *anyopaque,
     /// Advance app simulation/springs by `dt_secs` at `time_secs`; return `true` while animating.
@@ -64,6 +83,19 @@ pub const AppCallbacks = struct {
     on_event: ?*const fn (ctx: *anyopaque, event: host_mod.Event) void = null,
     /// Optional semantic action handler for `focus`, `adjust`, `text`, and custom actions.
     on_action: ?*const fn (ctx: *anyopaque, action: SemanticAction) ActionResult = null,
+    /// Optional hook invoked once before step 0 of a non-empty batched `{"op":"act","steps":[...]}` request.
+    /// Always paired with `on_batch_end` (even when a step errors or is refused by `allow`).
+    on_batch_begin: ?*const fn (ctx: *anyopaque, batch: BatchBegin) void = null,
+    /// Optional hook invoked once after a non-empty batched `{"op":"act","steps":[...]}` request finishes or fails,
+    /// strictly before response / `include_snapshot` serialization.
+    on_batch_end: ?*const fn (ctx: *anyopaque, batch: BatchEnd) void = null,
+    /// Optional live-host monotonic clock returning elapsed seconds (`>= 0`). When set,
+    /// `AgentSession` monotonically syncs its clock floor before stepping frames so live
+    /// interactive hosts do not rewind `time_secs` to `0.0` (explicit `seek`/`export_frame`
+    /// `time_ms` requests still target their requested timestamp). Drive subsequent host frames
+    /// with `@max(elapsed_secs, session.timeSecs())` after `pollOnce()`. Leave `null` in headless
+    /// mode for 100% deterministic `VirtualClock` timing.
+    now_secs: ?*const fn (ctx: *anyopaque) f64 = null,
 };
 
 pub const ViewportInfo = struct {
@@ -78,7 +110,7 @@ pub const BackendHooks = struct {
     ctx: *anyopaque,
     render_frame: *const fn (ctx: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void,
     viewport_info: *const fn (ctx: *anyopaque) ViewportInfo,
-    route_viewport_input: ?*const fn (ctx: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, delta: [2]f32, button: u8, mods: u8) bool = null,
+    route_viewport_input: ?*const fn (ctx: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, delta: [2]f32, button: u8, mods: u8, source: host_mod.InputSource) bool = null,
     /// When true, `route_viewport_input` performs its own per-viewport Clay + `SemanticTree`
     /// occlusion gating (e.g. `Renderer.routeViewportInputChecked`), so raw-coordinate pointer
     /// dispatch lets the backend evaluate per-viewport paint rank directly.
@@ -349,6 +381,9 @@ pub const AgentSession = struct {
     layout_ctx: *clay_mod.LayoutContext,
     semantics: semantics_mod.SemanticTree,
     clock: clock_mod.VirtualClock,
+    /// Non-negative monotonic floor offset applied over `clock.timeSecs()` for live interactive hosts.
+    /// Remains `0.0` in pure headless sessions so `VirtualClock` timing is bit-identical.
+    time_offset_secs: f64 = 0.0,
     pacer: loop_mod.FramePacer = .{},
     app: AppCallbacks,
     settled: bool = false,
@@ -382,9 +417,46 @@ pub const AgentSession = struct {
         self.allow_ctx = ctx;
     }
 
+    /// Effective session timestamp in seconds (`clock.timeSecs()` bit-identically when unsynced).
+    pub fn timeSecs(self: *const AgentSession) f64 {
+        const base = self.clock.timeSecs();
+        return if (self.time_offset_secs == 0.0) base else self.time_offset_secs + base;
+    }
+
+    /// Effective session timestamp in milliseconds (`clock.timeMs()` bit-identically when unsynced).
+    pub fn timeMs(self: *const AgentSession) f64 {
+        return if (self.time_offset_secs == 0.0) self.clock.timeMs() else self.timeSecs() * 1000.0;
+    }
+
+    /// Monotonically advances the session clock floor to at least `live_time_secs` without
+    /// rewinding time or mutating `clock.frame_index`. Non-finite or negative values are ignored;
+    /// values above `MAX_LIVE_TIME_SECS` clamp to `MAX_LIVE_TIME_SECS`.
+    /// After polling agent commands that may step multiple frames, live hosts should pass
+    /// `@max(elapsed_secs, session.timeSecs())` to their own `update()` loop so host frames never
+    /// step backwards behind multi-tick agent commands.
+    pub fn syncClock(self: *AgentSession, live_time_secs: f64) void {
+        if (!std.math.isFinite(live_time_secs) or live_time_secs < 0.0) return;
+        const clamped = @min(live_time_secs, MAX_LIVE_TIME_SECS);
+        const cur = self.timeSecs();
+        if (clamped <= cur) return;
+        const base = self.clock.timeSecs();
+        self.time_offset_secs = @max(0.0, clamped - base);
+    }
+
+    fn syncFromLiveClock(self: *AgentSession) void {
+        if (self.app.now_secs) |now_fn| {
+            self.syncClock(now_fn(self.app.ctx));
+        }
+    }
+
     pub fn stepOne(self: *AgentSession, backend: BackendHooks) void {
+        self.syncFromLiveClock();
+        self.stepOneUnsynced(backend);
+    }
+
+    fn stepOneUnsynced(self: *AgentSession, backend: BackendHooks) void {
         const dt = self.clock.dtSecs();
-        const moving = self.app.update(self.app.ctx, dt, self.clock.timeSecs(), self.clock.frame_index);
+        const moving = self.app.update(self.app.ctx, dt, self.timeSecs(), self.clock.frame_index);
         self.settled = !moving;
         self.renderCurrent(backend);
         self.clock.step(1);
@@ -404,10 +476,21 @@ pub const AgentSession = struct {
         for (0..frames) |_| self.stepOne(backend);
     }
 
+    /// Explicitly seeks `VirtualClock` to `time_ms` (clearing any live-clock offset) and steps one frame.
+    pub fn seekTimeMs(self: *AgentSession, backend: BackendHooks, time_ms: f64) void {
+        self.time_offset_secs = 0.0;
+        self.clock.seekTimeMs(time_ms);
+        self.stepOneUnsynced(backend);
+    }
+
     pub fn settle(self: *AgentSession, backend: BackendHooks, max_frames: u64) u64 {
+        return self.settleInternal(backend, max_frames, true);
+    }
+
+    fn settleInternal(self: *AgentSession, backend: BackendHooks, max_frames: u64, comptime sync_live: bool) u64 {
         var steps: u64 = 0;
         while (steps < max_frames) {
-            self.stepOne(backend);
+            if (sync_live) self.stepOne(backend) else self.stepOneUnsynced(backend);
             steps += 1;
             if (self.settled) break;
         }
@@ -494,7 +577,7 @@ pub const AgentSession = struct {
         const vp = backend.viewport_info(backend.ctx);
         try writer.print(
             "{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"settled\":{},\"draws\":{d},\"vram_bytes\":{d},\"focus\":",
-            .{ self.clock.frame_index, self.clock.timeMs(), vp.width, vp.height, vp.dpr, self.settled, vp.draws, vp.vram_bytes },
+            .{ self.clock.frame_index, self.timeMs(), vp.width, vp.height, vp.dpr, self.settled, vp.draws, vp.vram_bytes },
         );
         if (self.semantics.publicFocusId()) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
         if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
@@ -836,7 +919,7 @@ pub const AgentSession = struct {
 
         if (try_viewport) {
             if (backend.route_viewport_input) |route_fn| {
-                if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods))) return;
+                if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods), .agent)) return;
             }
             // While an active press/drag is captured by a viewport, never leak stray move,
             // secondary-button down, or pointer_up events to `app.on_event`.
@@ -856,8 +939,9 @@ pub const AgentSession = struct {
         }
     }
 
-    fn restoreExportState(self: *AgentSession, backend: BackendHooks, prev: ViewportInfo, prev_frame: u64, sought_time: bool) !void {
+    fn restoreExportState(self: *AgentSession, backend: BackendHooks, prev: ViewportInfo, prev_frame: u64, prev_offset: f64, sought_time: bool) !void {
         self.clock.seekFrame(prev_frame);
+        self.time_offset_secs = prev_offset;
         const cur = backend.viewport_info(backend.ctx);
         const resized_back = cur.width != prev.width or cur.height != prev.height or cur.dpr != prev.dpr;
         if (resized_back) try backend.resize(backend.ctx, prev.width, prev.height, prev.dpr);
@@ -1000,15 +1084,17 @@ pub const AgentSession = struct {
             .seek => {
                 var steps_taken: u64 = 0;
                 if (req.time_ms) |ms| {
-                    self.clock.seekTimeMs(ms);
-                    self.stepOne(backend);
+                    self.seekTimeMs(backend, ms);
                     steps_taken = 1;
-                } else if (req.frames) |n| {
-                    self.seekFrames(backend, n);
-                    steps_taken = n;
+                    if (req.do_settle) steps_taken += self.settleInternal(backend, req.max_frames, false);
+                } else {
+                    if (req.frames) |n| {
+                        self.seekFrames(backend, n);
+                        steps_taken = n;
+                    }
+                    if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
                 }
-                if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
-                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.clock.timeMs(), self.settled, steps_taken });
+                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
                 if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
                 try writer.writeAll("}\n");
             },
@@ -1026,21 +1112,26 @@ pub const AgentSession = struct {
                 const p = req.png_path orelse return writeErr(writer, "missing_png_path");
                 const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
                 if ((req.width != null) != (req.height != null)) return writeErr(writer, "missing_dimensions");
+                if (req.time_ms == null) self.syncFromLiveClock();
                 const prev_vp = backend.viewport_info(backend.ctx);
                 const prev_frame = self.clock.frame_index;
+                const prev_offset = self.time_offset_secs;
                 const start_ns = tmp_name.monotonicNs();
 
                 var restored = false;
-                errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, req.time_ms != null) catch {};
+                errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null) catch {};
                 if (req.width != null or req.dpr != prev_vp.dpr) {
                     try backend.resize(backend.ctx, req.width orelse prev_vp.width, req.height orelse prev_vp.height, req.dpr);
                 }
-                if (req.time_ms) |ms| self.clock.seekTimeMs(ms);
-                self.stepOne(backend);
+                if (req.time_ms) |ms| {
+                    self.seekTimeMs(backend, ms);
+                } else {
+                    self.stepOne(backend);
+                }
                 const exported_frame = self.clock.frame_index;
                 if (self.semantics.truncated) {
                     restored = true;
-                    try self.restoreExportState(backend, prev_vp, prev_frame, req.time_ms != null);
+                    try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
                     return writeErr(writer, "semantic_tree_truncated");
                 }
                 try cap(backend.ctx, p, &self.semantics);
@@ -1048,7 +1139,7 @@ pub const AgentSession = struct {
                 const render_ms = loop_mod.FrameTelemetry.nsToMs(end_ns -| start_ns);
 
                 restored = true;
-                try self.restoreExportState(backend, prev_vp, prev_frame, req.time_ms != null);
+                try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
                 try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{exported_frame});
                 try std.json.Stringify.encodeJsonString(p, .{}, writer);
                 try writer.print(",\"render_ms\":{d:.2}}}\n", .{render_ms});
@@ -1064,15 +1155,34 @@ pub const AgentSession = struct {
                 var steps_executed: usize = 0;
 
                 if (req.has_batch) {
-                    for (req.batch.items, 0..) |*st, idx| {
-                        const out = self.executeStep(backend, st);
-                        if (out.hit_pos) |hp| last_hit = hp;
-                        if (out.err_code) |ec| {
-                            failed_code = ec;
-                            failed_step_idx = idx;
-                            break;
+                    if (req.batch.items.len > 0) {
+                        if (self.app.on_batch_begin) |begin_fn| {
+                            begin_fn(self.app.ctx, .{
+                                .step_count = req.batch.items.len,
+                                .source = .agent,
+                            });
                         }
-                        steps_executed += 1;
+                        defer if (self.app.on_batch_end) |end_fn| {
+                            end_fn(self.app.ctx, .{
+                                .step_count = req.batch.items.len,
+                                .steps_executed = steps_executed,
+                                .ok = failed_code == null,
+                                .failed_step = failed_step_idx,
+                                .error_code = failed_code,
+                                .source = .agent,
+                            });
+                        };
+
+                        for (req.batch.items, 0..) |*st, idx| {
+                            const out = self.executeStep(backend, st);
+                            if (out.hit_pos) |hp| last_hit = hp;
+                            if (out.err_code) |ec| {
+                                failed_code = ec;
+                                failed_step_idx = idx;
+                                break;
+                            }
+                            steps_executed += 1;
+                        }
                     }
                 } else {
                     const out = self.executeStep(backend, &req.single);
@@ -1883,6 +1993,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
         vp_moves: u32 = 0,
         vp_ups: u32 = 0,
         vp_wheels: u32 = 0,
+        last_source: host_mod.InputSource = .user,
         emit_object: bool = false,
 
         fn render(raw: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
@@ -1896,9 +2007,10 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
         fn vp(_: *anyopaque) ViewportInfo {
             return .{ .width = 600, .height = 400, .dpr = 1.0 };
         }
-        fn route(raw: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, _: [2]f32, _: u8, _: u8) bool {
+        fn route(raw: *anyopaque, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, _: [2]f32, _: u8, _: u8, source: host_mod.InputSource) bool {
             const b: *@This() = @ptrCast(@alignCast(raw));
             if (x < 0 or x > 600 or y < 0 or y > 400) return false;
+            b.last_source = source;
             switch (kind) {
                 .pointer_down => b.vp_downs += 1,
                 .pointer_move => b.vp_moves += 1,
@@ -2106,4 +2218,514 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     try std.testing.expectEqual(PointerCapture.none, sess.pointer_capture);
     try std.testing.expectEqual(@as(u32, 2), backend.vp_ups); // 1 released raw drag + 1 from act click
     try std.testing.expectEqual(@as(u32, 0), app.app_ups);
+    try std.testing.expectEqual(host_mod.InputSource.agent, backend.last_source);
+}
+
+test "AgentSession pairs on_batch_begin and on_batch_end across success, error, refusal, empty, and single-step act" {
+    const TraceApp = struct {
+        events: [16]u8 = undefined,
+        event_len: usize = 0,
+        begins: u32 = 0,
+        ends: u32 = 0,
+        last_begin: BatchBegin = .{ .step_count = 0 },
+        last_end: BatchEnd = .{ .step_count = 0, .steps_executed = 0, .ok = false },
+        value: f32 = 1.0,
+
+        fn push(self: *@This(), ch: u8) void {
+            if (self.event_len < self.events.len) {
+                self.events[self.event_len] = ch;
+                self.event_len += 1;
+            }
+        }
+        fn trace(self: *const @This()) []const u8 {
+            return self.events[0..self.event_len];
+        }
+        fn clearTrace(self: *@This()) void {
+            self.event_len = 0;
+            self.begins = 0;
+            self.ends = 0;
+        }
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const sld_id = clay_mod.id("sld.gain");
+            const btn_id = clay_mod.id("btn.locked");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = sld_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(120), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(sld_id, .{
+                .id = "sld.gain",
+                .role = .slider,
+                .label = "Gain",
+                .value = l.fmt("{d:.1}", .{self.value}),
+                .actions = .{ .adjust = true },
+            });
+            clay_mod.closeElement();
+            clay_mod.openElement(.{ .id = btn_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(120), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(btn_id, .{
+                .id = "btn.locked",
+                .role = .button,
+                .label = "Locked",
+                .actions = .{ .click = true },
+            });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onAction(raw: *anyopaque, act: SemanticAction) ActionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.push('A');
+            if (std.mem.eql(u8, act.action, "adjust") and std.mem.eql(u8, act.target, "sld.gain")) {
+                if (act.delta) |d| self.value += d;
+                return .ok;
+            }
+            return .{ .err = "custom_fail" };
+        }
+        fn onBatchBegin(raw: *anyopaque, batch: BatchBegin) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.begins += 1;
+            self.last_begin = batch;
+            self.push('B');
+        }
+        fn onBatchEnd(raw: *anyopaque, batch: BatchEnd) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ends += 1;
+            self.last_end = batch;
+            self.push(if (batch.ok) 'E' else 'F');
+        }
+    };
+    const NullBackend = struct {
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 320, .height = 240, .dpr = 1.0 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        fn hooks(b: *@This()) BackendHooks {
+            return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
+        }
+    };
+    const measure = struct {
+        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = 16, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var app = TraceApp{};
+    var backend = NullBackend{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = TraceApp.update,
+        .layout = TraceApp.layout,
+        .on_action = TraceApp.onAction,
+        .on_batch_begin = TraceApp.onBatchBegin,
+        .on_batch_end = TraceApp.onBatchEnd,
+    });
+    defer sess.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Multi-step success: begin before step 0, end after last step.
+    try sess.handleCommandJson(
+        backend.hooks(),
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5},{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":1.0}]}",
+        &out.writer,
+    );
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqualStrings("BAAE", app.trace());
+    try std.testing.expectEqual(@as(u32, 1), app.begins);
+    try std.testing.expectEqual(@as(u32, 1), app.ends);
+    try std.testing.expectEqual(@as(usize, 2), app.last_begin.step_count);
+    try std.testing.expectEqual(host_mod.InputSource.agent, app.last_begin.source);
+    try std.testing.expectEqual(@as(usize, 2), app.last_end.step_count);
+    try std.testing.expectEqual(@as(usize, 2), app.last_end.steps_executed);
+    try std.testing.expect(app.last_end.ok);
+    try std.testing.expectEqual(@as(?usize, null), app.last_end.failed_step);
+    try std.testing.expectEqual(@as(?[]const u8, null), app.last_end.error_code);
+    try std.testing.expectEqual(host_mod.InputSource.agent, app.last_end.source);
+
+    // 2. Mid-batch failure (consumer returns `.err`) still pairs on_batch_end with ok=false.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(
+        backend.hooks(),
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5},{\"action\":\"boom\"},{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":1.0}]}",
+        &out.writer,
+    );
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"custom_fail\"") != null);
+    try std.testing.expectEqualStrings("BAAF", app.trace());
+    try std.testing.expectEqual(@as(u32, 1), app.begins);
+    try std.testing.expectEqual(@as(u32, 1), app.ends);
+    try std.testing.expectEqual(@as(usize, 3), app.last_end.step_count);
+    try std.testing.expectEqual(@as(usize, 1), app.last_end.steps_executed);
+    try std.testing.expect(!app.last_end.ok);
+    try std.testing.expectEqual(@as(?usize, 1), app.last_end.failed_step);
+    try std.testing.expectEqualStrings("custom_fail", app.last_end.error_code.?);
+
+    // 3. Policy refusal mid-batch pairs on_batch_end with ok=false and error_code="action_refused".
+    const denyLocked = struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            return !std.mem.eql(u8, act.target_id, "btn.locked");
+        }
+    }.allow;
+    sess.setPolicyGate(denyLocked, null);
+    defer sess.setPolicyGate(null, null);
+
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(
+        backend.hooks(),
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5},{\"action\":\"click\",\"target\":\"btn.locked\"}]}",
+        &out.writer,
+    );
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"action_refused\"") != null);
+    try std.testing.expectEqualStrings("BAF", app.trace());
+    try std.testing.expectEqual(@as(u32, 1), app.begins);
+    try std.testing.expectEqual(@as(u32, 1), app.ends);
+    try std.testing.expectEqual(@as(usize, 1), app.last_end.steps_executed);
+    try std.testing.expect(!app.last_end.ok);
+    try std.testing.expectEqual(@as(?usize, 1), app.last_end.failed_step);
+    try std.testing.expectEqualStrings("action_refused", app.last_end.error_code.?);
+
+    // 4. Single-step act (no `steps` array) does NOT fire batch hooks.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqualStrings("A", app.trace());
+    try std.testing.expectEqual(@as(u32, 0), app.begins);
+    try std.testing.expectEqual(@as(u32, 0), app.ends);
+
+    // 5. Empty `steps: []` does NOT fire batch hooks.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"steps_executed\":0") != null);
+    try std.testing.expectEqualStrings("", app.trace());
+    try std.testing.expectEqual(@as(u32, 0), app.begins);
+    try std.testing.expectEqual(@as(u32, 0), app.ends);
+
+    // 6. 1-element `steps` array fires paired begin + end with step_count=1.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5}]}", &out.writer);
+    try std.testing.expectEqualStrings("BAE", app.trace());
+    try std.testing.expectEqual(@as(usize, 1), app.last_begin.step_count);
+    try std.testing.expectEqual(@as(usize, 1), app.last_end.steps_executed);
+    try std.testing.expect(app.last_end.ok);
+
+    // 7. Malformed batch JSON or non-act command with stray `steps` fires neither hook.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    try std.testing.expectError(
+        error.InvalidActionParam,
+        sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"steps\":[123]}", &out.writer),
+    );
+    try std.testing.expectEqual(@as(u32, 0), app.begins);
+    try std.testing.expectEqual(@as(u32, 0), app.ends);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":1.0}]}", &out.writer);
+    try std.testing.expectEqual(@as(u32, 0), app.begins);
+    try std.testing.expectEqual(@as(u32, 0), app.ends);
+
+    // 8. Truncated semantic tree on step 0 still pairs begin and end cleanly.
+    app.clearTrace();
+    out.clearRetainingCapacity();
+    sess.semantics.truncated = true;
+    try sess.handleCommandJson(
+        backend.hooks(),
+        "{\"op\":\"act\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5}]}",
+        &out.writer,
+    );
+    try std.testing.expectEqualStrings("BF", app.trace());
+    try std.testing.expectEqual(@as(u32, 1), app.begins);
+    try std.testing.expectEqual(@as(u32, 1), app.ends);
+    try std.testing.expectEqual(@as(usize, 0), app.last_end.steps_executed);
+    try std.testing.expectEqual(@as(?usize, 0), app.last_end.failed_step);
+    try std.testing.expectEqualStrings("semantic_tree_truncated", app.last_end.error_code.?);
+    sess.semantics.truncated = false;
+
+    // 9. `on_batch_end` fires BEFORE response / `include_snapshot` serialization, even if the writer fails.
+    const FailingWriter = struct {
+        app: *TraceApp,
+        ends_observed_at_write: u32 = 0,
+        fail: bool = false,
+        w: std.Io.Writer,
+
+        fn drain(io_w: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("w", io_w);
+            self.ends_observed_at_write = self.app.ends;
+            if (self.fail) return error.WriteFailed;
+            io_w.end = 0;
+            return 1;
+        }
+    };
+    app.clearTrace();
+    var w_buf: [1]u8 = undefined;
+    var fw = FailingWriter{
+        .app = &app,
+        .fail = true,
+        .w = .{ .vtable = &.{ .drain = FailingWriter.drain }, .buffer = &w_buf },
+    };
+    try std.testing.expectError(
+        error.WriteFailed,
+        sess.handleCommandJson(
+            backend.hooks(),
+            "{\"op\":\"act\",\"include_snapshot\":true,\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":0.5}]}",
+            &fw.w,
+        ),
+    );
+    try std.testing.expectEqual(@as(u32, 1), app.begins);
+    try std.testing.expectEqual(@as(u32, 1), app.ends);
+    try std.testing.expectEqual(@as(u32, 1), fw.ends_observed_at_write);
+    try std.testing.expectEqualStrings("BAE", app.trace());
+}
+
+test "AgentSession live-clock sync prevents rewinds while preserving deterministic headless VirtualClock and export_frame restore" {
+    const ClockApp = struct {
+        live_now: f64 = 42.5,
+        last_update_time: f64 = -1.0,
+        last_update_dt: f32 = 0.0,
+        min_update_time: f64 = std.math.inf(f64),
+        update_calls: u32 = 0,
+        moving_frames: u32 = 0,
+        clicks: u32 = 0,
+
+        fn nowSecs(raw: *anyopaque) f64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.live_now;
+        }
+        fn update(raw: *anyopaque, dt: f32, time_secs: f64, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.update_calls += 1;
+            self.last_update_dt = dt;
+            self.last_update_time = time_secs;
+            if (time_secs < self.min_update_time) self.min_update_time = time_secs;
+            if (self.moving_frames > 0) {
+                self.moving_frames -= 1;
+                return true;
+            }
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const btn = clay_mod.id("btn.ok");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(btn, .{ .id = "btn.ok", .role = .button, .label = "OK", .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev == .pointer_down) self.clicks += 1;
+        }
+    };
+    const CaptureBackend = struct {
+        fail_capture: bool = false,
+        captures: u32 = 0,
+        w: i32 = 320,
+        h: i32 = 240,
+        dpr: f32 = 1.0,
+
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(raw: *anyopaque) ViewportInfo {
+            const b: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .width = b.w, .height = b.h, .dpr = b.dpr };
+        }
+        fn resize(raw: *anyopaque, nw: i32, nh: i32, ndpr: f32) anyerror!void {
+            const b: *@This() = @ptrCast(@alignCast(raw));
+            b.w = nw;
+            b.h = nh;
+            b.dpr = ndpr;
+        }
+        fn capturePng(raw: *anyopaque, _: []const u8, _: *const semantics_mod.SemanticTree) anyerror!void {
+            const b: *@This() = @ptrCast(@alignCast(raw));
+            if (b.fail_capture) return error.CaptureFailed;
+            b.captures += 1;
+        }
+        fn hooks(b: *@This()) BackendHooks {
+            return .{
+                .ctx = b,
+                .render_frame = render,
+                .viewport_info = vp,
+                .resize = resize,
+                .capture_png = capturePng,
+            };
+        }
+    };
+    const measure = struct {
+        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = 16, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Default headless mode (no `now_secs`, no `syncClock`): bit-identical VirtualClock from 0.0.
+    {
+        var app = ClockApp{};
+        var backend = CaptureBackend{};
+        var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+            .ctx = &app,
+            .update = ClockApp.update,
+            .layout = ClockApp.layout,
+        });
+        defer sess.deinit();
+
+        sess.stepOne(backend.hooks());
+        try std.testing.expectEqual(@as(f64, 0.0), app.last_update_time);
+        try std.testing.expectEqual(sess.clock.timeSecs(), sess.timeSecs());
+        try std.testing.expectEqual(sess.clock.timeMs(), sess.timeMs());
+    }
+
+    // 2. Push mode via `syncClock(42.5)` + invalid/non-monotonic timestamp guards.
+    {
+        var app = ClockApp{};
+        var backend = CaptureBackend{};
+        var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+            .ctx = &app,
+            .update = ClockApp.update,
+            .layout = ClockApp.layout,
+            .on_event = ClockApp.onEvent,
+        });
+        defer sess.deinit();
+
+        // Non-finite and negative values are ignored before any sync.
+        sess.syncClock(std.math.nan(f64));
+        sess.syncClock(std.math.inf(f64));
+        sess.syncClock(-std.math.inf(f64));
+        sess.syncClock(-5.0);
+        sess.syncClock(-0.0);
+        try std.testing.expectEqual(@as(f64, 0.0), sess.timeSecs());
+
+        // Sync to live monotonic wall time 42.5 s; frame_index stays 0 so initial act/snapshot populates semantics.
+        sess.syncClock(42.5);
+        try std.testing.expectEqual(@as(u64, 0), sess.clock.frame_index);
+        try std.testing.expectApproxEqAbs(@as(f64, 42.5), sess.timeSecs(), 1e-9);
+
+        // Backwards and invalid syncs never rewind.
+        sess.syncClock(10.0);
+        sess.syncClock(std.math.nan(f64));
+        sess.syncClock(-1.0);
+        try std.testing.expectApproxEqAbs(@as(f64, 42.5), sess.timeSecs(), 1e-9);
+
+        // `act click` runs initial stepOne + press/release ticks without ever rewinding below 42.5 s.
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn.ok\"}", &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expectEqual(@as(u32, 1), app.clicks);
+        try std.testing.expect(app.min_update_time >= 42.5);
+        try std.testing.expect(app.last_update_time > 42.5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 60.0), app.last_update_dt, 1e-6);
+
+        // Export frame with explicit time_ms temporarily renders at 1.0s and restores live time_offset_secs + frame_index.
+        const pre_frame = sess.clock.frame_index;
+        const pre_time = sess.timeSecs();
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"time_ms\":1000.0,\"png\":\"f.png\"}", &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.0), app.last_update_time, 1e-6);
+        try std.testing.expectEqual(pre_frame, sess.clock.frame_index);
+        try std.testing.expectApproxEqAbs(pre_time, sess.timeSecs(), 1e-9);
+
+        // Export frame error path also restores both frame_index and time_offset_secs via errdefer.
+        backend.fail_capture = true;
+        out.clearRetainingCapacity();
+        try std.testing.expectError(
+            error.CaptureFailed,
+            sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"time_ms\":2000.0,\"png\":\"fail.png\"}", &out.writer),
+        );
+        try std.testing.expectEqual(pre_frame, sess.clock.frame_index);
+        try std.testing.expectApproxEqAbs(pre_time, sess.timeSecs(), 1e-9);
+        backend.fail_capture = false;
+
+        // Explicit `seek(time_ms: 50000.0)` targets 50.0s (NOT 42.5 + 50.0 = 92.5s!).
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"seek\",\"time_ms\":50000.0}", &out.writer);
+        try std.testing.expectApproxEqAbs(@as(f64, 50.0), app.last_update_time, 1e-6);
+        try std.testing.expect(sess.timeSecs() >= 50.0 and sess.timeSecs() < 51.0);
+
+        // Huge finite value clamps to MAX_LIVE_TIME_SECS so JSON stays valid and finite.
+        sess.syncClock(1.0e300);
+        try std.testing.expectApproxEqAbs(MAX_LIVE_TIME_SECS, sess.timeSecs(), 1.0);
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"}", &out.writer);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        parsed.deinit();
+    }
+
+    // 3. Pull mode via `AppCallbacks.now_secs`: automatic sync across snapshot, act, settle, and export_frame.
+    {
+        var app = ClockApp{ .live_now = 42.5 };
+        var backend = CaptureBackend{};
+        var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+            .ctx = &app,
+            .update = ClockApp.update,
+            .layout = ClockApp.layout,
+            .on_event = ClockApp.onEvent,
+            .now_secs = ClockApp.nowSecs,
+        });
+        defer sess.deinit();
+
+        // Snapshot auto-syncs to 42.5s before first stepOne.
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"}", &out.writer);
+        try std.testing.expectApproxEqAbs(@as(f64, 42.5), app.last_update_time, 1e-6);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"time_ms\":42516.67") != null);
+
+        // Multiple stepOne() calls while live_now stays at 42.5 still advance monotonically without rewinding.
+        const t_after_snap = sess.timeSecs();
+        app.moving_frames = 2;
+        const settled_steps = sess.settle(backend.hooks(), 10);
+        try std.testing.expectEqual(@as(u64, 3), settled_steps);
+        try std.testing.expect(app.min_update_time >= 42.5);
+        try std.testing.expect(sess.timeSecs() > t_after_snap);
+
+        // Live wall clock jumps forward to 60.0s: without stepping, `snapshot` truthfully reports the
+        // last rendered frame's time rather than mislabeling stale semantics with 60000.00 ms.
+        app.live_now = 60.0;
+        const t_before_snap = sess.timeMs();
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"}", &out.writer);
+        var exp_ms_buf: [64]u8 = undefined;
+        const exp_ms_str = try std.fmt.bufPrint(&exp_ms_buf, "\"time_ms\":{d:.2}", .{t_before_snap});
+        try std.testing.expect(std.mem.find(u8, out.written(), exp_ms_str) != null);
+
+        // Next live stepOne syncs to 60.0s, and subsequent snapshot reflects the new rendered frame.
+        sess.stepOne(backend.hooks());
+        try std.testing.expectApproxEqAbs(@as(f64, 60.0), app.last_update_time, 1e-6);
+
+        // Export frame WITHOUT time_ms syncs to live clock 65.0s, renders at 65.0s, and preserves 65.0s afterward.
+        app.live_now = 65.0;
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"png\":\"live.png\"}", &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expectApproxEqAbs(@as(f64, 65.0), app.last_update_time, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f64, 65.0), sess.timeSecs(), 1e-6);
+
+        // Explicit `seek(time_ms: 1000.0, settle: true)` does not snap back to live_now mid-settle,
+        // and an immediate `snapshot` truthfully reports the sought timestamp rather than 65.0s.
+        app.moving_frames = 2;
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"seek\",\"time_ms\":1000.0,\"settle\":true,\"max_frames\":10}", &out.writer);
+        try std.testing.expect(app.last_update_time >= 1.0 and app.last_update_time < 2.0);
+        const sought_ms = sess.timeMs();
+        try std.testing.expect(sought_ms >= 1000.0 and sought_ms < 2000.0);
+
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"}", &out.writer);
+        const exp_sought_str = try std.fmt.bufPrint(&exp_ms_buf, "\"time_ms\":{d:.2}", .{sought_ms});
+        try std.testing.expect(std.mem.find(u8, out.written(), exp_sought_str) != null);
+
+        // Subsequent live stepOne automatically resyncs back up to live_now (65.0s).
+        sess.stepOne(backend.hooks());
+        try std.testing.expectApproxEqAbs(@as(f64, 65.0), app.last_update_time, 1e-6);
+    }
 }

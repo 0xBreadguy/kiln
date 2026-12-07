@@ -23,6 +23,7 @@ const clay_mod = @import("../layout/clay.zig");
 const clay = clay_mod.c;
 const custom = @import("../layout/custom.zig");
 const semantics_mod = @import("../layout/semantics.zig");
+const host_mod = @import("../host/host.zig");
 
 const SCISSOR_STACK_MAX: usize = 32;
 const FRAME_RING_SLOTS: usize = 3;
@@ -580,7 +581,8 @@ pub const Renderer = struct {
     }
 
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
-    /// with normalized `[0..1, 0..1]` UV coordinates (respecting active Clay scissor clips).
+    /// with normalized `[0..1, 0..1]` UV coordinates (respecting active Clay scissor clips)
+    /// using default `.user` input provenance.
     pub fn routeViewportInput(
         self: *const Renderer,
         kind: @FieldType(viewport_mod.ViewportInput, "kind"),
@@ -589,6 +591,21 @@ pub const Renderer = struct {
         delta: [2]f32,
         button: u8,
         modifiers: u8,
+    ) bool {
+        return self.routeViewportInputWithSource(kind, logical_x, logical_y, delta, button, modifiers, .user);
+    }
+
+    /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
+    /// with explicit `InputSource` provenance (respecting active Clay scissor clips).
+    pub fn routeViewportInputWithSource(
+        self: *const Renderer,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        logical_x: f32,
+        logical_y: f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+        source: host_mod.InputSource,
     ) bool {
         var i = self.prepared_viewports.items.len;
         while (i > 0) {
@@ -603,6 +620,7 @@ pub const Renderer = struct {
                         .delta = delta,
                         .button = button,
                         .modifiers = modifiers,
+                        .source = source,
                     })) return true;
                 }
             }
@@ -614,6 +632,8 @@ pub const Renderer = struct {
     /// desktop hosts. Gates uncaptured events against Clay's z-ordered floating pointer-capture
     /// hit test and `SemanticTree` modal/overlay occlusion, and holds drag capture across moves
     /// and `pointer_up` (with clamped `[0..1]` UVs) even when the pointer exits the viewport box.
+    /// Defaults `ViewportInput.source` to `.user`; use `routeViewportInputCheckedWithSource` to
+    /// propagate `.agent` or `.programmatic` provenance.
     pub fn routeViewportInputChecked(
         self: *Renderer,
         layout: *clay_mod.LayoutContext,
@@ -624,6 +644,24 @@ pub const Renderer = struct {
         delta: [2]f32,
         button: u8,
         modifiers: u8,
+    ) bool {
+        return self.routeViewportInputCheckedWithSource(layout, sem, kind, logical_x, logical_y, delta, button, modifiers, .user);
+    }
+
+    /// Same as `routeViewportInputChecked`, propagating an explicit `InputSource` into
+    /// `ViewportInput.source` across both initial hits and captured drag updates (each delivered
+    /// event carries the `source` of that call).
+    pub fn routeViewportInputCheckedWithSource(
+        self: *Renderer,
+        layout: *clay_mod.LayoutContext,
+        sem: *const semantics_mod.SemanticTree,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        logical_x: f32,
+        logical_y: f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+        source: host_mod.InputSource,
     ) bool {
         if (kind != .wheel) {
             if (self.captured_viewport_id) |cap_id| {
@@ -651,6 +689,7 @@ pub const Renderer = struct {
                         .delta = delta,
                         .button = button,
                         .modifiers = modifiers,
+                        .source = source,
                     });
                 }
                 return true;
@@ -671,6 +710,7 @@ pub const Renderer = struct {
                     .delta = delta,
                     .button = button,
                     .modifiers = modifiers,
+                    .source = source,
                 })) {
                     if (kind == .pointer_down) {
                         self.captured_viewport_id = vp.id;
