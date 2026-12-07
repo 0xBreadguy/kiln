@@ -1097,41 +1097,29 @@ pub const AgentSession = struct {
                 var last_hit: ?[2]f32 = null;
                 var steps_executed: usize = 0;
 
-                if (req.has_batch) {
-                    if (req.batch.items.len > 0) {
-                        if (self.app.on_batch_begin) |begin_fn| {
-                            begin_fn(self.app.ctx, .{
-                                .step_count = req.batch.items.len,
-                                .source = .agent,
-                            });
+                const steps: []const StepSpec = if (req.has_batch) req.batch.items else (&req.single)[0..1];
+                {
+                    const batch = req.has_batch and steps.len != 0;
+                    if (batch) if (self.app.on_batch_begin) |begin| begin(self.app.ctx, .{ .step_count = steps.len });
+                    defer if (batch) {
+                        if (self.app.on_batch_end) |end| end(self.app.ctx, .{
+                            .step_count = steps.len,
+                            .steps_executed = steps_executed,
+                            .ok = failed_code == null,
+                            .failed_step = failed_step_idx,
+                            .error_code = failed_code,
+                        });
+                    };
+                    for (steps, 0..) |*step, i| {
+                        const outcome = self.executeStep(backend, step);
+                        if (outcome.hit_pos) |pos| last_hit = pos;
+                        if (outcome.err_code) |code| {
+                            failed_code = code;
+                            if (batch) failed_step_idx = i;
+                            break;
                         }
-                        defer if (self.app.on_batch_end) |end_fn| {
-                            end_fn(self.app.ctx, .{
-                                .step_count = req.batch.items.len,
-                                .steps_executed = steps_executed,
-                                .ok = failed_code == null,
-                                .failed_step = failed_step_idx,
-                                .error_code = failed_code,
-                                .source = .agent,
-                            });
-                        };
-
-                        for (req.batch.items, 0..) |*st, idx| {
-                            const out = self.executeStep(backend, st);
-                            if (out.hit_pos) |hp| last_hit = hp;
-                            if (out.err_code) |ec| {
-                                failed_code = ec;
-                                failed_step_idx = idx;
-                                break;
-                            }
-                            steps_executed += 1;
-                        }
+                        steps_executed += 1;
                     }
-                } else {
-                    const out = self.executeStep(backend, &req.single);
-                    last_hit = out.hit_pos;
-                    failed_code = out.err_code;
-                    if (failed_code == null) steps_executed = 1;
                 }
 
                 if (failed_code) |ec| {
