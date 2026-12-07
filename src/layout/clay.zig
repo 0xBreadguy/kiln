@@ -250,6 +250,28 @@ const KilnMeasureTextFlatFn = *const fn (
 extern fn kiln_clay_set_measure_text_flat(fn_ptr: KilnMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_release_context(ctx: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_element_count() callconv(.c) i32;
+extern fn kiln_clay_resolve_element_box(
+    elem_id: u32,
+    out_x: *f32,
+    out_y: *f32,
+    out_w: *f32,
+    out_h: *f32,
+    out_clip_x: *f32,
+    out_clip_y: *f32,
+    out_clip_w: *f32,
+    out_clip_h: *f32,
+) callconv(.c) bool;
+
+pub const ResolvedBox = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    clip_x: f32,
+    clip_y: f32,
+    clip_w: f32,
+    clip_h: f32,
+};
 
 const KilnClayAbiSizes = extern struct {
     element_declaration: usize = 0,
@@ -433,6 +455,26 @@ pub const LayoutContext = struct {
     pub fn getElementData(self: *LayoutContext, elem_id: c.Clay_ElementId) c.Clay_ElementData {
         self.makeCurrent();
         return c.Clay_GetElementData(elem_id);
+    }
+
+    /// Resolves `elem_id` from the most recent completed layout pass together with its
+    /// enclosing nested Clay clip/scroll bounds intersected with the logical viewport.
+    /// Returns `null` if `elem_id` was not declared in the current layout frame.
+    pub fn resolveElementBox(self: *LayoutContext, elem_id: c.Clay_ElementId) ?ResolvedBox {
+        self.makeCurrent();
+        var box: ResolvedBox = undefined;
+        if (!kiln_clay_resolve_element_box(
+            elem_id.id,
+            &box.x,
+            &box.y,
+            &box.w,
+            &box.h,
+            &box.clip_x,
+            &box.clip_y,
+            &box.clip_w,
+            &box.clip_h,
+        )) return null;
+        return box;
     }
 
     pub fn pointerOver(self: *LayoutContext, elem_id: c.Clay_ElementId) bool {

@@ -989,9 +989,21 @@ pub const Renderer = struct {
 
                     if (params.semantics) |sem| {
                         if (gv.hooks.describe) |desc_fn| {
+                            var clip_bounds = semantics_mod.Bounds.intersect(
+                                .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
+                                .{ .x = 0, .y = 0, .w = self.logical_w, .h = self.logical_h },
+                            );
+                            if (vp_ctx.clip) |pc| {
+                                const inv_dpr = 1.0 / @max(params.dpr, 0.001);
+                                const lx = @as(f32, @floatFromInt(pc.x)) * inv_dpr;
+                                const lw = @as(f32, @floatFromInt(pc.w)) * inv_dpr;
+                                const lh = @as(f32, @floatFromInt(pc.h)) * inv_dpr;
+                                const ly = @as(f32, @floatFromInt(self.fb_h - (pc.y + pc.h))) * inv_dpr;
+                                clip_bounds = semantics_mod.Bounds.intersect(clip_bounds, .{ .x = lx, .y = ly, .w = lw, .h = lh });
+                            }
                             var writer = semantics_mod.SemanticWriter{
                                 .tree = sem,
-                                .clip_bounds = .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
+                                .clip_bounds = clip_bounds,
                             };
                             desc_fn(gv.hooks.ctx, vp_ctx, &writer);
                         }

@@ -289,7 +289,7 @@ pub const HeadlessDriver = struct {
                 if (self.clock.frame_index == 0) self.stepOne();
                 if (req.png_path) |p| try self.capturePng(p);
                 try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"settled\":{},\"draws\":{d},\"vram_bytes\":{d},\"focus\":", .{ self.clock.frame_index, self.clock.timeMs(), self.egl.width, self.egl.height, self.dpr, self.settled, self.renderer.draws, self.renderer.textures.total_vram_bytes });
-                if (self.semantics.focus_id) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
+                if (self.semantics.publicFocusId()) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
                 if (req.png_path) |p| {
                     try writer.writeAll(",\"png\":");
                     try std.json.Stringify.encodeJsonString(p, .{}, writer);
@@ -358,12 +358,18 @@ pub const HeadlessDriver = struct {
                 switch (std.meta.stringToEnum(enum { click, drag, key }, req.action) orelse return writeErr(writer, "unknown_action")) {
                     .click, .drag => |act_kind| {
                         const tid = req.target orelse return writeErr(writer, "missing_target");
-                        const node = self.semantics.find(tid) orelse return writeErr(writer, "target_not_found");
+                        const node = switch (self.semantics.resolveTarget(tid)) {
+                            .found => |n| n,
+                            .not_found => return writeErr(writer, "target_not_found"),
+                            .ambiguous => return writeErr(writer, "target_ambiguous"),
+                        };
                         if (!node.visible) return writeErr(writer, "target_clipped");
+                        if (node.occluded) return writeErr(writer, "target_occluded");
                         if (node.disabled) return writeErr(writer, "target_disabled");
 
-                        const start_x = node.bounds.x + node.bounds.w * req.from_uv[0];
-                        const start_y = node.bounds.y + node.bounds.h * req.from_uv[1];
+                        const hit_box = node.visible_bounds;
+                        const start_x = hit_box.x + hit_box.w * req.from_uv[0];
+                        const start_y = hit_box.y + hit_box.h * req.from_uv[1];
                         self.dispatchPointer(.pointer_move, start_x, start_y, .{ 0, 0 }, 0);
                         self.dispatchPointer(.pointer_down, start_x, start_y, .{ 0, 0 }, 1);
                         if (act_kind == .drag) {
