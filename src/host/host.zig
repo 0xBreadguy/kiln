@@ -5,6 +5,12 @@ pub const WindowConfig = struct {
     title: [:0]const u8 = "Kiln",
     width: i32 = 1280,
     height: i32 = 720,
+    /// Minimum logical window width (`0` = no limit; negative values are rejected by SDL).
+    /// If larger than `width`, the window is grown to satisfy the minimum.
+    min_width: i32 = 0,
+    /// Minimum logical window height (`0` = no limit; negative values are rejected by SDL).
+    /// If larger than `height`, the window is grown to satisfy the minimum.
+    min_height: i32 = 0,
     resizable: bool = true,
     high_dpi: bool = true,
     vsync: bool = true,
@@ -310,4 +316,17 @@ test "KeyShortcut.parse extracts modifier chords and handles literal plus" {
     const s4 = KeyShortcut.parse(" ");
     try std.testing.expectEqual(Key.space, s4.key);
     try std.testing.expect(!s4.mods.any());
+}
+
+test "WindowConfig defaults are backwards-compatible with unconstrained min size" {
+    const cfg: WindowConfig = .{};
+    try std.testing.expectEqualStrings("Kiln", cfg.title);
+    try std.testing.expectEqual(@as(i32, 1280), cfg.width);
+    try std.testing.expectEqual(@as(i32, 720), cfg.height);
+    try std.testing.expectEqual(@as(i32, 0), cfg.min_width);
+    try std.testing.expectEqual(@as(i32, 0), cfg.min_height);
+    try std.testing.expect(cfg.resizable);
+    try std.testing.expect(cfg.high_dpi);
+    try std.testing.expect(cfg.vsync);
+    try std.testing.expect(!cfg.transparent_framebuffer);
 }
