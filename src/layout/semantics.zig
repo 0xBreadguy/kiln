@@ -9,19 +9,39 @@ const clay = clay_mod.c;
 
 pub const REDACTED_VALUE: []const u8 = "[redacted]";
 
-pub const Role = enum {
-    button,
-    slider,
-    toggle,
-    input,
-    tab,
-    list_item,
-    viewport,
-    viewport_object,
-    text,
-    dialog,
-    panel,
-    custom,
+/// Semantic/accessibility role for an annotated UI or viewport node.
+/// Non-exhaustive `enum(u8)` so future `v1.x` minor releases can add standard roles
+/// without breaking consumer `switch` statements (always include an `else` prong —
+/// not `_`, which only matches unnamed values — and call `Role.name()` rather than
+/// `@tagName()`).
+pub const Role = enum(u8) {
+    button = 0,
+    slider = 1,
+    toggle = 2,
+    input = 3,
+    tab = 4,
+    list_item = 5,
+    viewport = 6,
+    viewport_object = 7,
+    text = 8,
+    dialog = 9,
+    panel = 10,
+    custom = 11,
+    image = 12,
+    progress = 13,
+    list = 14,
+    grid = 15,
+    link = 16,
+    _,
+
+    /// Returns the stable snake_case wire name for this role.
+    /// Unnamed open-enum values safely fall back to `"custom"` without panicking.
+    pub fn name(self: Role) []const u8 {
+        return switch (self) {
+            _ => "custom",
+            inline else => |tag| @tagName(tag),
+        };
+    }
 };
 
 pub const Privacy = enum(u8) {
@@ -358,7 +378,7 @@ pub const SemanticTree = struct {
             first = false;
             try writer.writeAll("{\"id\":");
             try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
-            try writer.print(",\"role\":\"{s}\",\"label\":", .{@tagName(n.role)});
+            try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
             try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
             try writer.writeAll(",\"value\":");
             try std.json.Stringify.encodeJsonString(if (n.privacy == .secret) REDACTED_VALUE else n.value, .{}, writer);
@@ -613,4 +633,77 @@ test "SemanticTree modal occlusion, privacy redaction/hiding, and target ambigui
     try std.testing.expect(std.mem.find(u8, out, "auth.bearer") == null);
     try std.testing.expect(std.mem.find(u8, out, "tok_live_secret") == null);
     try std.testing.expect(std.mem.find(u8, out, "\"modal\":true") != null);
+}
+
+test "Role is non-exhaustive u8 and serializes named and unnamed values safely" {
+    const info = @typeInfo(Role).@"enum";
+    try std.testing.expect(info.mode == .nonexhaustive);
+    try std.testing.expect(info.tag_type == u8);
+    try std.testing.expectEqual(@as(usize, 1), @sizeOf(Role));
+
+    const expected = [_]struct { role: Role, discriminant: u8, wire: []const u8 }{
+        .{ .role = .button, .discriminant = 0, .wire = "button" },
+        .{ .role = .slider, .discriminant = 1, .wire = "slider" },
+        .{ .role = .toggle, .discriminant = 2, .wire = "toggle" },
+        .{ .role = .input, .discriminant = 3, .wire = "input" },
+        .{ .role = .tab, .discriminant = 4, .wire = "tab" },
+        .{ .role = .list_item, .discriminant = 5, .wire = "list_item" },
+        .{ .role = .viewport, .discriminant = 6, .wire = "viewport" },
+        .{ .role = .viewport_object, .discriminant = 7, .wire = "viewport_object" },
+        .{ .role = .text, .discriminant = 8, .wire = "text" },
+        .{ .role = .dialog, .discriminant = 9, .wire = "dialog" },
+        .{ .role = .panel, .discriminant = 10, .wire = "panel" },
+        .{ .role = .custom, .discriminant = 11, .wire = "custom" },
+        .{ .role = .image, .discriminant = 12, .wire = "image" },
+        .{ .role = .progress, .discriminant = 13, .wire = "progress" },
+        .{ .role = .list, .discriminant = 14, .wire = "list" },
+        .{ .role = .grid, .discriminant = 15, .wire = "grid" },
+        .{ .role = .link, .discriminant = 16, .wire = "link" },
+    };
+    try std.testing.expectEqual(info.field_names.len, expected.len);
+
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+    var w = SemanticWriter{ .tree = &tree, .clip_bounds = .{ .x = 0, .y = 0, .w = 800, .h = 600 } };
+
+    for (expected, 0..) |case, idx| {
+        try std.testing.expectEqual(case.discriminant, @backingInt(case.role));
+        try std.testing.expectEqualStrings(case.wire, case.role.name());
+        var id_buf: [32]u8 = undefined;
+        const node_id = std.fmt.bufPrint(&id_buf, "role.{d}", .{idx}) catch unreachable;
+        w.emit(.{ .id = node_id, .role = case.role, .label = case.wire }, .{ .x = 0, .y = 0, .w = 10, .h = 10 });
+    }
+
+    // Exhaustively check all 256 u8 values: named roles match their wire name,
+    // and unnamed open-enum values fall back to "custom" without panicking.
+    for (0..256) |raw| {
+        const role: Role = @fromBackingInt(@as(u8, @intCast(raw)));
+        if (raw < expected.len) {
+            try std.testing.expectEqualStrings(expected[raw].wire, role.name());
+        } else {
+            try std.testing.expectEqualStrings("custom", role.name());
+        }
+    }
+    comptime {
+        std.debug.assert(std.mem.eql(u8, Role.image.name(), "image"));
+        std.debug.assert(std.mem.eql(u8, (@as(Role, @fromBackingInt(200))).name(), "custom"));
+    }
+
+    const unknown_role: Role = @fromBackingInt(200);
+    w.emit(.{ .id = "role.unknown", .role = unknown_role, .label = "Future Role" }, .{ .x = 0, .y = 0, .w = 10, .h = 10 });
+
+    var json_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json_buf.deinit();
+    try tree.writeNodesJson(&json_buf.writer, true);
+    const out = json_buf.written();
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.array.items;
+    try std.testing.expectEqual(expected.len + 1, arr.len);
+    for (expected, 0..) |case, idx| {
+        try std.testing.expectEqualStrings(case.wire, arr[idx].object.get("role").?.string);
+    }
+    try std.testing.expectEqualStrings("role.unknown", arr[expected.len].object.get("id").?.string);
+    try std.testing.expectEqualStrings("custom", arr[expected.len].object.get("role").?.string);
 }

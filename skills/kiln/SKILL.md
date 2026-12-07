@@ -54,6 +54,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
   - Set `actions` accurately (`.click`, `.adjust`, `.text`, `.focus`, `.drag`, `.scroll`) so `AgentSession` enforces capability checks.
   - Set `.modal = true` on modal overlays/dialogs so `SemanticTree` automatically marks covered background nodes `occluded = true`.
   - Set `.privacy = .secret` (masks value + blacks out pixels in PNG/probes) or `.privacy = .hidden` (omits from non-hidden snapshots + blacks out pixels) on sensitive fields.
+  - Pick a standard `semantics.Role` (`.button`, `.slider`, `.toggle`, `.input`, `.tab`, `.list`, `.list_item`, `.grid`, `.link`, `.image`, `.progress`, `.viewport`, `.viewport_object`, `.text`, `.dialog`, `.panel`, `.custom`). `Role` is a non-exhaustive `enum(u8)` (`_`) so future `v1.x` minor releases can add roles without breaking `switch` statements — always include an `else` prong and call `role.name()` instead of `@tagName(role)`.
 - Use `kiln.text.wrap.wrapWords` and `fitText` for zero-alloc linear-time text layout, and `kiln.text.atlas.trackedEm(font_id, px, em)` for tracked headers.
 
 ## 4. Staying on Kiln's GPU Fast Paths
