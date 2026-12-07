@@ -67,9 +67,33 @@ pub fn build(b: *std.Build) void {
     });
 
     // -------------------------------------------------------------------------
+    // 0b. Opt-in `kiln-behaviors` module: pure, libc-free interaction state machines.
+    //     Leaves `.target`/`.optimize`/`.link_libc` unset like `kiln-core` so it works
+    //     on native hosts, Android, and freestanding wasm32 with zero imports.
+    // -------------------------------------------------------------------------
+    const kiln_behaviors_mod = b.addModule("kiln-behaviors", .{
+        .root_source_file = b.path("src/behaviors.zig"),
+    });
+
+    // -------------------------------------------------------------------------
     // 1. Exported `kiln` Zig module (consumable via `build.zig.zon` path dep)
     // -------------------------------------------------------------------------
     const kiln_mod = createKilnModule(b, "kiln", kiln_core_mod, target, optimize, requested_android_api, true);
+
+    // -------------------------------------------------------------------------
+    // 1b. Opt-in `kiln-agent` module (Unix-domain socket attachment + stdio MCP)
+    //     Zero bytes and zero syscalls unless explicitly imported by a consumer.
+    // -------------------------------------------------------------------------
+    _ = b.addModule("kiln-agent", .{
+        .root_source_file = b.path("src/agent.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "kiln", .module = kiln_mod },
+            .{ .name = "kiln-core", .module = kiln_core_mod },
+        },
+    });
 
     // -------------------------------------------------------------------------
     // 2. Host build-time font baker: `kiln-bake-atlas`
@@ -131,6 +155,16 @@ pub fn build(b: *std.Build) void {
     });
     const run_core_tests = b.addRunArtifact(core_tests);
 
+    const behaviors_tests = b.addTest(.{
+        .name = "kiln-behaviors-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/behaviors.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
+    });
+    const run_behaviors_tests = b.addRunArtifact(behaviors_tests);
+
     const atlas_kiln_mod = if (target.query.isNative())
         kiln_mod
     else
@@ -168,10 +202,60 @@ pub fn build(b: *std.Build) void {
     atlas_tests.root_module.linkSystemLibrary("m", .{});
     const run_atlas_tests = b.addRunArtifact(atlas_tests);
 
-    const test_step = b.step("test", "Run Kiln unit tests and KLA1 baked-atlas round-trip tests");
+    const agent_tests = b.addTest(.{
+        .name = "kiln-agent-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/agent.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = atlas_kiln_mod },
+                .{ .name = "kiln-core", .module = kiln_core_mod },
+            },
+        }),
+    });
+    agent_tests.root_module.linkSystemLibrary("m", .{});
+    const run_agent_tests = b.addRunArtifact(agent_tests);
+
+    const minimal_ui_tests = b.addTest(.{
+        .name = "kiln-example-minimal-ui",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/minimal_ui.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+    minimal_ui_tests.root_module.linkSystemLibrary("m", .{});
+    const run_minimal_ui_tests = b.addRunArtifact(minimal_ui_tests);
+
+    const controls_inspector_tests = b.addTest(.{
+        .name = "kiln-example-controls-inspector",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/controls_inspector.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = atlas_kiln_mod },
+                .{ .name = "kiln-behaviors", .module = kiln_behaviors_mod },
+            },
+        }),
+    });
+    controls_inspector_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    controls_inspector_tests.root_module.linkSystemLibrary("m", .{});
+    const run_controls_inspector_tests = b.addRunArtifact(controls_inspector_tests);
+
+    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, companion module tests, and pure-CPU example tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_core_tests.step);
+    test_step.dependOn(&run_behaviors_tests.step);
     test_step.dependOn(&run_atlas_tests.step);
+    test_step.dependOn(&run_agent_tests.step);
+    test_step.dependOn(&run_minimal_ui_tests.step);
+    test_step.dependOn(&run_controls_inspector_tests.step);
 
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
@@ -243,6 +327,21 @@ pub fn build(b: *std.Build) void {
             const query = std.Target.Query.parse(.{ .arch_os_abi = "wasm32-freestanding", .cpu_features = v.cpu }) catch
                 @panic("invalid built-in wasm smoke target");
             addCoreWasmSmoke(b, smoke_core_step, kiln_core_mod, b.resolveTargetQuery(query), smoke_optimize, v.name);
+        }
+    }
+
+    const smoke_behaviors_step = b.step("smoke-behaviors", "Build kiln-behaviors for wasm32-freestanding (mvp + simd128, link_libc=false)");
+    if (target.result.cpu.arch.isWasm()) {
+        addWasmSmoke(b, smoke_behaviors_step, "tools/behaviors_wasm_smoke.zig", "kiln-behaviors", kiln_behaviors_mod, target, smoke_optimize, "kiln_behaviors_smoke");
+    } else {
+        const variants = [_]struct { cpu: []const u8, name: []const u8 }{
+            .{ .cpu = "mvp", .name = "kiln_behaviors_smoke_mvp" },
+            .{ .cpu = "generic+simd128", .name = "kiln_behaviors_smoke_simd128" },
+        };
+        for (variants) |v| {
+            const query = std.Target.Query.parse(.{ .arch_os_abi = "wasm32-freestanding", .cpu_features = v.cpu }) catch
+                @panic("invalid built-in wasm smoke target");
+            addWasmSmoke(b, smoke_behaviors_step, "tools/behaviors_wasm_smoke.zig", "kiln-behaviors", kiln_behaviors_mod, b.resolveTargetQuery(query), smoke_optimize, v.name);
         }
     }
 
@@ -406,14 +505,27 @@ fn addCoreWasmSmoke(
     optimize: std.lang.Optimize,
     name: []const u8,
 ) void {
+    addWasmSmoke(b, step, "tools/core_wasm_smoke.zig", "kiln-core", core_mod, wasm_target, optimize, name);
+}
+
+fn addWasmSmoke(
+    b: *std.Build,
+    step: *std.Build.Step,
+    root_path: []const u8,
+    import_name: []const u8,
+    mod: *std.Build.Module,
+    wasm_target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    name: []const u8,
+) void {
     const exe = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/core_wasm_smoke.zig"),
+            .root_source_file = b.path(root_path),
             .target = wasm_target,
             .optimize = optimize,
             .link_libc = false,
-            .imports = &.{.{ .name = "kiln-core", .module = core_mod }},
+            .imports = &.{.{ .name = import_name, .module = mod }},
         }),
     });
     exe.entry = .disabled;

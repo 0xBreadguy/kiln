@@ -8,8 +8,10 @@ const host = @import("host.zig");
 
 pub const sdl = struct {
     pub const SDL_Window = opaque {};
+    pub const SDL_Cursor = opaque {};
     pub const SDL_GLContextState = opaque {};
     pub const SDL_GLContext = ?*SDL_GLContextState;
+    pub const SDL_SystemCursor = c_int;
     pub const SDL_InitFlags = u32;
     pub const SDL_WindowFlags = u64;
     pub const SDL_WindowID = u32;
@@ -76,13 +78,25 @@ pub const sdl = struct {
     pub const SDL_EVENT_QUIT: SDL_EventType = 0x100;
     pub const SDL_EVENT_WINDOW_RESIZED: SDL_EventType = 0x206;
     pub const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: SDL_EventType = 0x207;
+    pub const SDL_EVENT_WINDOW_FOCUS_GAINED: SDL_EventType = 0x20e;
+    pub const SDL_EVENT_WINDOW_FOCUS_LOST: SDL_EventType = 0x20f;
     pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: SDL_EventType = 0x210;
     pub const SDL_EVENT_KEY_DOWN: SDL_EventType = 0x300;
     pub const SDL_EVENT_KEY_UP: SDL_EventType = 0x301;
+    pub const SDL_EVENT_TEXT_INPUT: SDL_EventType = 0x303;
     pub const SDL_EVENT_MOUSE_MOTION: SDL_EventType = 0x400;
     pub const SDL_EVENT_MOUSE_BUTTON_DOWN: SDL_EventType = 0x401;
     pub const SDL_EVENT_MOUSE_BUTTON_UP: SDL_EventType = 0x402;
     pub const SDL_EVENT_MOUSE_WHEEL: SDL_EventType = 0x403;
+    pub const SDL_EVENT_DROP_FILE: SDL_EventType = 0x1000;
+    pub const SDL_SYSTEM_CURSOR_DEFAULT: SDL_SystemCursor = 0;
+    pub const SDL_SYSTEM_CURSOR_TEXT: SDL_SystemCursor = 1;
+    pub const SDL_SYSTEM_CURSOR_CROSSHAIR: SDL_SystemCursor = 3;
+    pub const SDL_SYSTEM_CURSOR_EW_RESIZE: SDL_SystemCursor = 7;
+    pub const SDL_SYSTEM_CURSOR_NS_RESIZE: SDL_SystemCursor = 8;
+    pub const SDL_SYSTEM_CURSOR_MOVE: SDL_SystemCursor = 9;
+    pub const SDL_SYSTEM_CURSOR_NOT_ALLOWED: SDL_SystemCursor = 10;
+    pub const SDL_SYSTEM_CURSOR_POINTER: SDL_SystemCursor = 11;
     pub const SDL_BUTTON_LEFT: u8 = 1;
     pub const SDL_BUTTON_MIDDLE: u8 = 2;
     pub const SDL_BUTTON_RIGHT: u8 = 3;
@@ -105,6 +119,8 @@ pub const sdl = struct {
     pub const SDLK_TAB: SDL_Keycode = 0x00000009;
     pub const SDLK_SPACE: SDL_Keycode = 0x00000020;
     pub const SDLK_DELETE: SDL_Keycode = 0x0000007f;
+    pub const SDLK_F1: SDL_Keycode = 0x4000003a;
+    pub const SDLK_F12: SDL_Keycode = 0x40000045;
     pub const SDLK_HOME: SDL_Keycode = 0x4000004a;
     pub const SDLK_PAGEUP: SDL_Keycode = 0x4000004b;
     pub const SDLK_END: SDL_Keycode = 0x4000004d;
@@ -114,6 +130,15 @@ pub const sdl = struct {
     pub const SDLK_DOWN: SDL_Keycode = 0x40000051;
     pub const SDLK_UP: SDL_Keycode = 0x40000052;
     pub const SDLK_KP_ENTER: SDL_Keycode = 0x40000058;
+    pub const SDLK_MEDIA_PLAY: SDL_Keycode = 0x40000106;
+    pub const SDLK_MEDIA_PAUSE: SDL_Keycode = 0x40000107;
+    pub const SDLK_MEDIA_FAST_FORWARD: SDL_Keycode = 0x40000109;
+    pub const SDLK_MEDIA_REWIND: SDL_Keycode = 0x4000010a;
+    pub const SDLK_MEDIA_NEXT_TRACK: SDL_Keycode = 0x4000010b;
+    pub const SDLK_MEDIA_PREVIOUS_TRACK: SDL_Keycode = 0x4000010c;
+    pub const SDLK_MEDIA_STOP: SDL_Keycode = 0x4000010d;
+    pub const SDLK_MEDIA_PLAY_PAUSE: SDL_Keycode = 0x4000010f;
+    pub const SDLK_AC_BACK: SDL_Keycode = 0x4000011a;
     pub const SDL_CommonEvent = extern struct { type: u32, reserved: u32, timestamp: u64 };
     pub const SDL_WindowEvent = extern struct { type: SDL_EventType, reserved: u32, timestamp: u64, windowID: SDL_WindowID, data1: i32, data2: i32 };
     pub const SDL_KeyboardEvent = extern struct {
@@ -168,15 +193,34 @@ pub const sdl = struct {
         integer_x: i32,
         integer_y: i32,
     };
+    pub const SDL_TextInputEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        text: ?[*:0]const u8,
+    };
+    pub const SDL_DropEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        x: f32,
+        y: f32,
+        source: ?[*:0]const u8,
+        data: ?[*:0]const u8,
+    };
     pub const SDL_QuitEvent = extern struct { type: SDL_EventType, reserved: u32, timestamp: u64 };
     pub const SDL_Event = extern union {
         type: u32,
         common: SDL_CommonEvent,
         window: SDL_WindowEvent,
         key: SDL_KeyboardEvent,
+        text: SDL_TextInputEvent,
         motion: SDL_MouseMotionEvent,
         button: SDL_MouseButtonEvent,
         wheel: SDL_MouseWheelEvent,
+        drop: SDL_DropEvent,
         quit: SDL_QuitEvent,
         padding: [128]u8,
     };
@@ -206,10 +250,22 @@ pub const sdl = struct {
     pub extern "c" fn SDL_WaitEvent(event: ?*SDL_Event) bool;
     pub extern "c" fn SDL_WaitEventTimeout(event: ?*SDL_Event, timeoutMS: i32) bool;
     pub extern "c" fn SDL_GetModState() SDL_Keymod;
+    pub extern "c" fn SDL_StartTextInput(window: ?*SDL_Window) bool;
+    pub extern "c" fn SDL_StopTextInput(window: ?*SDL_Window) bool;
+    pub extern "c" fn SDL_GetClipboardText() ?[*:0]u8;
+    pub extern "c" fn SDL_SetClipboardText(text: [*:0]const u8) bool;
+    pub extern "c" fn SDL_free(mem: ?*anyopaque) void;
+    pub extern "c" fn SDL_CreateSystemCursor(id: SDL_SystemCursor) ?*SDL_Cursor;
+    pub extern "c" fn SDL_SetCursor(cursor: ?*SDL_Cursor) bool;
+    pub extern "c" fn SDL_DestroyCursor(cursor: ?*SDL_Cursor) void;
 };
 
 comptime {
     if (@sizeOf(sdl.SDL_Event) != 128 or @alignOf(sdl.SDL_Event) != 8) @compileError("SDL_Event ABI layout mismatch");
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(sdl.SDL_TextInputEvent) != 32 or @offsetOf(sdl.SDL_TextInputEvent, "text") != 24) @compileError("SDL_TextInputEvent ABI mismatch");
+        if (@sizeOf(sdl.SDL_DropEvent) != 48 or @offsetOf(sdl.SDL_DropEvent, "source") != 32 or @offsetOf(sdl.SDL_DropEvent, "data") != 40) @compileError("SDL_DropEvent ABI mismatch");
+    }
     for (.{
         .{ sdl.SDL_AudioSpec, 12 },       .{ sdl.SDL_CommonEvent, 16 },      .{ sdl.SDL_WindowEvent, 32 },
         .{ sdl.SDL_KeyboardEvent, 40 },   .{ sdl.SDL_MouseMotionEvent, 48 }, .{ sdl.SDL_MouseButtonEvent, 40 },
@@ -243,6 +299,10 @@ pub const DesktopWindow = struct {
     dpr: f32,
     last_mouse_x: f32 = 0,
     last_mouse_y: f32 = 0,
+    active_cursor: host.CursorShape = .default,
+    cursors: [8]?*sdl.SDL_Cursor = @splat(null),
+    text_buf: [256]u8 = undefined,
+    drop_buf: [1024]u8 = undefined,
 
     pub fn init(cfg: host.WindowConfig) !DesktopWindow {
         if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) {
@@ -306,9 +366,61 @@ pub const DesktopWindow = struct {
     }
 
     pub fn deinit(self: *DesktopWindow) void {
+        for (&self.cursors) |*slot| {
+            if (slot.*) |cur| {
+                sdl.SDL_DestroyCursor(cur);
+                slot.* = null;
+            }
+        }
         _ = sdl.SDL_GL_DestroyContext(self.gl_ctx);
         sdl.SDL_DestroyWindow(self.window);
         sdl.SDL_Quit();
+    }
+
+    pub fn startTextInput(self: *DesktopWindow) void {
+        _ = sdl.SDL_StartTextInput(self.window);
+    }
+
+    pub fn stopTextInput(self: *DesktopWindow) void {
+        _ = sdl.SDL_StopTextInput(self.window);
+    }
+
+    pub fn setCursor(self: *DesktopWindow, shape: host.CursorShape) void {
+        if (self.active_cursor == shape) return;
+        const idx = @backingInt(shape);
+        if (self.cursors[idx] == null) {
+            const sys_id: sdl.SDL_SystemCursor = switch (shape) {
+                .default => sdl.SDL_SYSTEM_CURSOR_DEFAULT,
+                .pointer => sdl.SDL_SYSTEM_CURSOR_POINTER,
+                .text => sdl.SDL_SYSTEM_CURSOR_TEXT,
+                .ew_resize => sdl.SDL_SYSTEM_CURSOR_EW_RESIZE,
+                .ns_resize => sdl.SDL_SYSTEM_CURSOR_NS_RESIZE,
+                .grab => sdl.SDL_SYSTEM_CURSOR_MOVE,
+                .crosshair => sdl.SDL_SYSTEM_CURSOR_CROSSHAIR,
+                .not_allowed => sdl.SDL_SYSTEM_CURSOR_NOT_ALLOWED,
+            };
+            self.cursors[idx] = sdl.SDL_CreateSystemCursor(sys_id);
+        }
+        if (self.cursors[idx]) |cur| {
+            _ = sdl.SDL_SetCursor(cur);
+            self.active_cursor = shape;
+        }
+    }
+
+    /// Reads the OS clipboard as an owned UTF-8 slice (`null` if empty or unavailable).
+    pub fn getClipboardText(_: *const DesktopWindow, allocator: std.mem.Allocator) !?[]u8 {
+        const raw = sdl.SDL_GetClipboardText() orelse return null;
+        defer sdl.SDL_free(@ptrCast(raw));
+        const slice = std.mem.span(raw);
+        if (slice.len == 0) return null;
+        return try allocator.dupe(u8, slice);
+    }
+
+    /// Writes `text` to the OS clipboard.
+    pub fn setClipboardText(_: *const DesktopWindow, allocator: std.mem.Allocator, text: []const u8) !bool {
+        const z = try allocator.dupeZ(u8, text);
+        defer allocator.free(z);
+        return sdl.SDL_SetClipboardText(z.ptr);
     }
 
     pub fn swapBuffers(self: *DesktopWindow) void {
@@ -347,6 +459,8 @@ pub const DesktopWindow = struct {
                 self.refreshSizes();
                 break :blk .{ .resize = .{ .logical_w = self.logical_w, .logical_h = self.logical_h, .fb_w = self.fb_w, .fb_h = self.fb_h, .dpr = self.dpr } };
             },
+            sdl.SDL_EVENT_WINDOW_FOCUS_GAINED => .{ .window_focus = .{ .focused = true } },
+            sdl.SDL_EVENT_WINDOW_FOCUS_LOST => .{ .window_focus = .{ .focused = false } },
             sdl.SDL_EVENT_MOUSE_MOTION => blk: {
                 self.last_mouse_x = ev.motion.x;
                 self.last_mouse_y = ev.motion.y;
@@ -357,6 +471,20 @@ pub const DesktopWindow = struct {
             sdl.SDL_EVENT_MOUSE_WHEEL => .{ .wheel = .{ .x = self.last_mouse_x, .y = self.last_mouse_y, .dx = ev.wheel.x, .dy = ev.wheel.y, .mods = mapMods(sdl.SDL_GetModState()) } },
             sdl.SDL_EVENT_KEY_DOWN => .{ .key_down = .{ .key = mapKey(ev.key.key), .repeat = ev.key.repeat, .mods = mapMods(ev.key.mod) } },
             sdl.SDL_EVENT_KEY_UP => .{ .key_up = .{ .key = mapKey(ev.key.key), .mods = mapMods(ev.key.mod) } },
+            sdl.SDL_EVENT_TEXT_INPUT => blk: {
+                const ptr = ev.text.text orelse break :blk null;
+                const s = std.mem.span(ptr);
+                const n = @min(s.len, self.text_buf.len);
+                @memcpy(self.text_buf[0..n], s[0..n]);
+                break :blk .{ .text_input = .{ .text = self.text_buf[0..n] } };
+            },
+            sdl.SDL_EVENT_DROP_FILE => blk: {
+                const ptr = ev.drop.data orelse break :blk null;
+                const s = std.mem.span(ptr);
+                const n = @min(s.len, self.drop_buf.len);
+                @memcpy(self.drop_buf[0..n], s[0..n]);
+                break :blk .{ .file_drop = .{ .path = self.drop_buf[0..n], .x = ev.drop.x, .y = ev.drop.y } };
+            },
             else => null,
         };
     }
@@ -396,8 +524,29 @@ fn mapKey(k: sdl.SDL_Keycode) host.Key {
         sdl.SDLK_END => .end,
         sdl.SDLK_PAGEUP => .page_up,
         sdl.SDLK_PAGEDOWN => .page_down,
+        sdl.SDLK_F1...sdl.SDLK_F12 => @fromBackingInt(@backingInt(host.Key.f1) + @as(u16, @intCast(k - sdl.SDLK_F1))),
         'a'...'z' => @fromBackingInt(@backingInt(host.Key.a) + @as(u16, @intCast(k - 'a'))),
         '0'...'9' => @fromBackingInt(@backingInt(host.Key.num0) + @as(u16, @intCast(k - '0'))),
+        '-' => .minus,
+        '=' => .equals,
+        '[' => .left_bracket,
+        ']' => .right_bracket,
+        '\\' => .backslash,
+        ';' => .semicolon,
+        '\'' => .apostrophe,
+        '`' => .grave,
+        ',' => .comma,
+        '.' => .period,
+        '/' => .slash,
+        sdl.SDLK_MEDIA_PLAY => .media_play,
+        sdl.SDLK_MEDIA_PAUSE => .media_pause,
+        sdl.SDLK_MEDIA_PLAY_PAUSE => .media_play_pause,
+        sdl.SDLK_MEDIA_STOP => .media_stop,
+        sdl.SDLK_MEDIA_REWIND => .media_rewind,
+        sdl.SDLK_MEDIA_FAST_FORWARD => .media_fast_forward,
+        sdl.SDLK_MEDIA_NEXT_TRACK => .media_next_track,
+        sdl.SDLK_MEDIA_PREVIOUS_TRACK => .media_prev_track,
+        sdl.SDLK_AC_BACK => .browser_back,
         else => .unknown,
     };
 }
@@ -420,4 +569,9 @@ test "sdl3 event layout, key/button/mod mapping" {
     ev = .{ .motion = std.mem.zeroInit(sdl.SDL_MouseMotionEvent, .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .x = @as(f32, 12.5) }) };
     try std.testing.expectEqual(sdl.SDL_EVENT_MOUSE_MOTION, ev.common.type);
     try std.testing.expectEqual(@as(f32, 12.5), ev.motion.x);
+    try std.testing.expectEqual(host.Key.f1, mapKey(sdl.SDLK_F1));
+    try std.testing.expectEqual(host.Key.f12, mapKey(sdl.SDLK_F12));
+    try std.testing.expectEqual(host.Key.slash, mapKey('/'));
+    try std.testing.expectEqual(host.Key.media_play_pause, mapKey(sdl.SDLK_MEDIA_PLAY_PAUSE));
+    try std.testing.expectEqual(host.Key.browser_back, mapKey(sdl.SDLK_AC_BACK));
 }

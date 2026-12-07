@@ -1,0 +1,96 @@
+---
+name: kiln
+description: Build native GPU UIs, embedded/wasm cores, and agent-verifiable interfaces with the Kiln Zig micro-engine (`kiln`, `kiln-core`, `kiln-behaviors`, `kiln-agent`). Use when integrating Kiln into a Zig app, authoring Clay layouts, baking KLA1 font atlases, writing CustomPass or GpuViewport shaders, adding SemanticTree annotations, testing with CpuDriver or HeadlessDriver, or attaching live agents via Unix sockets / MCP.
+---
+
+# Kiln Consumer Guide
+
+Kiln is a bare-metal **Zig `0.17.1` + patched Clay v0.14 + instanced GLES 3.x / OpenGL 4.1 Core** UI micro-engine with deterministic pure-CPU and headless GPU verification.
+
+## 1. Choose Only the Modules You Need
+
+Kiln splits into four modules in `build.zig` so unused layers cost **zero bytes and zero syscalls**:
+
+| Module | Link / Target | What it provides |
+| --- | --- | --- |
+| `kiln-core` | Freestanding (`wasm32`, no libc, no OS, no threads) | `json.{cursor,scan}`, `motion` (`Spring`, `SmoothFloat`, `SmoothRgb`, `Tween`), `loop` (`FramePacer`), `layout.format`, `headless.clock` (`VirtualClock`), `text.{lz4,eac_r11}` |
+| `kiln-behaviors` | Freestanding (`wasm32`, no libc, no rendering) | Pure interaction state machines: `TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder` |
+| `kiln` | Native (`link_libc = true`) | Re-exports `kiln-core`, plus `layout.{clay,custom,semantics}`, `gfx.*`, `text.{atlas,wrap}`, `host.{types,sdl3}`, `headless.{egl,readback,png,session,cpu_driver,driver}`, `pool` |
+| `kiln-agent` | Host / Desktop (`link_libc = true`) | Live per-user `0o700`/`0o600` Unix-domain socket (`LiveSocketServer`, `sendLine`, `discoverSocket`) + embeddable stdio JSON-RPC 2.0 `McpServer` |
+
+Apps own **domain state, focus ownership, and visual styling**. Never expect Kiln to own a global focus manager or themed widget kit.
+
+## 2. Build Wiring (`build.zig`)
+
+```zig
+const kiln_build = @import("kiln");
+const kiln_dep = b.dependency("kiln", .{ .target = target, .optimize = optimize });
+
+exe.root_module.addImport("kiln", kiln_dep.module("kiln"));
+exe.root_module.addImport("kiln-behaviors", kiln_dep.module("kiln-behaviors")); // optional
+exe.root_module.addImport("kiln-agent", kiln_dep.module("kiln-agent"));         // optional
+kiln_build.linkDesktop(exe, target); // or linkHeadless(exe, target)
+
+const atlas = kiln_build.addBakeAtlasStep(b, kiln_dep.artifact("kiln-bake-atlas"), .{
+    .output_name = "app_atlas.bin",
+    .fonts = &.{
+        .{ .path = b.path("assets/Regular.ttf"), .sizes = "14,16,20,28" },
+        .{
+            .path = b.path("assets/Mono.ttf"),
+            .sizes = "14,16",
+            .subset_sizes = &.{.{ .sizes = "48", .chars = "0123456789:.-" }},
+        },
+    },
+});
+exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
+```
+
+## 3. Clay Layout & Frame Arena Idioms
+
+- Always allocate dynamic strings and `CustomElement` payloads from `LayoutContext`'s per-frame arena (`l.fmt(...)` supporting `{s}`, `{d}`, `{d:.1}`, `{d:.2}`; `l.dupeStr(...)`; `l.allocCustom(...)`). The arena resets on every `beginLayout()` with retained capacity.
+- Every `clay.openElement(...)` must pair with `clay.closeElement()`.
+- Pass `clay.id("stable.name")` (or `clay.idIndexed("row", index)`) to every interactive or annotated element.
+- Annotate interactive/inspectable elements right inside the open element with `sem.annotate(elem_id, .{ ... })`:
+  - Set `actions` accurately (`.click`, `.adjust`, `.text`, `.focus`, `.drag`, `.scroll`) so `AgentSession` enforces capability checks.
+  - Set `.modal = true` on modal overlays/dialogs so `SemanticTree` automatically marks covered background nodes `occluded = true`.
+  - Set `.privacy = .secret` (masks value + blacks out pixels in PNG/probes) or `.privacy = .hidden` (omits from non-hidden snapshots + blacks out pixels) on sensitive fields.
+- Use `kiln.text.wrap.wrapWords` and `fitText` for zero-alloc linear-time text layout, and `kiln.text.atlas.trackedEm(font_id, px, em)` for tracked headers.
+
+## 4. Staying on Kiln's GPU Fast Paths
+
+- **Retained replay:** When layout geometry has not changed, check `renderer.retainedFrameValid()` and call `renderer.replayStable()`, or mutate hover/selection/progress slots via `findRectSlot(elem_id)` + `patchRectColor()` / `patchRectFillFraction()` + `replayPatched()`.
+  - Avoid mutating `Renderer.textures` during replayable frames — texture uploads/evictions bump the cache revision and invalidate retained replay.
+- **Custom GPU rendering — pick the right escape hatch:**
+  - Repeated custom widgets (meters, curves, waveforms, custom cards): use `CustomPass` (`emit` + `draw`, `retention = .retained`) so non-overlapping instances batch into one draw call on Kiln's frame VBO.
+  - Offscreen multi-pass / 3D / HDR / shader scenes: use `GpuViewport` (`prepare` + `composite`) with `.retention = .{ .keyed = state_hash }` whenever the scene isn't animating every frame.
+  - One-off direct GL draw in paint order: use `AppCustomDraw` sparingly (costs one draw call + full GL state restore per element).
+- **Shader portability:** Write GLSL targeting `#version 300 es`; `kiln.gfx.shaders` translates it to desktop `#version 410 core` on macOS automatically.
+
+## 5. Deterministic Testing & Agent Automation
+
+1. **Fast pure-CPU tests (`CpuDriver` / `TestHarness`, zero EGL):**
+   - Run inside `zig build test` in microseconds with real `KLA1` baked font metrics (`@embedFile("app_atlas")`).
+   - Drive actions ergonomically with `drv.click("Label")`, `drv.adjust("Gain", 0.1)`, `drv.text("Search", "foo")`, `drv.key("ctrl+k")`, `drv.settle(180)`, `drv.hitTest(x, y)`, and `drv.snapshotAlloc(...)`.
+   - Use batched `act` (`{"op":"act","steps":[...],"include_snapshot":true}`) to execute multi-step workflows and inspect exact semantic `changes`.
+   - Attach `drv.setPolicyGate(allow_fn, ctx)` to guard destructive actions.
+2. **Pixel-accurate headless GPU tests (`HeadlessDriver`):**
+   - Uses surfaceless Mesa EGL (Linux) or headless CGL (macOS) with zero SDL3 dependency.
+   - Always confine PNG captures via `SessionConfig.output_dir`; paths are relative-only and symlink-jailed.
+   - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
+3. **Live interactive apps (`kiln-agent`):**
+   - Call `server.pollOnce(&session, backend)` once per frame in your SDL3 event loop — strictly non-blocking (`0o700` per-user dir, `0o600` per-PID `.sock`, automatic stale-PID cleanup).
+   - Expose your app to MCP clients by embedding `kiln_agent.mcp.McpServer` over stdio with `Transport.unix_socket` or `Transport.in_process`, plus optional domain `CustomTool` handlers.
+
+## 6. Target Purity Guardrails
+
+- **Wasm (`wasm32-freestanding`):** Import only `kiln-core` and/or `kiln-behaviors`. Verify zero imports with `zig build smoke-core` and `zig build smoke-behaviors`.
+- **Android NDK (API < 29):** Keep layout, text atlas, renderer, and shared runtime paths free of Zig `threadlocal` globals (`std.Io.Threaded`, `std.Thread.getCurrentId()`, Debug mutex owner tracking, `kiln.pool`, `kiln.headless.png`). Build in release mode with TLS-free panic/log handlers and check with `zig build smoke-android`.
+
+## 7. Common Mistakes to Avoid
+
+- **Passing stack-allocated strings to `clay.text(...)` or `sem.annotate(...)`:** Clay renders *after* your layout function returns; stack buffers become dangling pointers. Always use string literals or `l.fmt(...)` / `l.dupeStr(...)`.
+- **Using a bare `union` in `CustomElement`:** Keep `CustomElement.payload` a tagged union (`union(CustomKind)`).
+- **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `text` / `focus` with `action_not_supported` unless the node's `ActionFlags` advertises that capability.
+- **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.
+- **Calling `replayStable()` / `replayPatched()` unconditionally:** Always gate on `renderer.retainedFrameValid()`, especially after `invalidateGlState()`, resizes, or texture uploads.
+- **Calling `glGetError()` inside steady-state frame loops:** Keep `glGetError()` restricted to init/debug paths.

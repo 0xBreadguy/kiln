@@ -8,7 +8,7 @@ Reference for Kiln's package structure, module split, layout and renderer contra
 
 ```text
 kiln/
-├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
+├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-behaviors`, `kiln-agent`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
 ├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.17.1)
 ├── LICENSE
 ├── README.md
@@ -27,6 +27,8 @@ kiln/
 ├── src/
 │   ├── root.zig                     # Native `kiln` module entrypoint (re-exports `kiln-core`)
 │   ├── core.zig                     # Freestanding `kiln-core` module entrypoint (libc/thread/OS-free)
+│   ├── behaviors.zig                # Opt-in freestanding `kiln-behaviors` module entrypoint (zero rendering/libc)
+│   ├── agent.zig                    # Opt-in `kiln-agent` module entrypoint (Unix-socket attachment + stdio MCP)
 │   ├── motion.zig                   # Spring, SmoothFloat, SmoothRgb, Fade, Tween, Rgb
 │   ├── loop.zig                     # FramePacer, FrameStatus, FrameTelemetry (4 Hz idle pacing)
 │   ├── pool.zig                     # Shared persistent futex worker pool (PNG, readback, EAC-R11, LZ4)
@@ -54,20 +56,37 @@ kiln/
 │   │   ├── cursor.zig               # Schema-directed zero-DOM JSON cursor
 │   │   └── scan.zig                 # Streaming JSON tokenizer with fast ASCII unescaped path
 │   ├── host/
-│   │   ├── host.zig                 # Backend-agnostic WindowConfig, Key, Modifiers, Event types
-│   │   └── sdl3.zig                 # Thin SDL3 desktop window host (Wayland/X11 GLES, macOS Cocoa GL 4.1)
-│   └── headless/
-│       ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
-│       ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
-│       ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
-│       ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
-│       └── driver.zig               # HeadlessDriver implementing the NDJSON wire contract
+│   │   ├── host.zig                 # Backend-agnostic WindowConfig, Key, KeyShortcut, Modifiers, InputSource, CursorShape, Event
+│   │   └── sdl3.zig                 # Thin SDL3 desktop host (Wayland/X11 GLES, macOS Cocoa GL 4.1, text input, clipboard, cursors, file drop)
+│   ├── headless/
+│   │   ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
+│   │   ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
+│   │   ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
+│   │   ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
+│   │   ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
+│   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
+│   │   └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   ├── behaviors/
+│   │   ├── text_edit.zig            # Single-line UTF-8 text editing state machine
+│   │   ├── slider.zig               # Clamped/stepped scalar slider state machine
+│   │   ├── scroll.zig               # 2D scroll clamping, inertial decay, ensure-visible math
+│   │   ├── list_nav.zig             # List highlight/selection, wrap/clamp, page, typeahead
+│   │   └── tab_focus.zig            # Opt-in linear Tab / Shift+Tab focus ring with modal barriers
+│   └── agent/
+│       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`) & client/discovery
+│       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
+│   ├── behaviors_wasm_smoke.zig     # Zero-import wasm32-freestanding smoke probe (`zig build smoke-behaviors`)
 │   └── android_smoke.zig            # Android NDK PIC static-lib smoke + GPU-path TLS probe (`zig build smoke-android`)
+├── skills/
+│   └── kiln/
+│       └── SKILL.md                 # Consumer-facing AI coding agent skill for building Kiln apps
 └── examples/
+    ├── minimal_ui.zig               # Minimal pure-CPU counter example (`CpuDriver`, zero EGL)
+    ├── controls_inspector.zig       # Multi-control inspector (`kiln-behaviors`, clipping, privacy, batched `act`)
     ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
     ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
     └── gpu_checks_tex_banding.zig   # Headless GPU checks for uploadRgbaSubRect and dark-gradient dithering
@@ -77,13 +96,15 @@ kiln/
 
 ## 2. Core vs. Native Split (`kiln-core` / `kiln`)
 
-Kiln exports two Zig modules from `build.zig`:
+Kiln exports separate Zig modules from `build.zig` so consumers pay zero bytes and zero syscalls for layers they do not import:
 
 - **`kiln-core` (`src/core.zig`):** Pure Zig with zero libc, OS, or thread dependencies. Leaves `.target`, `.optimize`, and `.link_libc` unset so it inherits its importer's configuration. Verified with zero host imports on `wasm32-freestanding` (both `mvp` and `generic+simd128`) by `zig build smoke-core`.
   - Exports: `json.cursor`, `json.scan`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, and `text.eac_r11` (`src/text/eac_r11_codec.zig`).
 - **`kiln` (`src/root.zig`):** Full native engine linking libc and Clay's C implementation. Re-exports `kiln-core` as `kiln.core` and mirrors every freestanding namespace with identical types (`kiln.motion == kiln.core.motion`, `kiln.json == kiln.core.json`, `kiln.loop == kiln.core.loop`, `kiln.layout.format == kiln.core.layout.format`, `kiln.headless.clock == kiln.core.headless.clock`, `kiln.text.lz4 == kiln.core.text.lz4`).
   - `kiln.text.eac_r11` is a comptime-verified strict superset of `kiln.core.text.eac_r11` that adds thread-pool parallel `encodeImage` and `compressStream`.
-  - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,driver}`, and `kiln.pool`.
+  - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,session,cpu_driver,driver}`, and `kiln.pool`.
+- **`kiln-behaviors` (`src/behaviors.zig`, opt-in):** Pure, zero-rendering, libc-free interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`) that leave target/libc unset like `kiln-core` and verify with zero host imports on `wasm32-freestanding` via `zig build smoke-behaviors`.
+- **`kiln-agent` (`src/agent.zig`, opt-in):** Live desktop/host agent attachment over per-user `0o700`/`0o600` Unix-domain sockets (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`, stale-PID cleanup) plus an embeddable stdio JSON-RPC 2.0 MCP server (`McpServer`) exposing built-in `kiln_*` tools and consumer-registered `CustomTool` handlers. Never imported by `kiln` or `kiln-core`.
 
 ---
 
@@ -303,7 +324,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
   - `p010` (3 B/px 10-bit 4:2:0 semi-planar BT.709 studio-range; requires even width & height) via self-tested GPU packing (`pushTextureAndPop()` / `pushTextureAndMap()`).
   - `nv12` (1.5 B/px 8-bit 4:2:0 semi-planar BT.709 studio-range; requires `width % 4 == 0` and even height) via self-tested GPU packing (`pushTextureAndPop()` / `pushTextureAndMap()`).
 - **`kiln.headless.png` (`src/headless/png.zig`):** Pure-Zig parallel PNG encoder (adaptive Sub/Up row filter, RLE + per-chunk dynamic Huffman RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32 on `kiln.pool`) and stateful `PngStreamEncoder`, which caches 16-row deflate chunks across frames (including boundary-row checks for the Up filter) so unchanged regions skip filtering, Huffman coding, and CRC-32.
-- **`SemanticTree` (`src/layout/semantics.zig`):** Layout code calls `semantics.annotate(clay_id, Annotation)` into a reusable frame arena. After `Clay_EndLayout()`, `resolve()` attaches exact `Clay_GetElementData` bounding boxes and screen visibility/clip flags, and `ViewportHooks.describe` appends viewport-projected nodes.
+- **`SemanticTree` (`src/layout/semantics.zig`):** Layout code calls `semantics.annotate(clay_id, Annotation)` into a reusable frame arena. After `Clay_EndLayout()`, `resolve()` attaches exact Clay bounding boxes intersected across all nested Clay scissor/scroll clip ancestors (`bounds` + `visible_bounds`, accurate `visible`/`clipped`), tracks `modal` occlusion barriers, applies `privacy` (`public` / `secret` / `hidden`), supports ambiguity-safe `resolveTarget()` (`id` or `label`) and post-layout `hitTest(x, y)`, and `ViewportHooks.describe` appends viewport-projected nodes.
 
 ### NDJSON Wire Contract (`src/headless/driver.zig`)
 
@@ -311,8 +332,8 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 | Command | Request JSON | Response JSON |
 | --- | --- | --- |
-| `snapshot` | `{"op":"snapshot","png":"captures/f0.png","include_hidden":false,"probe":[[960,540]]}` | `{"ok":true,"frame":42,"time_ms":700.00,"viewport":{"w":1920,"h":1080,"dpr":1.00},"settled":true,"draws":6,"vram_bytes":1245184,"focus":"lens.aperture","png":"captures/f0.png","probes":[[12,11,10,255]],"nodes":[{"id":"lens.aperture","role":"slider","label":"Aperture","value":"f/1.4","bounds":[48.0,320.0,240.0,36.0],"visible":true,"clipped":false,"focused":true,"disabled":false,"actions":["click","adjust","drag"]}]}` |
-| `act` | `{"op":"act","action":"click","target":"export.render_4k"}` or `{"op":"act","action":"drag","target":"stage.viewport","from":[0.5,0.5],"dx":120,"dy":-40,"steps":10}` or `{"op":"act","action":"key","key":"Space"}` | `{"ok":true,"frame":43,"hit_pos":[1760.0,980.0],"settled":false}` (for `click`/`drag`) or `{"ok":true,"frame":43,"settled":false}` (for `key`). Structured errors: `missing_target`, `target_not_found`, `target_clipped`, `target_disabled`, `missing_key`, `unknown_action`. |
+| `snapshot` | `{"op":"snapshot","png":"captures/f0.png","include_hidden":false,"probe":[[960,540]]}` | `{"ok":true,"frame":42,"time_ms":700.00,"viewport":{"w":1920,"h":1080,"dpr":1.00},"settled":true,"draws":6,"vram_bytes":1245184,"focus":"lens.aperture","png":"captures/f0.png","probes":[[12,11,10,255]],"nodes":[{"id":"lens.aperture","role":"slider","label":"Aperture","value":"f/1.4","bounds":[48.0,320.0,240.0,36.0],"visible_bounds":[48.0,320.0,240.0,36.0],"visible":true,"clipped":false,"occluded":false,"focused":true,"disabled":false,"actions":["click","adjust","drag"]}]}` |
+| `act` | Single-step `{"op":"act","action":"click","target":"export.render_4k"}` (`click`, `drag`, `wheel`, `key` with `"ctrl+shift+k"`/`mods`, `text`, `focus`, `adjust`, or custom `on_action`) OR batched `{"op":"act","steps":[...],"include_snapshot":true}` | `{"ok":true,"frame":43,"hit_pos":[1760.0,980.0],"steps_executed":2,"settled":false,"changes":[{"id":"...","value":"..."}],"snapshot":{...}}` (stops on first failing step with `failed_step` + partial `changes`). Targets resolve by `id` or `label` inside `visible_bounds` and enforce `node.actions` + optional `allow` policy gate. Structured errors: `missing_target`, `target_not_found`, `target_ambiguous`, `target_clipped`, `target_occluded`, `target_disabled`, `action_not_supported`, `action_not_handled`, `action_refused`, `missing_key`, `missing_text`, `unknown_action`. |
 | `seek` | `{"op":"seek","frames":30}` or `{"op":"seek","time_ms":2500.0}` or `{"op":"seek","settle":true,"max_frames":180}` | `{"ok":true,"frame":73,"time_ms":1216.67,"settled":true,"steps_taken":14}` (`frames` capped at `3600`, `max_frames` capped at `600`). |
 | `resize` | `{"op":"resize","width":3840,"height":2160,"dpr":2.0}` | `{"ok":true,"viewport":{"w":3840,"h":2160,"dpr":2.00}}` |
 | `export_frame` | `{"op":"export_frame","width":3840,"height":2160,"time_ms":1000.0,"png":"captures/4k.png"}` | `{"ok":true,"frame":60,"png":"captures/4k.png","render_ms":18.40}` (temporarily renders at target dimensions/time, captures the PNG, then restores the prior viewport size and clock frame). |
@@ -355,3 +376,11 @@ Practical rules for keeping Kiln consumers on the fast path, plus the intentiona
 - **Analytic SDF rects vs. CPU triangle tessellation:** Kiln evaluates rounded corners, borders, glow, and IGN dithering per fragment instead of tessellating tens of thousands of triangles on the CPU every frame. This keeps CPU rebuilds tiny, eliminates per-frame index/vertex churn, enables `~3–6 µs` dirty-patch replay, and produces crisp resolution-independent corners with zero dark-gradient banding — at the cost of slightly higher fragment ALU on full-screen overdraw layers. On fill-rate-constrained 4K or mobile/TV GPUs, avoid stacking redundant full-screen translucent rects.
 - **Pre-baked `KLA1` Latin atlases vs. runtime text shaping:** `kiln-bake-atlas` pre-rasterizes 329 ASCII + Latin-1/Extended-A glyphs + ASCII kerning tables into EAC-R11 + LZ4 at build time, removing FreeType/HarfBuzz/`stb_truetype` from target binaries and runtime hot paths. That keeps full stripped binaries around `~0.95 MB` (including embedded fonts), with the explicit trade-off that Kiln does not perform runtime HarfBuzz shaping for complex scripts (CJK, Arabic/RTL, Indic ligatures).
 - **Explicit consumer-owned shaders for app-specific materials:** Kiln keeps its core `SdfInstance` compact (88 B) and general-purpose rather than adding domain-specific ubershader branches. Consumer materials should compose `SD_ROUNDED_BOX_GLSL` and `DITHER_GLSL` inside a consumer-owned `CustomPass`.
+
+### Scope, Boundary & Explicit Non-Goals
+
+Kiln is a **deterministic, bare-metal, agent-verifiable GPU UI micro-engine** for high-craft native apps and embedded interfaces.
+
+- **Apps own domain state, focus ownership, and visual styling:** Kiln provides Clay layout, `KLA1` text, instanced GPU compositing (`CustomPass` / `GpuViewport`), deterministic capture, geometry-backed semantic observation (`SemanticTree`), and thin input plumbing. Consumers own their state machines, domain focus models (spatial D-pad graphs, Tab rings, studio selection), and widget appearance.
+- **Target purity & opt-in layering:** `kiln-core` stays 100% libc-free, OS-free, and thread-free (`wasm32-freestanding` with zero imports). Core native `kiln` (layout, text atlas, renderer, semantics) stays free of Zig `threadlocal`s (Android API 28 `-shared -z defs` clean). Host/IPC/desktop-specific capabilities live behind opt-in boundaries so unused layers cost zero bytes and zero syscalls.
+- **Explicit non-goals:** Kiln does **not** ship a styled/themed widget library (`Button`/`DatePicker`/`DataGrid` + design tokens), a CSS/DOM cascade, a retained OOP or reactive VDOM/Signals widget tree, a runtime complex-script text shaper (HarfBuzz/ICU), or a CLI project scaffolder.

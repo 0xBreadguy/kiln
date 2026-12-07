@@ -25,8 +25,9 @@ zig build -Doptimize=ReleaseFast test
 zig build test-headless
 zig build -Doptimize=ReleaseFast test-headless
 
-# Zero-import wasm32-freestanding smoke check for kiln-core (mvp + generic+simd128)
+# Zero-import wasm32-freestanding smoke checks for kiln-core and kiln-behaviors (mvp + generic+simd128)
 zig build smoke-core
+zig build smoke-behaviors
 
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench
@@ -67,6 +68,10 @@ Do not break these without an explicit requirement and updated tests:
    - All headless NDJSON PNG capture paths (`src/headless/driver.zig`, `src/headless/png.zig`) must stay confined to `output_dir_fd` (opened at init with `follow_symlinks = false`, relative-path-only via `validateSafeRelativePath`, atomic exclusive temp rename).
    - Keep SFNT bounds/table validation ahead of `stb_truetype` in `tools/bake_atlas.zig`.
    - Keep overflow and bounds guards intact in `src/text/{lz4,eac_r11_codec,atlas}.zig`, `src/headless/{png,readback,driver}.zig`, and `src/json/cursor.zig`.
+6. **Engine scope & non-goals (`ARCHITECTURE.md` Section 7):**
+   - Keep core Kiln a deterministic GPU UI micro-engine, never a styled widget kit, CSS/DOM engine, retained OOP/reactive widget framework, or runtime complex-script text shaper.
+   - Apps own domain state and focus ownership; core Kiln provides geometry-backed semantic observation and hit-testing (`src/layout/semantics.zig`).
+   - Keep desktop-OS/socket/IPC code out of `kiln-core` and Android-reachable paths so unused layers cost zero bytes and zero syscalls.
 
 ## Documentation & repository hygiene
 

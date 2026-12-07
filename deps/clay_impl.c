@@ -110,3 +110,72 @@ void kiln_clay_abi_sizes(KilnClayAbiSizes *out) {
     out->off_string_chars = offsetof(Clay_String, chars);
     out->off_err_text = offsetof(Clay_ErrorData, errorText);
 }
+
+// Resolves an element's post-layout bounding box and its enclosing Clay clip box
+// (intersected across all nested clip/scroll ancestors and the logical viewport).
+// Returns true iff `elem_id` was declared in the most recent layout pass.
+bool kiln_clay_resolve_element_box(
+    uint32_t elem_id,
+    float *out_x,
+    float *out_y,
+    float *out_w,
+    float *out_h,
+    float *out_clip_x,
+    float *out_clip_y,
+    float *out_clip_w,
+    float *out_clip_h
+) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    if (ctx == NULL || elem_id == 0) return false;
+
+    Clay_LayoutElementHashMapItem *item = Clay__GetHashMapItem(elem_id);
+    if (item == NULL ||
+        item == &Clay_LayoutElementHashMapItem_DEFAULT ||
+        item->generation != ctx->generation + 1 ||
+        item->layoutElement == NULL) {
+        return false;
+    }
+
+    *out_x = item->boundingBox.x;
+    *out_y = item->boundingBox.y;
+    *out_w = item->boundingBox.width;
+    *out_h = item->boundingBox.height;
+
+    float cx0 = 0.0f;
+    float cy0 = 0.0f;
+    float cx1 = ctx->layoutDimensions.width;
+    float cy1 = ctx->layoutDimensions.height;
+
+    Clay_LayoutElement *base = ctx->layoutElements.internalArray;
+    int32_t count = ctx->layoutElements.length;
+    Clay_LayoutElementHashMapItem *cur = item;
+    for (int depth = 0; depth < 32; depth++) {
+        if (cur->layoutElement < base || cur->layoutElement >= base + count) break;
+        int32_t idx = (int32_t)(cur->layoutElement - base);
+        if (idx < 0 || idx >= ctx->layoutElementClipElementIds.length) break;
+        uint32_t clip_id = (uint32_t)Clay__int32_tArray_GetValue(&ctx->layoutElementClipElementIds, idx);
+        if (clip_id == 0 || clip_id == cur->elementId.id) break;
+        Clay_LayoutElementHashMapItem *clip_item = Clay__GetHashMapItem(clip_id);
+        if (clip_item == NULL ||
+            clip_item == &Clay_LayoutElementHashMapItem_DEFAULT ||
+            clip_item->generation != ctx->generation + 1 ||
+            clip_item->layoutElement == NULL) {
+            break;
+        }
+        float ax0 = clip_item->boundingBox.x;
+        float ay0 = clip_item->boundingBox.y;
+        float ax1 = ax0 + clip_item->boundingBox.width;
+        float ay1 = ay0 + clip_item->boundingBox.height;
+        if (ax0 > cx0) cx0 = ax0;
+        if (ay0 > cy0) cy0 = ay0;
+        if (ax1 < cx1) cx1 = ax1;
+        if (ay1 < cy1) cy1 = ay1;
+        cur = clip_item;
+    }
+
+    *out_clip_x = cx0;
+    *out_clip_y = cy0;
+    *out_clip_w = (cx1 > cx0) ? (cx1 - cx0) : 0.0f;
+    *out_clip_h = (cy1 > cy0) ? (cy1 - cy0) : 0.0f;
+    return true;
+}
