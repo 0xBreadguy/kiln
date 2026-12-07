@@ -895,7 +895,6 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
         .height = 64,
         .dpr = 1.0,
         .clear_color = .{ 1.0, 0.0, 0.0, 1.0 },
-        .output_dir = "zig-out",
     }, null, .{
         .ctx = &app,
         .update = BrightSecretApp.update,
@@ -913,7 +912,7 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
     if (!driver.semantics().truncated) return error.ExpectedTruncatedSemantics;
 
     // Direct capturePng must fail closed with error.SemanticTreeTruncated and write no file.
-    const leak_name = "verify_truncated_must_not_exist.png";
+    const leak_name = "zig-out/verify_truncated_must_not_exist.png";
     driver.output_dir_fd.deleteFile(io, leak_name) catch {};
     if (driver.capturePng(leak_name)) |_| {
         return error.TruncatedCaptureDidNotFailClosed;
@@ -934,9 +933,9 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
     // NDJSON snapshot with png / probe and export_frame must fail closed without writing a file.
     var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotPngNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"zig-out/verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotPngNotBlocked);
     _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"probe\":[[10,10]]}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotProbeNotBlocked);
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":128,\"height\":128,\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedExportNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":128,\"height\":128,\"png\":\"zig-out/verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedExportNotBlocked);
     if (driver.egl.width != 64 or driver.egl.height != 64) return error.TruncatedExportDidNotRestoreSize;
     if (driver.output_dir_fd.openFile(io, leak_name, .{})) |f| {
         f.close(io);
