@@ -235,6 +235,8 @@ pub const sdl = struct {
     pub extern "c" fn SDL_ClearAudioStream(stream: ?*SDL_AudioStream) bool;
     pub extern "c" fn SDL_GetAudioStreamQueued(stream: ?*SDL_AudioStream) c_int;
     pub extern "c" fn SDL_PutAudioStreamData(stream: ?*SDL_AudioStream, buf: ?*const anyopaque, len: c_int) bool;
+    /// Sets stream gain (`0.0` = silence, `1.0` = unity; must be finite and `>= 0`).
+    pub extern "c" fn SDL_SetAudioStreamGain(stream: ?*SDL_AudioStream, gain: f32) bool;
     pub extern "c" fn SDL_GetError() [*:0]const u8;
     pub extern "c" fn SDL_GL_SetAttribute(attr: SDL_GLAttr, value: c_int) bool;
     pub extern "c" fn SDL_CreateWindow(title: [*:0]const u8, w: c_int, h: c_int, flags: SDL_WindowFlags) ?*SDL_Window;
@@ -246,6 +248,7 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
     pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
+    pub extern "c" fn SDL_SetWindowMinimumSize(window: ?*SDL_Window, min_w: c_int, min_h: c_int) bool;
     pub extern "c" fn SDL_PollEvent(event: ?*SDL_Event) bool;
     pub extern "c" fn SDL_WaitEvent(event: ?*SDL_Event) bool;
     pub extern "c" fn SDL_WaitEventTimeout(event: ?*SDL_Event, timeoutMS: i32) bool;
@@ -337,6 +340,12 @@ pub const DesktopWindow = struct {
         };
         errdefer sdl.SDL_DestroyWindow(window);
 
+        if (cfg.min_width != 0 or cfg.min_height != 0) {
+            if (!sdl.SDL_SetWindowMinimumSize(window, cfg.min_width, cfg.min_height)) {
+                std.log.warn("SDL_SetWindowMinimumSize failed: {s}", .{sdl.SDL_GetError()});
+            }
+        }
+
         var gl_ctx = sdl.SDL_GL_CreateContext(window);
         if (gl_ctx == null and comptime builtin.target.os.tag != .macos) {
             // Fall back to GLES 3.0 if 3.2 isn't offered by the driver.
@@ -425,6 +434,14 @@ pub const DesktopWindow = struct {
 
     pub fn swapBuffers(self: *DesktopWindow) void {
         _ = sdl.SDL_GL_SwapWindow(self.window);
+    }
+
+    /// Sets the minimum logical size of the window's client area (`0` removes the
+    /// limit on that axis). Returns `false` if SDL rejects the request (call
+    /// `sdl.SDL_GetError()` for details). Any resulting resize is delivered via
+    /// the normal `.resize` event.
+    pub fn setMinimumSize(self: *DesktopWindow, min_w: i32, min_h: i32) bool {
+        return sdl.SDL_SetWindowMinimumSize(self.window, min_w, min_h);
     }
 
     pub fn refreshSizes(self: *DesktopWindow) void {
@@ -574,4 +591,12 @@ test "sdl3 event layout, key/button/mod mapping" {
     try std.testing.expectEqual(host.Key.slash, mapKey('/'));
     try std.testing.expectEqual(host.Key.media_play_pause, mapKey(sdl.SDLK_MEDIA_PLAY_PAUSE));
     try std.testing.expectEqual(host.Key.browser_back, mapKey(sdl.SDLK_AC_BACK));
+}
+
+test "sdl3 extern ABI signatures for audio gain and window minimum size" {
+    comptime {
+        std.debug.assert(@TypeOf(sdl.SDL_SetAudioStreamGain) == fn (?*sdl.SDL_AudioStream, f32) callconv(.c) bool);
+        std.debug.assert(@TypeOf(sdl.SDL_SetWindowMinimumSize) == fn (?*sdl.SDL_Window, c_int, c_int) callconv(.c) bool);
+        std.debug.assert(@TypeOf(DesktopWindow.setMinimumSize) == fn (*DesktopWindow, i32, i32) bool);
+    }
 }
