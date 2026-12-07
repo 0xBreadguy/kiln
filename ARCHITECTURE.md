@@ -54,8 +54,8 @@ kiln/
 │   │   ├── cursor.zig               # Schema-directed zero-DOM JSON cursor
 │   │   └── scan.zig                 # Streaming JSON tokenizer with fast ASCII unescaped path
 │   ├── host/
-│   │   ├── host.zig                 # Backend-agnostic WindowConfig, Key, Modifiers, Event types
-│   │   └── sdl3.zig                 # Thin SDL3 desktop window host (Wayland/X11 GLES, macOS Cocoa GL 4.1)
+│   │   ├── host.zig                 # Backend-agnostic WindowConfig, Key, KeyShortcut, Modifiers, InputSource, CursorShape, Event
+│   │   └── sdl3.zig                 # Thin SDL3 desktop host (Wayland/X11 GLES, macOS Cocoa GL 4.1, text input, clipboard, cursors, file drop)
 │   └── headless/
 │       ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
 │       ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)

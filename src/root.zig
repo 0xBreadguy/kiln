@@ -65,6 +65,7 @@ test {
     _ = headless.png;
     _ = headless.readback;
     _ = headless.driver;
+    _ = host.types;
     _ = host.sdl3;
     _ = pool;
     _ = @import("tmp_name.zig");

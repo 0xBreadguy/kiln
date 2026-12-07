@@ -461,7 +461,7 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
                     .key_down => |k| if (k.key == .escape) {
                         running = false;
                     } else DemoApp.onEventCb(&app, cur),
-                    .key_up => {},
+                    .key_up, .window_focus, .text_input, .paste, .file_drop => {},
                 }
             }
         }
