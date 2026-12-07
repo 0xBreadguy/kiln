@@ -1054,93 +1054,81 @@ fn verifyTestPngChunksAndPixels(
     }
 }
 
+const TestRgbaPair = struct {
+    top_down: []u8,
+    bottom_up: []u8,
+    fn init(alloc: std.mem.Allocator, w: usize, h: usize, pixelFn: *const fn (usize, usize) [4]u8) !TestRgbaPair {
+        const row_bytes = w * 4;
+        const td = try alloc.alloc(u8, h * row_bytes);
+        errdefer alloc.free(td);
+        const bu = try alloc.alloc(u8, h * row_bytes);
+        for (0..h) |y| {
+            for (0..w) |x| td[(y * w + x) * 4 ..][0..4].* = pixelFn(x, y);
+            @memcpy(bu[(h - 1 - y) * row_bytes ..][0..row_bytes], td[y * row_bytes ..][0..row_bytes]);
+        }
+        return .{ .top_down = td, .bottom_up = bu };
+    }
+    fn deinit(self: TestRgbaPair, alloc: std.mem.Allocator) void {
+        alloc.free(self.bottom_up);
+        alloc.free(self.top_down);
+    }
+};
+
+fn expectPngAndFree(alloc: std.mem.Allocator, png: []u8, w: usize, h: usize, expected_td: []const u8, intent: ?SrgbIntent) !void {
+    defer alloc.free(png);
+    try verifyTestPngChunksAndPixels(alloc, png, w, h, expected_td, intent);
+}
+
 test "encodePng and PngStreamEncoder emit sRGB perceptual chunk by default and decode pixel-identically" {
     const allocator = std.testing.allocator;
     const w: usize = 37;
     const h: usize = 29;
-    const row_bytes = w * 4;
-    const top_down = try allocator.alloc(u8, h * row_bytes);
-    defer allocator.free(top_down);
-    const bottom_up = try allocator.alloc(u8, h * row_bytes);
-    defer allocator.free(bottom_up);
-
-    for (0..h) |y| {
-        for (0..w) |x| {
-            const i = (y * w + x) * 4;
-            top_down[i..][0..4].* = .{
-                @intCast((x * 7 + y * 3) & 0xFF),
-                @intCast((y * 11 + 19) & 0xFF),
-                @intCast(((x ^ y) * 5) & 0xFF),
-                @intCast(200 + ((x + y) % 56)),
-            };
+    const pix = struct {
+        fn f(x: usize, y: usize) [4]u8 {
+            return .{ @intCast((x * 7 + y * 3) & 0xFF), @intCast((y * 11 + 19) & 0xFF), @intCast(((x ^ y) * 5) & 0xFF), @intCast(200 + ((x + y) % 56)) };
         }
-        @memcpy(bottom_up[(h - 1 - y) * row_bytes ..][0..row_bytes], top_down[y * row_bytes ..][0..row_bytes]);
-    }
+    }.f;
+    const img = try TestRgbaPair.init(allocator, w, h, pix);
+    defer img.deinit(allocator);
 
-    const oneshot_td = try encodePng(allocator, w, h, top_down);
-    defer allocator.free(oneshot_td);
-    try verifyTestPngChunksAndPixels(allocator, oneshot_td, w, h, top_down, .perceptual);
-
-    const oneshot_bu = try encodePngBottomUp(allocator, w, h, bottom_up);
-    defer allocator.free(oneshot_bu);
-    try verifyTestPngChunksAndPixels(allocator, oneshot_bu, w, h, top_down, .perceptual);
+    try expectPngAndFree(allocator, try encodePng(allocator, w, h, img.top_down), w, h, img.top_down, .perceptual);
+    try expectPngAndFree(allocator, try encodePngBottomUp(allocator, w, h, img.bottom_up), w, h, img.top_down, .perceptual);
 
     var stream = PngStreamEncoder.init(allocator);
     defer stream.deinit();
-
-    const stream_td = try stream.encode(allocator, w, h, top_down);
-    defer allocator.free(stream_td);
-    try verifyTestPngChunksAndPixels(allocator, stream_td, w, h, top_down, .perceptual);
-
-    const stream_bu = try stream.encodeBottomUp(allocator, w, h, bottom_up);
-    defer allocator.free(stream_bu);
-    try verifyTestPngChunksAndPixels(allocator, stream_bu, w, h, top_down, .perceptual);
+    try expectPngAndFree(allocator, try stream.encode(allocator, w, h, img.top_down), w, h, img.top_down, .perceptual);
+    try expectPngAndFree(allocator, try stream.encodeBottomUp(allocator, w, h, img.bottom_up), w, h, img.top_down, .perceptual);
 }
 
 test "EncodeOptions supports all sRGB intents, untagged output, and PngStreamEncoder persistence" {
     const allocator = std.testing.allocator;
     const w: usize = 24;
     const h: usize = 16;
-    const row_bytes = w * 4;
-    const top_down = try allocator.alloc(u8, h * row_bytes);
-    defer allocator.free(top_down);
-    const bottom_up = try allocator.alloc(u8, h * row_bytes);
-    defer allocator.free(bottom_up);
-
-    for (0..h) |y| {
-        for (0..w) |x| {
-            const i = (y * w + x) * 4;
-            top_down[i..][0..4].* = .{ @intCast(x * 10), @intCast(y * 15), @intCast((x + y) * 6), 255 };
+    const pix = struct {
+        fn f(x: usize, y: usize) [4]u8 {
+            return .{ @intCast(x * 10), @intCast(y * 15), @intCast((x + y) * 6), 255 };
         }
-        @memcpy(bottom_up[(h - 1 - y) * row_bytes ..][0..row_bytes], top_down[y * row_bytes ..][0..row_bytes]);
-    }
+    }.f;
+    const img = try TestRgbaPair.init(allocator, w, h, pix);
+    defer img.deinit(allocator);
 
-    const tagged_default = try encodePng(allocator, w, h, top_down);
+    const tagged_default = try encodePng(allocator, w, h, img.top_down);
     defer allocator.free(tagged_default);
-    const untagged = try encodePngWithOptions(allocator, w, h, top_down, .{ .srgb = null });
+    const untagged = try encodePngWithOptions(allocator, w, h, img.top_down, .{ .srgb = null });
     defer allocator.free(untagged);
-    try verifyTestPngChunksAndPixels(allocator, untagged, w, h, top_down, null);
+    try verifyTestPngChunksAndPixels(allocator, untagged, w, h, img.top_down, null);
     try std.testing.expectEqual(tagged_default.len - 13, untagged.len);
 
-    const untagged_bu = try encodePngBottomUpWithOptions(allocator, w, h, bottom_up, .{ .srgb = null });
-    defer allocator.free(untagged_bu);
-    try verifyTestPngChunksAndPixels(allocator, untagged_bu, w, h, top_down, null);
+    try expectPngAndFree(allocator, try encodePngBottomUpWithOptions(allocator, w, h, img.bottom_up, .{ .srgb = null }), w, h, img.top_down, null);
 
     for ([_]SrgbIntent{ .perceptual, .relative_colorimetric, .saturation, .absolute_colorimetric }) |intent| {
-        const png_td = try encodePngWithOptions(allocator, w, h, top_down, .{ .srgb = intent });
-        defer allocator.free(png_td);
-        try verifyTestPngChunksAndPixels(allocator, png_td, w, h, top_down, intent);
-
-        const png_bu = try encodePngBottomUpWithOptions(allocator, w, h, bottom_up, .{ .srgb = intent });
-        defer allocator.free(png_bu);
-        try verifyTestPngChunksAndPixels(allocator, png_bu, w, h, top_down, intent);
+        try expectPngAndFree(allocator, try encodePngWithOptions(allocator, w, h, img.top_down, .{ .srgb = intent }), w, h, img.top_down, intent);
+        try expectPngAndFree(allocator, try encodePngBottomUpWithOptions(allocator, w, h, img.bottom_up, .{ .srgb = intent }), w, h, img.top_down, intent);
     }
 
     var stream = PngStreamEncoder.initWithOptions(allocator, .{ .srgb = .relative_colorimetric });
     defer stream.deinit();
-    const s0 = try stream.encode(allocator, w, h, top_down);
-    defer allocator.free(s0);
-    try verifyTestPngChunksAndPixels(allocator, s0, w, h, top_down, .relative_colorimetric);
+    try expectPngAndFree(allocator, try stream.encode(allocator, w, h, img.top_down), w, h, img.top_down, .relative_colorimetric);
 
     // Dimension change triggers clearCache(); configured sRGB option must persist.
     const small = try allocator.alloc(u8, 8 * 8 * 4);

@@ -85,6 +85,19 @@ const Shot = struct {
         }
         return brightest;
     }
+
+    fn expectSnapshotRegion(env: CheckEnv, label: []const u8, r: LogicalRect, inset: f32, want: [4]u8, tol: i32) !void {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, label, r, inset, want, tol);
+    }
+
+    fn expectBgAndBadge(env: CheckEnv, bg_lbl: []const u8, bg_r: LogicalRect, bg_col: [4]u8, bd_lbl: []const u8, bd_r: LogicalRect, bd_inset: f32, bd_col: [4]u8, bd_tol: i32) !void {
+        const s = try Shot.take(env.allocator, env.fbo);
+        defer s.deinit(env.allocator);
+        try expectRegion(s, bg_lbl, bg_r, 0, bg_col, 0);
+        try expectRegion(s, bd_lbl, bd_r, bd_inset, bd_col, bd_tol);
+    }
 };
 
 fn near(a: [4]u8, b: [4]u8, tol: i32) bool {
@@ -780,11 +793,7 @@ fn checkRetainedContractAndTransparentClear(env: CheckEnv) !void {
     r.replayPatched(CLEAR);
     try expectNoGlError("replay before first render");
     if (r.draws != 0) return fail("replay before first render issued {d} draws, want 0", .{r.draws});
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "sentinel untouched before first render", clear_bg, 0, sentinel, 0);
-    }
+    try Shot.expectSnapshotRegion(env, "sentinel untouched before first render", clear_bg, 0, sentinel, 0);
 
     // 2. Static frame -> invalidateRetained() -> resize() -> setMainFbo() lifecycle.
     const badge_blue = [4]f32{ 40.0 / 255.0, 120.0 / 255.0, 220.0 / 255.0, 1.0 };
@@ -801,19 +810,13 @@ fn checkRetainedContractAndTransparentClear(env: CheckEnv) !void {
     r.invalidateRetained();
     if (r.retainedFrameValid()) return fail("retainedFrameValid() still true after invalidateRetained()", .{});
     if (r.findRectSlot(badge_id) != null) return fail("findRectSlot() returned slot after invalidateRetained()", .{});
-    // Patching and replaying after invalidateRetained() must be ignored (sentinel untouched, draws unchanged).
     fillSentinel(env.fbo, sentinel);
     r.patchRectColor(initial_slot, badge_amber_u8, badge_amber_u8);
     r.replayStable(CLEAR);
     r.replayPatched(CLEAR);
     try expectNoGlError("replay after invalidateRetained");
     if (r.draws != draws_before_invalidate) return fail("replay after invalidateRetained mutated draws ({d} -> {d})", .{ draws_before_invalidate, r.draws });
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "sentinel untouched after invalidateRetained (bg)", clear_bg, 0, sentinel, 0);
-        try expectRegion(s, "sentinel untouched after invalidateRetained (badge)", badge_box, 0, sentinel, 0);
-    }
+    try Shot.expectBgAndBadge(env, "sentinel untouched after invalidateRetained (bg)", clear_bg, sentinel, "sentinel untouched after invalidateRetained (badge)", badge_box, 0, sentinel, 0);
 
     // Same-size resize() and same-FBO setMainFbo() preserve validity; changed values invalidate.
     r.render(buildOverlayScene(layout, badge_blue), PARAMS);
@@ -836,95 +839,45 @@ fn checkRetainedContractAndTransparentClear(env: CheckEnv) !void {
 
     // 3. Transparent overlay replay: transparent_clear=true must be preserved on replayStable and
     //    replayPatched for both alpha=0 clear_color and opaque default clear_color.
-    const transparent_zero_params = kiln.gfx.renderer.RenderFrameParams{
-        .logical_w = W,
-        .logical_h = H,
-        .fb_w = W,
-        .fb_h = H,
-        .clear_color = .{ 0, 0, 0, 0 },
-        .transparent_clear = true,
-        .headless = true,
-    };
+    const zero_u8 = [4]u8{ 0, 0, 0, 0 };
+    const transparent_zero_params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .clear_color = .{ 0, 0, 0, 0 }, .transparent_clear = true, .headless = true };
+    const transparent_opaque_col_params = kiln.gfx.renderer.RenderFrameParams{ .logical_w = W, .logical_h = H, .fb_w = W, .fb_h = H, .clear_color = CLEAR, .transparent_clear = true, .headless = true };
 
     r.render(buildOverlayScene(layout, badge_blue), transparent_zero_params);
     try expectNoGlError("transparent overlay render (zero clear_color)");
     if (!r.retainedFrameValid()) return fail("transparent overlay frame reported retainedFrameValid() == false", .{});
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "transparent render bg", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-        try expectRegion(s, "transparent render badge", badge_box, 2, badge_blue_u8, 2);
-    }
+    try Shot.expectBgAndBadge(env, "transparent render bg", clear_bg, zero_u8, "transparent render badge", badge_box, 2, badge_blue_u8, 2);
 
     r.replayStable(.{ 0, 0, 0, 0 });
     try expectNoGlError("transparent replayStable (zero clear_color)");
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "transparent replayStable bg (zero clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-        try expectRegion(s, "transparent replayStable badge", badge_box, 2, badge_blue_u8, 2);
-    }
+    try Shot.expectBgAndBadge(env, "transparent replayStable bg (zero clear)", clear_bg, zero_u8, "transparent replayStable badge", badge_box, 2, badge_blue_u8, 2);
 
-    // Pass an OPAQUE clear_color to render(transparent_clear=true) and replayStable/replayPatched:
-    // replay must preserve transparent_clear=true (alpha == 0) rather than forcing alpha == 255.
-    const transparent_opaque_col_params = kiln.gfx.renderer.RenderFrameParams{
-        .logical_w = W,
-        .logical_h = H,
-        .fb_w = W,
-        .fb_h = H,
-        .clear_color = CLEAR,
-        .transparent_clear = true,
-        .headless = true,
-    };
     r.render(buildOverlayScene(layout, badge_blue), transparent_opaque_col_params);
     r.replayStable(CLEAR);
     try expectNoGlError("transparent replayStable (opaque clear_color)");
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "transparent replayStable bg (opaque clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-        try expectRegion(s, "transparent replayStable badge (opaque clear)", badge_box, 2, badge_blue_u8, 2);
-    }
+    try Shot.expectBgAndBadge(env, "transparent replayStable bg (opaque clear)", clear_bg, zero_u8, "transparent replayStable badge (opaque clear)", badge_box, 2, badge_blue_u8, 2);
 
     const badge_slot = r.findRectSlot(badge_id) orelse return fail("findRectSlot() missed overlay-badge on transparent frame", .{});
     r.patchRectColor(badge_slot, badge_amber_u8, badge_amber_u8);
     r.replayPatched(.{ 0, 0, 0, 0 });
     try expectNoGlError("transparent replayPatched (zero clear_color)");
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "transparent replayPatched bg (zero clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-        try expectRegion(s, "transparent replayPatched badge (amber)", badge_box, 2, badge_amber_u8, 2);
-    }
+    try Shot.expectBgAndBadge(env, "transparent replayPatched bg (zero clear)", clear_bg, zero_u8, "transparent replayPatched badge (amber)", badge_box, 2, badge_amber_u8, 2);
 
     r.patchRectColor(badge_slot, badge_green_u8, badge_green_u8);
     r.replayPatched(CLEAR);
     try expectNoGlError("transparent replayPatched (opaque clear_color)");
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "transparent replayPatched bg (opaque clear)", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-        try expectRegion(s, "transparent replayPatched badge (green)", badge_box, 2, badge_green_u8, 2);
-    }
+    try Shot.expectBgAndBadge(env, "transparent replayPatched bg (opaque clear)", clear_bg, zero_u8, "transparent replayPatched badge (green)", badge_box, 2, badge_green_u8, 2);
 
     // Empty frame with transparent_clear=true is retained and preserves alpha==0 on replay.
     r.render(std.mem.zeroes(clay.Clay_RenderCommandArray), transparent_opaque_col_params);
     if (!r.retainedFrameValid()) return fail("empty transparent frame reported retainedFrameValid() == false", .{});
     r.replayStable(CLEAR);
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "empty transparent replay bg", clear_bg, 0, .{ 0, 0, 0, 0 }, 0);
-    }
+    try Shot.expectSnapshotRegion(env, "empty transparent replay bg", clear_bg, 0, zero_u8, 0);
 
     // Switching back to transparent_clear=false restores opaque clearing on render and replay.
     r.render(buildOverlayScene(layout, badge_blue), PARAMS);
     r.replayStable(CLEAR);
-    {
-        const s = try Shot.take(env.allocator, env.fbo);
-        defer s.deinit(env.allocator);
-        try expectRegion(s, "opaque replay bg", clear_bg, 0, .{ 10, 9, 8, 255 }, 0);
-    }
+    try Shot.expectSnapshotRegion(env, "opaque replay bg", clear_bg, 0, .{ 10, 9, 8, 255 }, 0);
 
     // 4. Retained draw-bearing CustomPass invalidates on TextureCache upload, removal, and LRU
     //    eviction even when image_groups is empty; emit-only CustomPass without images stays valid.

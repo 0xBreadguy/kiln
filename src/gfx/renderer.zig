@@ -595,6 +595,19 @@ pub const Renderer = struct {
         return self.routeViewportInputWithSource(kind, logical_x, logical_y, delta, button, modifiers, .user);
     }
 
+    fn callViewportInput(
+        vp: PreparedViewport,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        uv: [2]f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+        source: host_mod.InputSource,
+    ) bool {
+        const handler = vp.hooks.on_input orelse return false;
+        return handler(vp.hooks.ctx, .{ .kind = kind, .uv = uv, .delta = delta, .button = button, .modifiers = modifiers, .source = source });
+    }
+
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
     /// with explicit `InputSource` provenance (respecting active Clay scissor clips).
     pub fn routeViewportInputWithSource(
@@ -611,19 +624,9 @@ pub const Renderer = struct {
         while (i > 0) {
             i -= 1;
             const vp = self.prepared_viewports.items[i];
-            if (vp.hooks.on_input) |handler| {
-                if (!clipContains(vp.logical_clip, logical_x, logical_y)) continue;
-                if (viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y)) |uv| {
-                    if (handler(vp.hooks.ctx, .{
-                        .kind = kind,
-                        .uv = uv,
-                        .delta = delta,
-                        .button = button,
-                        .modifiers = modifiers,
-                        .source = source,
-                    })) return true;
-                }
-            }
+            if (vp.hooks.on_input == null or !clipContains(vp.logical_clip, logical_x, logical_y)) continue;
+            const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
+            if (callViewportInput(vp, kind, uv, delta, button, modifiers, source)) return true;
         }
         return false;
     }
@@ -681,17 +684,8 @@ pub const Renderer = struct {
                     // viewport nor leak to `app.on_event`.
                     return true;
                 };
-                if (vp.hooks.on_input) |handler| {
-                    const uv = viewport_mod.mapPointerToViewportClamped(vp.ctx.logical, logical_x, logical_y) orelse .{ 0.0, 0.0 };
-                    _ = handler(vp.hooks.ctx, .{
-                        .kind = kind,
-                        .uv = uv,
-                        .delta = delta,
-                        .button = button,
-                        .modifiers = modifiers,
-                        .source = source,
-                    });
-                }
+                const uv = viewport_mod.mapPointerToViewportClamped(vp.ctx.logical, logical_x, logical_y) orelse .{ 0.0, 0.0 };
+                _ = callViewportInput(vp, kind, uv, delta, button, modifiers, source);
                 return true;
             }
         }
@@ -700,25 +694,16 @@ pub const Renderer = struct {
         while (i > 0) {
             i -= 1;
             const vp = self.prepared_viewports.items[i];
-            if (vp.hooks.on_input) |handler| {
-                if (!clipContains(vp.logical_clip, logical_x, logical_y)) continue;
-                const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
-                if (!sem.canRouteToViewportElement(layout, vp.elem_id, logical_x, logical_y)) continue;
-                if (handler(vp.hooks.ctx, .{
-                    .kind = kind,
-                    .uv = uv,
-                    .delta = delta,
-                    .button = button,
-                    .modifiers = modifiers,
-                    .source = source,
-                })) {
-                    if (kind == .pointer_down) {
-                        self.captured_viewport_id = vp.id;
-                        self.captured_buttons = .empty;
-                        self.captured_buttons.set(button);
-                    }
-                    return true;
+            if (vp.hooks.on_input == null or !clipContains(vp.logical_clip, logical_x, logical_y)) continue;
+            const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
+            if (!sem.canRouteToViewportElement(layout, vp.elem_id, logical_x, logical_y)) continue;
+            if (callViewportInput(vp, kind, uv, delta, button, modifiers, source)) {
+                if (kind == .pointer_down) {
+                    self.captured_viewport_id = vp.id;
+                    self.captured_buttons = .empty;
+                    self.captured_buttons.set(button);
                 }
+                return true;
             }
         }
         return false;
