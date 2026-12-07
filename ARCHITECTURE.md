@@ -39,7 +39,7 @@ kiln/
 │   │   ├── format.zig               # Comptime-parsed zero-bloat frame-arena string formatter
 │   │   └── semantics.zig            # SemanticTree, SemanticWriter, post-layout bounds resolution
 │   ├── gfx/
-│   │   ├── gl.zig                   # Unified GLES 3.x / Desktop OpenGL 4.1 Core bindings + GlCaps
+│   │   ├── gl.zig                   # Unified GLES 3.x / Desktop OpenGL 4.1 Core bindings (`clearDepth`, `GlCaps`, platform-gated `gl.c`)
 │   │   ├── shaders.zig              # Built-in GLSL, GLSL 410 adapter, ProgramCache (`KSH1`)
 │   │   ├── renderer.zig             # Unified instanced 4-lane renderer + retained replay
 │   │   ├── textures.zig             # VRAM- and slot-capped LRU TextureCache

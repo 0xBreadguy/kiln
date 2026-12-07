@@ -102,8 +102,11 @@ pub export fn kiln_android_smoke_render(atlas_ptr: ?[*]const u8, atlas_len: usiz
         .fb_w = fb_w,
         .fb_h = fb_h,
     });
-    // Keep GLES 3.0 tile-discard entry points in the Android API 28 `-Wl,-z,defs -lGLESv3` link gate.
+    // Keep GLES 3.0 tile-discard and depth-clear entry points in the Android API 28 `-Wl,-z,defs -lGLESv3` link gate.
+    // `clearDepth(1.0)` sets the default GL clear depth solely to force `-lGLESv3` symbol resolution (`glClearDepthf`, not `glClearDepth`).
     const gl = kiln.gfx.gl.c;
+    comptime std.debug.assert(!@hasDecl(gl, "glClearDepth"));
+    kiln.gfx.gl.clearDepth(1.0);
     if (comptime @hasDecl(gl, "glInvalidateFramebuffer")) {
         const discard = [_]gl.GLenum{ gl.GL_DEPTH, gl.GL_STENCIL };
         gl.glInvalidateSubFramebuffer(gl.GL_FRAMEBUFFER, discard.len, &discard, 0, 0, @max(fb_w, 1), @max(fb_h, 1));

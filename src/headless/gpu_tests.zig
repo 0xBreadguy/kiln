@@ -142,3 +142,162 @@ test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
     driver.stepOne();
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "gl.clearDepth and desktop glClearDepth clear depth attachment accurately" {
+    // Verify exact Khronos C ABI signatures in this GL-linked test binary (safe from
+    // pure-CPU Linux DWARF relocation issues).
+    comptime {
+        std.debug.assert(@TypeOf(gl.glClearDepthf) == fn (gl.GLfloat) callconv(.c) void);
+        if (gl_mod.is_macos) {
+            std.debug.assert(@TypeOf(gl.glClearDepth) == fn (gl.GLdouble) callconv(.c) void);
+        }
+    }
+
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 64, .height = 64, .format = .rgba8 });
+    defer egl.deinit();
+
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+    const caps = gl_mod.GlCaps.probe();
+
+    {
+        const size: gl.GLsizei = 16;
+        var fbo: gl.GLuint = 0;
+        var color_rb: gl.GLuint = 0;
+        var depth_rb: gl.GLuint = 0;
+        gl.glGenFramebuffers(1, &fbo);
+        defer gl.glDeleteFramebuffers(1, &fbo);
+        gl.glGenRenderbuffers(1, &color_rb);
+        defer gl.glDeleteRenderbuffers(1, &color_rb);
+        gl.glGenRenderbuffers(1, &depth_rb);
+        defer gl.glDeleteRenderbuffers(1, &depth_rb);
+
+        gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, color_rb);
+        gl.glRenderbufferStorage(gl.GL_RENDERBUFFER, gl.GL_RGBA8, size, size);
+        gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, depth_rb);
+        gl.glRenderbufferStorage(gl.GL_RENDERBUFFER, gl.GL_DEPTH_COMPONENT24, size, size);
+        gl.glBindRenderbuffer(gl.GL_RENDERBUFFER, 0);
+
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        defer gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, 0);
+        gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_RENDERBUFFER, color_rb);
+        gl.glFramebufferRenderbuffer(gl.GL_FRAMEBUFFER, gl.GL_DEPTH_ATTACHMENT, gl.GL_RENDERBUFFER, depth_rb);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_FRAMEBUFFER_COMPLETE), gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER));
+
+        var pcache = kiln.gfx.shaders.ProgramCache.init(std.testing.allocator, caps);
+        defer pcache.deinit(true);
+
+        const vert_src =
+            \\#version 300 es
+            \\precision highp float;
+            \\uniform float u_z;
+            \\void main() {
+            \\    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+            \\    gl_Position = vec4(p, u_z, 1.0);
+            \\}
+        ;
+        const frag_src =
+            \\#version 300 es
+            \\precision mediump float;
+            \\uniform vec4 u_color;
+            \\out vec4 o_color;
+            \\void main() {
+            \\    o_color = u_color;
+            \\}
+        ;
+        const prog = try pcache.link(vert_src, frag_src);
+        defer gl.glDeleteProgram(prog);
+
+        const u_z = gl.glGetUniformLocation(prog, "u_z");
+        const u_color = gl.glGetUniformLocation(prog, "u_color");
+        try std.testing.expect(u_z >= 0);
+        try std.testing.expect(u_color >= 0);
+
+        var vao: gl.GLuint = 0;
+        gl.glGenVertexArrays(1, &vao);
+        defer gl.glDeleteVertexArrays(1, &vao);
+
+        gl.glViewport(0, 0, size, size);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glDisable(gl.GL_CULL_FACE);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glEnable(gl.GL_DEPTH_TEST);
+        defer gl.glDisable(gl.GL_DEPTH_TEST);
+        gl.glDepthMask(gl.GL_TRUE);
+        gl.glDepthFunc(gl.GL_LESS);
+        gl.glUseProgram(prog);
+        gl.glBindVertexArray(vao);
+        defer gl.glBindVertexArray(0);
+        defer gl.glUseProgram(0);
+
+        const readCenter = struct {
+            fn call() [4]u8 {
+                var px: [4]u8 = .{ 0, 0, 0, 0 };
+                gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+                gl.glReadPixels(8, 8, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &px);
+                return px;
+            }
+        }.call;
+
+        const drawQuad = struct {
+            fn call(z_loc: gl.GLint, color_loc: gl.GLint, ndc_z: f32, r: f32, g: f32, b: f32) void {
+                gl.glUniform1f(z_loc, ndc_z);
+                gl.glUniform4f(color_loc, r, g, b, 1.0);
+                gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+            }
+        }.call;
+
+        // 1. Clear depth to 0.5: NDC z = +0.5 (window z = 0.75) must be rejected; NDC z = -0.5 (window z = 0.25) must pass.
+        gl.glClearColor(0.0, 0.0, 0.0, 1.0);
+        gl_mod.clearDepth(0.5);
+        var depth_clear_val: gl.GLfloat = -1.0;
+        gl.glGetFloatv(gl.GL_DEPTH_CLEAR_VALUE, &depth_clear_val);
+        try std.testing.expectEqual(@as(gl.GLfloat, 0.5), depth_clear_val);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+        drawQuad(u_z, u_color, 0.5, 1.0, 0.0, 0.0);
+        try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, readCenter());
+
+        drawQuad(u_z, u_color, -0.5, 0.0, 1.0, 0.0);
+        try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, readCenter());
+
+        // 2. Clear depth to 1.0: NDC z = +0.5 (window z = 0.75) now passes.
+        gl_mod.clearDepth(1.0);
+        gl.glGetFloatv(gl.GL_DEPTH_CLEAR_VALUE, &depth_clear_val);
+        try std.testing.expectEqual(@as(gl.GLfloat, 1.0), depth_clear_val);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT);
+        drawQuad(u_z, u_color, 0.5, 1.0, 0.0, 0.0);
+        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, readCenter());
+
+        // 3. Khronos [0, 1] clamping: -0.25 clamps to 0.0 (rejects window z = 0.05); 1.5 clamps to 1.0 (accepts window z = 0.95).
+        gl_mod.clearDepth(-0.25);
+        gl.glGetFloatv(gl.GL_DEPTH_CLEAR_VALUE, &depth_clear_val);
+        try std.testing.expectEqual(@as(gl.GLfloat, 0.0), depth_clear_val);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT);
+        drawQuad(u_z, u_color, -0.9, 0.0, 0.0, 1.0);
+        try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, readCenter());
+
+        gl_mod.clearDepth(1.5);
+        gl.glGetFloatv(gl.GL_DEPTH_CLEAR_VALUE, &depth_clear_val);
+        try std.testing.expectEqual(@as(gl.GLfloat, 1.0), depth_clear_val);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT);
+        drawQuad(u_z, u_color, 0.9, 0.0, 0.0, 1.0);
+        try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, readCenter());
+
+        // 4. Direct desktop glClearDepth(GLdouble) binding on macOS OpenGL 4.1 Core.
+        if (comptime gl_mod.is_macos) {
+            gl.glClearDepth(0.25);
+            gl.glGetFloatv(gl.GL_DEPTH_CLEAR_VALUE, &depth_clear_val);
+            try std.testing.expectEqual(@as(gl.GLfloat, 0.25), depth_clear_val);
+            gl.glClear(gl.GL_COLOR_BUFFER_BIT | gl.GL_DEPTH_BUFFER_BIT);
+            // NDC z = 0.0 -> window z = 0.5 (rejected vs 0.25); NDC z = -0.8 -> window z = 0.1 (passes vs 0.25).
+            drawQuad(u_z, u_color, 0.0, 1.0, 0.0, 0.0);
+            try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, readCenter());
+            drawQuad(u_z, u_color, -0.8, 0.0, 1.0, 0.0);
+            try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, readCenter());
+        }
+    }
+
+    // Checked after deferred FBO/program/VAO teardown so cleanup errors cannot slip through.
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
