@@ -643,7 +643,8 @@ pub const Waker = struct {
         const set = server.pollSet(-1);
         if (set.ready) return self.wake();
         var snap: Snapshot = .{ .len = set.len, .timeout_ms = set.timeout_ms, .fds = set.fds };
-        _ = std.c.write(self.ctl[1], std.mem.asBytes(&snap), @sizeOf(Snapshot));
+        // A full pipe (stalled worker) would leave it polling a stale snapshot: wake instead of sleeping.
+        if (std.c.write(self.ctl[1], std.mem.asBytes(&snap), @sizeOf(Snapshot)) != @sizeOf(Snapshot)) self.wake();
     }
 
     /// Closing the pipe's write end ends the thread at its next read.
@@ -667,10 +668,11 @@ pub const Waker = struct {
                 timeout_ms = -1;
                 continue;
             }
-            var snap: Snapshot = undefined;
-            const got = std.c.read(ctl, std.mem.asBytes(&snap), @sizeOf(Snapshot));
+            var snaps: [16]Snapshot = undefined; // whole snapshots only; a backlog collapses to the latest
+            const got = std.c.read(ctl, std.mem.asBytes(&snaps), @sizeOf(@TypeOf(snaps)));
             if (got == 0) return;
-            if (got != @sizeOf(Snapshot)) continue;
+            if (got < @sizeOf(Snapshot)) continue;
+            const snap = snaps[@as(usize, @intCast(got)) / @sizeOf(Snapshot) - 1];
             n = 1 + snap.len;
             timeout_ms = snap.timeout_ms;
             @memcpy(fds[1..n], snap.fds[0..snap.len]);
@@ -2800,4 +2802,17 @@ test "Waker wakes once per arm on connect and on client input" {
     try std.testing.expectEqual(@as(isize, 6), std.c.write(fd, "{\"a\"}\n", 6));
     try Wakes.reach(2);
     try std.testing.expectEqual(@as(usize, 1), srv.pollOnceWithHandler(&ctx, Noop.handle));
+
+    // With the worker stalled (here: absent), arm() wakes the host once the control pipe fills.
+    var stalled: Waker = .{ .wake = Wakes.wake, .ctl = undefined, .thread = undefined };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stalled.ctl));
+    defer for (stalled.ctl) |p| {
+        _ = std.c.close(p);
+    };
+    for (stalled.ctl) |p| try setNonBlockAndCloexec(p);
+    stalled.arm(&srv);
+    try Wakes.reach(2); // idle server: the first arm only queues a snapshot
+    var arms: usize = 1;
+    while (Wakes.count.load(.acquire) == 2 and arms < 100_000) : (arms += 1) stalled.arm(&srv);
+    try Wakes.reach(3);
 }

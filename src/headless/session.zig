@@ -49,6 +49,7 @@ pub const PolicyAction = struct {
     target_id: []const u8,
     role: ?semantics_mod.Role,
     label: []const u8,
+    /// Step action name; empty for an action-less `move_to` hover step.
     action: []const u8,
     value: ?[]const u8 = null,
     delta: ?f32 = null,
@@ -534,6 +535,23 @@ pub const AgentSession = struct {
         return out;
     }
 
+    /// Exactly two finite numbers (clamped to 0..1), else null. Never fails on well-formed JSON, so
+    /// steps with an explicit `action` still ignore `move_to` as they did before hover existed.
+    fn readUv(cur: *cursor_mod.Cursor) !?[2]f32 {
+        if (!try cur.begin('[')) return null;
+        var arr = cursor_mod.Array{};
+        var uv: [2]f32 = undefined;
+        var n: usize = 0; // 3 marks a malformed pair
+        while (try cur.nextElement(&arr)) {
+            const v = try cur.real32();
+            if (v != null and n < 2) {
+                uv[n] = std.math.clamp(v.?, 0.0, 1.0);
+                n += 1;
+            } else n = 3;
+        }
+        return if (n == 2) uv else null;
+    }
+
     fn parseModsArray(cur: *cursor_mod.Cursor) !host_mod.Modifiers {
         var mods: host_mod.Modifiers = .{};
         if (!try cur.begin('[')) return mods;
@@ -586,7 +604,7 @@ pub const AgentSession = struct {
             .dx => spec.dx = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .dy => spec.dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .steps => spec.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1),
-            .move_to => spec.move_to = try readPair(cur, f32, .{ 0.5, 0.5 }),
+            .move_to => spec.move_to = try readUv(cur),
             .from => if (try readPair(cur, f32, spec.from_uv)) |uv| {
                 spec.from_uv = uv;
             },
@@ -641,7 +659,7 @@ pub const AgentSession = struct {
             .target_id = if (target_node) |n| n.id else "",
             .role = if (target_node) |n| n.role else null,
             .label = if (target_node) |n| n.label else "",
-            .action = if (step.action.len == 0 and step.move_to != null) "pointer_move" else step.action,
+            .action = step.action, // empty only for action-less hover: custom actions are never empty
             .value = step.value orelse step.text orelse step.key_name,
             .delta = step.delta,
         });
@@ -1705,6 +1723,30 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     try std.testing.expect(std.mem.find(u8, r2, "\"steps_executed\":1") != null);
     // Third step must NOT have run
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), app.aperture, 0.01);
+
+    // Hover: policy sees an empty action (no custom action can collide), steps with an explicit
+    // action ignore `move_to` as before hover existed, and only an exact [u,v] number pair hovers.
+    const denyHover = struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            return act.action.len != 0;
+        }
+    }.allow;
+    sess.setPolicyGate(denyHover, null);
+    for ([_][2][]const u8{
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.25,0.5]}", "action_refused" },
+        .{ "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn.go\",\"move_to\":[\"meta\"]}", "\"ok\":true" },
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.5]}", "unknown_action" },
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.5,0.5,0.5]}", "unknown_action" },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), case[0], &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), case[1]) != null);
+    }
+    sess.setPolicyGate(null, null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.25,0.5]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"hit_pos\":[30.0,20.0]") != null);
+    try std.testing.expectEqual(@as(usize, 0), sess.pressed_buttons.count());
 }
 
 test "AgentSession parses overloaded top-level act steps as drag count or batch array" {

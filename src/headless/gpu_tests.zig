@@ -790,18 +790,20 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     var rec = try kiln.headless.driver.FrameRecorder.init(std.testing.allocator, W, H, .rgba8, &sink.writer);
     defer rec.deinit();
 
+    driver.stepOne(); // unrecorded: the fbo now holds unredacted private pixels
+    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE); // leaked host state must not skip redaction
     driver.recorder = &rec;
-    driver.seekFrames(2);
+    driver.seekFrames(3);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try driver.handleCommandJson("{\"op\":\"seek\",\"frames\":3}", &out.writer); // agent multi-tick frames are recorded too
     driver.recorder = null;
     driver.stepOne(); // not recorded
-    try std.testing.expectEqual(@as(u64, 5), try rec.finish());
+    try std.testing.expectEqual(@as(u64, 6), try rec.finish());
 
     const frame_bytes = W * H * 4;
-    try std.testing.expectEqual(5 * frame_bytes, sink.written().len);
-    for (0..5) |f| {
+    try std.testing.expectEqual(6 * frame_bytes, sink.written().len);
+    for (0..6) |f| {
         const px = sink.written()[f * frame_bytes ..][0..frame_bytes];
         const at = struct {
             fn get(buf: []const u8, x: usize, y: usize) [4]u8 {

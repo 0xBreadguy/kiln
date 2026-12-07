@@ -82,7 +82,6 @@ pub const sdl = struct {
     pub const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: SDL_EventType = 0x207;
     pub const SDL_EVENT_WINDOW_FOCUS_GAINED: SDL_EventType = 0x20e;
     pub const SDL_EVENT_WINDOW_FOCUS_LOST: SDL_EventType = 0x20f;
-    pub const SDL_EVENT_USER: SDL_EventType = 0x8000;
     pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: SDL_EventType = 0x210;
     pub const SDL_EVENT_KEY_DOWN: SDL_EventType = 0x300;
     pub const SDL_EVENT_KEY_UP: SDL_EventType = 0x301;
@@ -250,6 +249,7 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GL_SetSwapInterval(interval: c_int) bool;
     pub extern "c" fn SDL_GetWindowFlags(window: ?*SDL_Window) SDL_WindowFlags;
     pub extern "c" fn SDL_PushEvent(event: *SDL_Event) bool;
+    pub extern "c" fn SDL_RegisterEvents(numevents: c_int) u32;
     pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
     pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
@@ -318,6 +318,7 @@ pub const DesktopWindow = struct {
             return error.SdlInitFailed;
         }
         errdefer sdl.SDL_Quit();
+        if (wake_event_type.load(.acquire) == 0) wake_event_type.store(sdl.SDL_RegisterEvents(1), .release);
 
         inline for (.{
             .{ sdl.SDL_GL_RED_SIZE, 8 }, .{ sdl.SDL_GL_GREEN_SIZE, 8 }, .{ sdl.SDL_GL_BLUE_SIZE, 8 }, .{ sdl.SDL_GL_ALPHA_SIZE, 8 }, .{ sdl.SDL_GL_DOUBLEBUFFER, 1 },
@@ -523,12 +524,16 @@ pub const DesktopWindow = struct {
     }
 };
 
+/// Event type registered by the first `DesktopWindow.init`, so wakes never alias app-registered events.
+var wake_event_type = std.atomic.Value(u32).init(0);
+
 /// Thread-safe: wakes a `DesktopWindow.nextEvent` wait from any thread (it then returns `null`, as on
 /// timeout). Pass it to `kiln_agent.socket.Waker.start` so agent traffic wakes an idle host loop.
+/// App event filters (`SDL_SetEventFilter`) must let unknown event types through.
 pub fn pushWakeEvent() void {
     var ev: sdl.SDL_Event = .{ .padding = @splat(0) };
-    ev.type = sdl.SDL_EVENT_USER;
-    _ = sdl.SDL_PushEvent(&ev);
+    ev.type = wake_event_type.load(.acquire);
+    if (ev.type != 0) _ = sdl.SDL_PushEvent(&ev);
 }
 
 fn mapButton(b: u8) host.MouseButton {

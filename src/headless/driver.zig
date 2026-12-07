@@ -77,11 +77,13 @@ pub const FrameRecorder = struct {
 
     /// Redacts `.secret` (solid fill) and `.hidden` (`clear_color`) rects of `sem` in `fbo` (the whole
     /// frame when `sem.truncated`), queues it for readback, and writes the previous frame. Frames of
-    /// another size are skipped (compare `frames` with the steps taken to detect this). Leaves scissor
-    /// disabled, so GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
+    /// another size are skipped (compare `frames` with the steps taken to detect this). Enables all color
+    /// writes (so a leaked `glColorMask` cannot skip redaction) and leaves scissor disabled, so
+    /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
         if (self.err != null or std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) return;
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         gl.glEnable(gl.GL_SCISSOR_TEST);
         if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |n| {
             if (n.privacy == .public) continue;
