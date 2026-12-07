@@ -762,3 +762,58 @@ test "ViewportInput.source propagates .agent through HeadlessDriver/AgentSession
 
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "FrameRecorder streams every session-stepped frame top-down with GPU privacy masking" {
+    const RecApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *kiln.layout.clay.LayoutContext, sem: *kiln.layout.semantics.SemanticTree) void {
+            const cl = kiln.layout.clay;
+            cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(16), .childGap = 16 }, .backgroundColor = cl.rgba(200, 40, 40, 255) });
+            inline for (.{ .{ "pin", .secret }, .{ "note", .hidden } }) |spec| {
+                const eid = cl.id(spec[0]);
+                cl.openElement(.{ .id = eid, .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(24) } }, .backgroundColor = cl.rgba(40, 200, 40, 255) });
+                sem.annotate(eid, .{ .id = spec[0], .role = .input, .label = spec[0], .privacy = spec[1] });
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+    };
+    var app: u8 = 0;
+    const W = 160;
+    const H = 80;
+    var driver = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{ .width = W, .height = H, .clear_color = .{ 0, 0, 1, 1 } }, null, .{ .ctx = &app, .update = RecApp.update, .layout = RecApp.layout });
+    defer driver.deinit();
+    var sink: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer sink.deinit();
+    var rec = try kiln.headless.driver.FrameRecorder.init(std.testing.allocator, W, H, .rgba8, &sink.writer);
+    defer rec.deinit();
+
+    driver.stepOne(); // unrecorded: the fbo now holds unredacted private pixels
+    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE); // leaked host state must not skip redaction
+    driver.recorder = &rec;
+    driver.seekFrames(3);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try driver.handleCommandJson("{\"op\":\"seek\",\"frames\":3}", &out.writer); // agent multi-tick frames are recorded too
+    driver.recorder = null;
+    driver.stepOne(); // not recorded
+    try std.testing.expectEqual(@as(u64, 6), try rec.finish());
+
+    const frame_bytes = W * H * 4;
+    try std.testing.expectEqual(6 * frame_bytes, sink.written().len);
+    for (0..6) |f| {
+        const px = sink.written()[f * frame_bytes ..][0..frame_bytes];
+        const at = struct {
+            fn get(buf: []const u8, x: usize, y: usize) [4]u8 {
+                return buf[(y * W + x) * 4 ..][0..4].*;
+            }
+        }.get;
+        try std.testing.expectEqual([4]u8{ 0x18, 0x18, 0x1c, 0xff }, at(px, 30, 20)); // secret: solid redaction, top rows
+        try std.testing.expectEqual([4]u8{ 0, 0, 0xff, 0xff }, at(px, 85, 20)); // hidden: clear color
+        const bg = at(px, 30, 70); // public background stays intact (renderer dither allows +-2)
+        for (bg[0..3], [3]u8{ 200, 40, 40 }) |got, want| try std.testing.expect(@abs(@as(i16, got) - want) <= 2);
+    }
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}

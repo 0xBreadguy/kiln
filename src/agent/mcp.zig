@@ -57,7 +57,7 @@ pub const Transport = union(enum) {
 
 pub const ServerConfig = struct {
     server_name: []const u8 = "kiln-mcp",
-    server_version: []const u8 = "1.0.0",
+    server_version: []const u8 = "1.1.0",
     /// Optional top-level MCP `initialize` `result.instructions` guidance string.
     /// Omitted from the `initialize` response when `null`.
     instructions: ?[]const u8 = null,
@@ -80,6 +80,7 @@ const BuiltinTool = struct {
 // is advertised here so MCP clients emit unambiguous requests.
 const ACT_STEP_COMMON_PROPERTIES: []const u8 =
     "\"action\":{\"type\":\"string\",\"description\":\"Action name: click, drag, wheel, key, text, focus, adjust, or a custom consumer semantic action.\"}," ++
+    "\"move_to\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Hover at [u,v] inside target visible bounds. Omit action.\"}," ++
     "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label.\"}," ++
     "\"key\":{\"type\":\"string\",\"description\":\"Key name or chord (e.g. ctrl+shift+k) for the key action.\"}," ++
     "\"text\":{\"type\":\"string\",\"description\":\"UTF-8 text payload for the text action (also fallback value for custom actions).\"}," ++
@@ -95,13 +96,13 @@ const ACT_STEP_ITEM_SCHEMA: []const u8 =
     "{\"type\":\"object\",\"properties\":{" ++
     ACT_STEP_COMMON_PROPERTIES ++
     ",\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120,\"description\":\"Number of interpolation frames for a drag action (1..120; clamped at runtime).\"}" ++
-    "},\"required\":[\"action\"]}";
+    "},\"anyOf\":[{\"required\":[\"action\"]},{\"required\":[\"move_to\",\"target\"]}]}";
 
 const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_snapshot",
         .op = "snapshot",
-        .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture.",
+        .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture (capture_unsupported when the host has no GPU capture backend).",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes in the snapshot.\"}," ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
@@ -111,7 +112,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_act",
         .op = "act",
-        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes.",
+        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. To hover, supply target and move_to [u,v] with no action. The host can reveal clipped controls. A target still outside the visible area fails with target_clipped. Batches stop at the first failure without undoing earlier steps.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             ACT_STEP_COMMON_PROPERTIES ++
             ",\"steps\":{\"description\":\"Integer drag interpolation steps (1..120) for a single drag, or an ordered batch array of step objects (1..64; ignores top-level action/target fields).\"," ++
@@ -147,7 +148,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_export_frame",
         .op = "export_frame",
-        .description = "Export a rendered frame as a PNG relative to the trusted capture directory, with optional temporary width/height (each side 1..8192; width*height <= 35,389,440), dpr, and time_ms overrides restored after capture.",
+        .description = "Export a rendered frame as a PNG relative to the trusted capture directory, with optional temporary width/height (each side 1..8192; width*height <= 35,389,440), dpr, and time_ms overrides restored after capture. Returns capture_unsupported when the host has no GPU capture backend.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
             "\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8192,\"description\":\"Optional temporary framebuffer width in physical pixels (1..8192; width*height <= 35,389,440; requires height).\"}," ++
@@ -389,10 +390,22 @@ pub const McpServer = struct {
             },
             .unix_socket => |us| {
                 const max_line_bytes = try socket_mod.validateMaxLineBytes(us.max_line_bytes orelse self.cfg.max_line_bytes);
-                return try socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
+                return socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
                     .timeout_ms = us.timeout_ms,
                     .max_line_bytes = max_line_bytes,
-                });
+                }) catch |err| {
+                    const code = switch (err) {
+                        error.SocketNotFound => "socket_not_found",
+                        error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout => "host_unresponsive",
+                        else => return err,
+                    };
+                    return std.json.Stringify.valueAlloc(self.allocator, .{
+                        .ok = false,
+                        .@"error" = code,
+                        .cause = @errorName(err),
+                        .socket_path = us.socket_path,
+                    }, .{});
+                };
             },
         }
     }
@@ -764,13 +777,13 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
         try std.testing.expectEqual(@as(i64, 0), tuple.get("items").?.object.get("minimum").?.integer);
     }
 
-    // 2. kiln_act: describes `wheel` (not `scroll`/`hover`), exposes all step fields & overloaded `steps`
+    // 2. kiln_act: describes wheel and targeted hover, exposes all step fields & overloaded `steps`
     {
         const tool = findTool(tools, "kiln_act");
         const desc = tool.get("description").?.string;
         try std.testing.expect(std.mem.find(u8, desc, "wheel") != null);
         try std.testing.expect(std.mem.find(u8, desc, "scroll") == null);
-        try std.testing.expect(std.mem.find(u8, desc, "hover") == null);
+        try std.testing.expect(std.mem.find(u8, desc, "hover") != null);
 
         const props = tool.get("inputSchema").?.object.get("properties").?.object;
         inline for (.{ "action", "target", "key", "text", "value" }) |f| {
@@ -807,9 +820,10 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
         try std.testing.expectEqual(@as(i64, @intCast(session.MAX_BATCH_STEPS)), batch_schema.get("maxItems").?.integer);
         const step_item = batch_schema.get("items").?.object;
         try std.testing.expectEqualStrings("object", step_item.get("type").?.string);
-        const req = step_item.get("required").?.array.items;
-        try std.testing.expectEqual(@as(usize, 1), req.len);
-        try std.testing.expectEqualStrings("action", req[0].string);
+        const choices = step_item.get("anyOf").?.array.items;
+        try std.testing.expectEqualStrings("action", choices[0].object.get("required").?.array.items[0].string);
+        try std.testing.expectEqualStrings("move_to", choices[1].object.get("required").?.array.items[0].string);
+        try std.testing.expect(props.get("move_to") != null);
         try std.testing.expectEqualStrings("integer", step_item.get("properties").?.object.get("steps").?.object.get("type").?.string);
     }
 
@@ -1798,6 +1812,14 @@ test "McpServer configurable max_line_bytes validation, enforcement, and >256 Ki
         .max_line_bytes = 512 * 1024,
     });
     defer srv.deinit();
+
+    var idle = McpServer.init(alloc, .{ .transport = .{ .unix_socket = .{ .socket_path = srv.path(), .timeout_ms = 10 } } });
+    const idle_response = try idle.dispatchKilnCommand("{\"op\":\"snapshot\"}");
+    defer alloc.free(idle_response);
+    const idle_payload = try std.json.parseFromSlice(std.json.Value, alloc, idle_response, .{});
+    defer idle_payload.deinit();
+    try std.testing.expectEqualStrings("host_unresponsive", idle_payload.value.object.get("error").?.string);
+    try std.testing.expectEqualStrings(srv.path(), idle_payload.value.object.get("socket_path").?.string);
 
     const BigBackend = struct {
         blob: [350 * 1024]u8 = @splat('S'),

@@ -70,6 +70,8 @@ pub const sdl = struct {
     pub const SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG: c_int = 0x0002;
     pub const SDL_WINDOW_FULLSCREEN: SDL_WindowFlags = 0x0000000000000001;
     pub const SDL_WINDOW_OPENGL: SDL_WindowFlags = 0x0000000000000002;
+    pub const SDL_WINDOW_OCCLUDED: SDL_WindowFlags = 0x4;
+    pub const SDL_WINDOW_MINIMIZED: SDL_WindowFlags = 0x40;
     pub const SDL_WINDOW_HIDDEN: SDL_WindowFlags = 0x0000000000000008;
     pub const SDL_WINDOW_BORDERLESS: SDL_WindowFlags = 0x0000000000000010;
     pub const SDL_WINDOW_RESIZABLE: SDL_WindowFlags = 0x0000000000000020;
@@ -245,6 +247,9 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GL_DestroyContext(context: SDL_GLContext) bool;
     pub extern "c" fn SDL_GL_MakeCurrent(window: ?*SDL_Window, context: SDL_GLContext) bool;
     pub extern "c" fn SDL_GL_SetSwapInterval(interval: c_int) bool;
+    pub extern "c" fn SDL_GetWindowFlags(window: ?*SDL_Window) SDL_WindowFlags;
+    pub extern "c" fn SDL_PushEvent(event: *SDL_Event) bool;
+    pub extern "c" fn SDL_RegisterEvents(numevents: c_int) u32;
     pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
     pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
@@ -313,6 +318,7 @@ pub const DesktopWindow = struct {
             return error.SdlInitFailed;
         }
         errdefer sdl.SDL_Quit();
+        if (wake_event_type.load(.acquire) == 0) wake_event_type.store(sdl.SDL_RegisterEvents(1), .release);
 
         inline for (.{
             .{ sdl.SDL_GL_RED_SIZE, 8 }, .{ sdl.SDL_GL_GREEN_SIZE, 8 }, .{ sdl.SDL_GL_BLUE_SIZE, 8 }, .{ sdl.SDL_GL_ALPHA_SIZE, 8 }, .{ sdl.SDL_GL_DOUBLEBUFFER, 1 },
@@ -432,8 +438,19 @@ pub const DesktopWindow = struct {
         return sdl.SDL_SetClipboardText(z.ptr);
     }
 
+    /// True while the window is hidden, minimized, or fully occluded.
+    pub fn isOccluded(self: *const DesktopWindow) bool {
+        return sdl.SDL_GetWindowFlags(self.window) & (sdl.SDL_WINDOW_HIDDEN | sdl.SDL_WINDOW_MINIMIZED | sdl.SDL_WINDOW_OCCLUDED) != 0;
+    }
+
+    /// Presents the frame. While `isOccluded()`, skips the vsync swap (which can block for long
+    /// stretches on hidden or locked macOS windows) and waits up to one 60 Hz frame for the next
+    /// event instead, so the loop keeps pumping agents, stays paced, and wakes early on input or
+    /// `pushWakeEvent`.
     pub fn swapBuffers(self: *DesktopWindow) void {
-        _ = sdl.SDL_GL_SwapWindow(self.window);
+        if (self.isOccluded()) {
+            _ = sdl.SDL_WaitEventTimeout(null, 16);
+        } else _ = sdl.SDL_GL_SwapWindow(self.window);
     }
 
     /// Sets the minimum logical size of the window's client area (`0` removes the
@@ -506,6 +523,18 @@ pub const DesktopWindow = struct {
         };
     }
 };
+
+/// Event type registered by the first `DesktopWindow.init`, so wakes never alias app-registered events.
+var wake_event_type = std.atomic.Value(u32).init(0);
+
+/// Thread-safe: wakes a `DesktopWindow.nextEvent` wait from any thread (it then returns `null`, as on
+/// timeout). Pass it to `kiln_agent.socket.Waker.start` so agent traffic wakes an idle host loop.
+/// App event filters (`SDL_SetEventFilter`) must let unknown event types through.
+pub fn pushWakeEvent() void {
+    var ev: sdl.SDL_Event = .{ .padding = @splat(0) };
+    ev.type = wake_event_type.load(.acquire);
+    if (ev.type != 0) _ = sdl.SDL_PushEvent(&ev);
+}
 
 fn mapButton(b: u8) host.MouseButton {
     return switch (b) {
@@ -605,6 +634,7 @@ test "sdl3 declares audio gain, clipboard, and window minimum size bindings with
         std.debug.assert(@hasDecl(sdl, "SDL_SetClipboardText"));
         std.debug.assert(@hasDecl(DesktopWindow, "getClipboardText"));
         std.debug.assert(@hasDecl(DesktopWindow, "setClipboardText"));
+        std.debug.assert(@TypeOf(pushWakeEvent) == fn () void and @TypeOf(DesktopWindow.isOccluded) == fn (*const DesktopWindow) bool);
         std.debug.assert(@TypeOf(DesktopWindow.setMinimumSize) == fn (*DesktopWindow, i32, i32) bool);
         const get_clip_fn = @typeInfo(@TypeOf(DesktopWindow.getClipboardText)).@"fn";
         std.debug.assert(get_clip_fn.param_types.len == 2);

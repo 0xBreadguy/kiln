@@ -594,14 +594,7 @@ pub const Renderer = struct {
         source: host_mod.InputSource,
     ) bool {
         const handler = vp.hooks.on_input orelse return false;
-        return handler(vp.hooks.ctx, .{
-            .kind = kind,
-            .uv = uv,
-            .delta = delta,
-            .button = button,
-            .modifiers = modifiers,
-            .source = source,
-        });
+        return handler(vp.hooks.ctx, .{ .kind = kind, .uv = uv, .delta = delta, .button = button, .modifiers = modifiers, .source = source });
     }
 
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`

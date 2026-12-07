@@ -50,6 +50,14 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) with verified directory/socket ownership, strict mode enforcement, and peer-UID checks (`SO_PEERCRED`/`getpeereid`), plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
 | `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with `text_input`, clipboard/paste, cursor hints, file drop, and 4 Hz idle event pacing. |
 
+To record an offscreen app, create a `FrameRecorder` over any `std.Io.Writer` (for example ffmpeg's stdin), set `driver.recorder = &rec`, step the session as usual, then call `rec.finish()`. Every frame the session steps is captured, including each tick of agent commands, as tightly packed top-down `rgba8` (or GPU-packed `nv12` / `p010`) with private regions masked. Agent replies report the session clock cursor: at 60 Hz, a first step renders index 0 and reports frame 1 at 16.67 ms, and recorded frames are in capture order. They match clock indices only while you step frame by frame from index 0, because a `time_ms` seek jumps the clock and records one frame.
+
+Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route trusted host input with its original source and release pointer capture on focus loss. Agents can hover with `{"op":"act","target":"Canvas","move_to":[0.25,0.5]}`.
+
+For clipped semantic targets, supply `AppCallbacks.scroll_into_view` to adjust app-owned scroll state. Kiln re-resolves the target after layout.
+
+An SDL host can start a `kiln_agent.socket.Waker` with `kiln.host.sdl3.pushWakeEvent`, call `waker.arm(&server)` before each blocking `win.nextEvent(timeout_ms)`, then pump the server, so agent traffic wakes an idle loop at once. `swapBuffers` skips the vsync swap while the window is hidden, minimized or occluded and waits up to 16 ms instead, so a locked screen neither stalls agents nor spins the CPU. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump and the requested kernel send buffer. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal or expired transport deadline reports `host_unresponsive`.
+
 A few highlights worth calling out:
 
 - **Planar GPU readback (`P010` / `NV12`):** `ReadbackRing` packs 10-bit `p010` and 8-bit `nv12` BT.709 frames directly on the GPU (alongside `rgba8` and `rgba16_from_half_float`) for zero-copy PBO streaming into encoders like `ffmpeg`.
@@ -100,7 +108,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.0.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.1.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -149,8 +157,8 @@ exe.root_module.addImport("kiln-agent", kiln_dep.module("kiln-agent"));
 
 Starter examples and consumer agent guidance:
 
-- [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver` (~95 lines).
-- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping, privacy redaction, and batched semantic `act` (~160 lines).
+- [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver` (~105 lines).
+- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping, privacy redaction, and batched semantic `act` (~220 lines).
 - [skills/kiln/SKILL.md](skills/kiln/SKILL.md) — concise consumer skill for AI coding agents building with Kiln.
 
 **Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
@@ -166,6 +174,10 @@ From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its st
 - **Escape hatches:** `kiln.layout.clay`, `kiln.gfx.gl`, and `kiln.host.sdl3` are thin bindings that track upstream Clay, OpenGL, and SDL3. Use them freely, but they are not semver-covered and may change when those dependencies do.
 - **Internal:** the `KSH1` program-binary cache format, Kiln's packed GPU instance layouts, and source file paths under `src/` are implementation details.
 - **Zig toolchain:** raising `minimum_zig_version` ships as a minor release and is called out in the release notes.
+
+## Contributing & security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and guidelines. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

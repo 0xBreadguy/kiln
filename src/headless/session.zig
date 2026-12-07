@@ -49,6 +49,7 @@ pub const PolicyAction = struct {
     target_id: []const u8,
     role: ?semantics_mod.Role,
     label: []const u8,
+    /// Step action name; empty for an action-less `move_to` hover step.
     action: []const u8,
     value: ?[]const u8 = null,
     delta: ?f32 = null,
@@ -89,6 +90,9 @@ pub const AppCallbacks = struct {
     /// Optional hook invoked once after a non-empty batched `{"op":"act","steps":[...]}` request finishes or fails,
     /// strictly before response / `include_snapshot` serialization.
     on_batch_end: ?*const fn (ctx: *anyopaque, batch: BatchEnd) void = null,
+    /// Reveal a fully clipped target using app-owned scroll state. Return true to re-layout once.
+    /// The resolved node and its strings are borrowed for the duration of this callback.
+    scroll_into_view: ?*const fn (ctx: *anyopaque, node: *const semantics_mod.ResolvedNode) bool = null,
     /// Optional live-host monotonic clock returning elapsed seconds (`>= 0`). When set,
     /// `AgentSession` monotonically syncs its clock floor before stepping frames so live
     /// interactive hosts do not rewind `time_secs` to `0.0` (explicit `seek`/`export_frame`
@@ -118,11 +122,23 @@ pub const BackendHooks = struct {
     resize: *const fn (ctx: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void,
     capture_png: ?*const fn (ctx: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void = null,
     probe_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 = null,
+    /// Optional hook invoked after each frame the session steps (`stepOne`, `seek`, `settle`, and every
+    /// tick of agent `act` commands), never for `export_frame` renders, with the rendered frame's
+    /// resolved semantics and `VirtualClock` index. Lets hosts record exactly the frames agents drive
+    /// (see `driver.FrameRecorder`).
+    frame_stepped: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, frame_index: u64) void = null,
+};
+
+/// Route trusted host events against the session's current layout and semantics.
+pub const InputRoute = union(enum) {
+    renderer: *@import("../gfx/renderer.zig").Renderer,
+    backend: BackendHooks,
 };
 
 pub const StepSpec = struct {
     action_buf: [32]u8 = undefined,
     action: []const u8 = "",
+    decoded_action: ?[]u8 = null,
     target: ?[]u8 = null,
     key_name: ?[]u8 = null,
     text: ?[]u8 = null,
@@ -132,11 +148,12 @@ pub const StepSpec = struct {
     dx: f32 = 0,
     dy: f32 = 0,
     steps: u32 = 1,
+    move_to: ?[2]f32 = null,
     from_uv: [2]f32 = .{ 0.5, 0.5 },
     args: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *StepSpec, a: std.mem.Allocator) void {
-        inline for (.{ self.target, self.key_name, self.text, self.value }) |s| if (s) |p| a.free(p);
+        inline for (.{ self.decoded_action, self.target, self.key_name, self.text, self.value }) |s| if (s) |p| a.free(p);
         for (self.args.items) |arg| a.free(arg);
         self.args.deinit(a);
     }
@@ -263,7 +280,9 @@ fn secretHatchPixel(px: usize, py: usize) [4]u8 {
     return if (((px ^ py) & 4) != 0) .{ 0x26, 0x26, 0x2e, 0xff } else .{ 0x18, 0x18, 0x1c, 0xff };
 }
 
-fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr: f32) ?[4]usize {
+/// Physical top-left-origin pixel rect `{x0, y0, x1, y1}` (exclusive max) covering `n.visible_bounds`
+/// in a `width` x `height` framebuffer at `dpr`, or `null` when nothing is visible.
+pub fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr: f32) ?[4]usize {
     if (!n.visible or width <= 0 or height <= 0) return null;
     const scale = @max(dpr, 0.001);
     const fw: f32 = @floatFromInt(width);
@@ -401,6 +420,8 @@ const TargetCheck = union(enum) {
 };
 
 const BuiltinAction = enum { click, drag, wheel, key, text, focus, adjust };
+/// Pointer steps; `hover` is the action-less `move_to` form, so every custom action name stays app-owned.
+const PointerAction = enum { click, drag, wheel, hover };
 const Op = enum { snapshot, seek, resize, export_frame, act };
 
 const CommandReq = struct {
@@ -438,12 +459,16 @@ pub const AgentSession = struct {
     /// Non-negative monotonic floor offset applied over `clock.timeSecs()` for live interactive hosts.
     /// Remains `0.0` in pure headless sessions so `VirtualClock` timing is bit-identical.
     time_offset_secs: f64 = 0.0,
+    /// True while `export_frame` renders an out-of-band frame (suppresses `BackendHooks.frame_stepped`).
+    exporting: bool = false,
     pacer: loop_mod.FramePacer = .{},
     app: AppCallbacks,
     settled: bool = false,
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
     pointer_capture: PointerCapture = .none,
+    /// Source of the press that owns `pointer_capture`; other sources wait until every button is up.
+    press_source: host_mod.InputSource = .agent,
     last_pointer_pos: [2]f32 = .{ 0, 0 },
 
     pub fn init(
@@ -504,6 +529,7 @@ pub const AgentSession = struct {
         const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), self.clock.frame_index);
         self.settled = !moving;
         self.renderCurrent(backend);
+        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
         self.clock.step(1);
     }
 
@@ -557,6 +583,23 @@ pub const AgentSession = struct {
         return out;
     }
 
+    /// Exactly two finite numbers (clamped to 0..1), else null. Never fails on well-formed JSON, so
+    /// steps with an explicit `action` still ignore `move_to` as they did before hover existed.
+    fn readUv(cur: *cursor_mod.Cursor) !?[2]f32 {
+        if (!try cur.begin('[')) return null;
+        var arr = cursor_mod.Array{};
+        var uv: [2]f32 = undefined;
+        var n: usize = 0; // 3 marks a malformed pair
+        while (try cur.nextElement(&arr)) {
+            const v = try cur.real32();
+            if (v != null and n < 2) {
+                uv[n] = std.math.clamp(v.?, 0.0, 1.0);
+                n += 1;
+            } else n = 3;
+        }
+        return if (n == 2) uv else null;
+    }
+
     fn parseModsArray(cur: *cursor_mod.Cursor) !host_mod.Modifiers {
         var mods: host_mod.Modifiers = .{};
         if (!try cur.begin('[')) return mods;
@@ -573,18 +616,28 @@ pub const AgentSession = struct {
         var arr = cursor_mod.Array{};
         while (try cur.nextElement(&arr)) {
             if (out.items.len >= MAX_ACTION_ARGS) return error.TooManyArgs;
-            if (try cur.optString()) |s| try out.append(allocator, s);
+            if (try cur.optString()) |s| {
+                errdefer allocator.free(s);
+                try out.append(allocator, s);
+            }
         }
     }
 
-    const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, args };
+    const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, move_to, args };
 
     fn parseStepField(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor, spec: *StepSpec, f: StepField) !void {
         switch (f) {
-            .action => spec.action = try (try cur.text()).view(&spec.action_buf),
+            .action => {
+                const name = try cur.text();
+                const view = try name.view(&spec.action_buf);
+                // Specs are copied after parsing, so escaped names cannot stay in the inline buffer.
+                if (name.raw.len != name.len) spec.decoded_action = try allocator.dupe(u8, view);
+                spec.action = spec.decoded_action orelse view;
+            },
             .target, .ref => {
+                const target = try cur.optString();
                 if (spec.target) |old| allocator.free(old);
-                spec.target = try cur.optString();
+                spec.target = target;
             },
             .key => spec.key_name = try cur.optString(),
             .text => spec.text = try cur.optString(),
@@ -594,6 +647,7 @@ pub const AgentSession = struct {
             .dx => spec.dx = try readClampedDelta(cur),
             .dy => spec.dy = try readClampedDelta(cur),
             .steps => spec.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1),
+            .move_to => spec.move_to = try readUv(cur),
             .from => if (try readPair(cur, f32, spec.from_uv)) |uv| {
                 spec.from_uv = uv;
             },
@@ -658,19 +712,19 @@ pub const AgentSession = struct {
             .target_id = if (target_node) |n| n.id else "",
             .role = if (target_node) |n| n.role else null,
             .label = if (target_node) |n| n.label else "",
-            .action = step.action,
+            .action = step.action, // empty only for action-less hover: custom actions are never empty
             .value = step.value orelse step.text orelse step.key_name,
             .delta = step.delta,
         });
     }
 
-    fn validateTarget(self: *const AgentSession, tid: []const u8, req: RequiredAction) TargetCheck {
+    fn validateTarget(self: *const AgentSession, tid: []const u8, req: RequiredAction, allow_clipped: bool) TargetCheck {
         const node = switch (self.semantics.resolveTarget(tid)) {
             .found => |n| n,
             .not_found => return .{ .err = "target_not_found" },
             .ambiguous => return .{ .err = "target_ambiguous" },
         };
-        if (!node.visible) return .{ .err = "target_clipped" };
+        if (!node.visible and !allow_clipped) return .{ .err = "target_clipped" };
         if (node.occluded) return .{ .err = "target_occluded" };
         if (node.disabled) return .{ .err = "target_disabled" };
         const supported = switch (req) {
@@ -682,6 +736,30 @@ pub const AgentSession = struct {
             .text => node.actions.text,
         };
         return if (supported) .{ .node = node } else .{ .err = "action_not_supported" };
+    }
+
+    /// Validates a step target. A fully clipped one is offered once to `scroll_into_view`: the policy
+    /// sees it before anything scrolls, and after re-layout the query must still name a visible node
+    /// with the same id. Callers check the policy again on the returned node.
+    fn stepTarget(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, tid: []const u8, req: RequiredAction) TargetCheck {
+        const reveal = self.app.scroll_into_view;
+        const node = switch (self.validateTarget(tid, req, reveal != null)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (node.visible) return .{ .node = node };
+        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+        const id = self.allocator.dupe(u8, node.id) catch return .{ .err = "out_of_memory" };
+        defer self.allocator.free(id);
+        if (!reveal.?(self.app.ctx, node)) return .{ .err = "target_clipped" };
+        self.renderCurrent(backend);
+        if (self.semantics.truncated) return .{ .err = "semantic_tree_truncated" };
+        const again = switch (self.validateTarget(tid, req, true)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (!std.mem.eql(u8, again.id, id)) return .{ .err = "target_not_found" };
+        return if (again.visible) .{ .node = again } else .{ .err = "target_clipped" };
     }
 
     fn invokeSemanticAction(self: *AgentSession, backend: BackendHooks, cb: @typeInfo(@FieldType(AppCallbacks, "on_action")).optional.child, act: SemanticAction) StepOutcome {
@@ -696,39 +774,44 @@ pub const AgentSession = struct {
 
     fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (self.semantics.truncated) return .{ .err = "semantic_tree_truncated" };
+        if (step.action.len == 0 and step.move_to != null) return self.execPointerAction(backend, .hover, step);
         const kind = std.meta.stringToEnum(BuiltinAction, step.action) orelse return self.execCustomAction(backend, step);
         return switch (kind) {
-            .click, .drag, .wheel => self.execPointerAction(backend, kind, step),
+            inline .click, .drag, .wheel => |k| self.execPointerAction(backend, @field(PointerAction, @tagName(k)), step),
             .key => self.execKeyAction(backend, step),
             .text => self.execTextAction(backend, step),
             .focus, .adjust => self.execRequiredSemanticAction(backend, kind, step),
         };
     }
 
-    fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: BuiltinAction, step: *const StepSpec) StepOutcome {
+    fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: PointerAction, step: *const StepSpec) StepOutcome {
+        // Hover never interrupts a press; clicks and drags only replace an earlier agent press.
+        if (kind != .wheel and self.pointer_capture != .none and (kind == .hover or self.press_source != .agent)) return .{ .err = "pointer_busy" };
         const tid = step.target orelse return .{ .err = "missing_target" };
         const req: RequiredAction = switch (kind) {
             .click => .click,
             .drag => .drag,
             else => .none,
         };
-        const node = switch (self.validateTarget(tid, req)) {
+        const node = switch (self.stepTarget(backend, step, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         };
         if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
 
         const hit_box = node.visible_bounds;
-        const start_x = hit_box.x + hit_box.w * step.from_uv[0];
-        const start_y = hit_box.y + hit_box.h * step.from_uv[1];
+        const uv = if (kind == .hover) step.move_to.? else step.from_uv;
+        const start_x = hit_box.x + hit_box.w * uv[0];
+        const start_y = hit_box.y + hit_box.h * uv[1];
         const allow_viewport = node.role.isViewport();
         if (allow_viewport) {
             const cid = self.semantics.clayIdForNode(node);
             const ok = if (cid != 0) self.semantics.canRouteToViewportTarget(self.layout_ctx, cid, start_x, start_y) else self.semantics.canRouteToViewport(start_x, start_y);
             if (!ok) return .{ .err = "target_occluded" };
         }
-        if (kind == .wheel) {
-            self.dispatchPointerWithPolicy(backend, .wheel, start_x, start_y, .{ step.dx, step.dy }, 0, step.mods, allow_viewport);
+        if (kind == .wheel or kind == .hover) {
+            const delta = if (kind == .wheel) [2]f32{ step.dx, step.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
+            self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, step.mods, allow_viewport);
             self.stepOne(backend);
             return .{ .ok = .{ start_x, start_y } };
         }
@@ -737,14 +820,15 @@ pub const AgentSession = struct {
     }
 
     fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, is_drag: bool, x: f32, y: f32, step: *const StepSpec, allow_vp: bool) void {
-        self.releaseActivePointer(backend);
-        self.dispatchPointerWithPolicy(backend, .pointer_move, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
-        self.dispatchPointerWithPolicy(backend, .pointer_down, x, y, .{ 0, 0 }, 1, step.mods, allow_vp);
+        const route: InputRoute = .{ .backend = backend };
+        self.releaseActivePointer(route);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_down, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
         if (is_drag) {
             const fsteps: f32 = @floatFromInt(step.steps);
             for (1..step.steps + 1) |si| {
                 const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                self.dispatchPointerWithPolicy(backend, .pointer_move, x + step.dx * frac, y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods, allow_vp);
+                self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x + step.dx * frac, y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 0, step.mods, allow_vp);
                 self.stepOne(backend);
             }
         } else {
@@ -752,13 +836,13 @@ pub const AgentSession = struct {
         }
         const ex = if (is_drag) x + step.dx else x;
         const ey = if (is_drag) y + step.dy else y;
-        self.dispatchPointerWithPolicy(backend, .pointer_up, ex, ey, .{ 0, 0 }, 1, step.mods, allow_vp);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_up, ex, ey, .{ 0, 0 }, 0, step.mods, allow_vp);
         self.stepOne(backend);
     }
 
     fn execKeyAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         const kname = step.key_name orelse return .{ .err = "missing_key" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.validateTarget(tid, .none)) {
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         } else null;
@@ -776,7 +860,7 @@ pub const AgentSession = struct {
 
     fn execTextAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         const txt = step.text orelse step.value orelse return .{ .err = "missing_text" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.validateTarget(tid, .text)) {
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .text)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         } else null;
@@ -794,7 +878,7 @@ pub const AgentSession = struct {
 
     fn execRequiredSemanticAction(self: *AgentSession, backend: BackendHooks, kind: BuiltinAction, step: *const StepSpec) StepOutcome {
         const tid = step.target orelse return .{ .err = "missing_target" };
-        const node = switch (self.validateTarget(tid, if (kind == .focus) .focus else .adjust)) {
+        const node = switch (self.stepTarget(backend, step, tid, if (kind == .focus) .focus else .adjust)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         };
@@ -813,7 +897,7 @@ pub const AgentSession = struct {
     fn execCustomAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (step.action.len == 0) return .{ .err = "unknown_action" };
         const cb = self.app.on_action orelse return .{ .err = "unknown_action" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.validateTarget(tid, .none)) {
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         } else null;
@@ -841,16 +925,30 @@ pub const AgentSession = struct {
         button: u8,
         mods: host_mod.Modifiers,
     ) void {
-        self.dispatchPointerWithPolicy(backend, kind, x, y, delta, button, mods, null);
+        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, kind, x, y, delta, button, mods, null);
     }
 
-    fn releaseActivePointer(self: *AgentSession, backend: BackendHooks) void {
+    fn releaseActivePointer(self: *AgentSession, route: InputRoute) void {
         const held = self.pointer_capture.heldButtons();
         var it = held.iterator(.{});
         while (it.next()) |btn_idx| {
-            self.dispatchPointerWithPolicy(backend, .pointer_up, self.last_pointer_pos[0], self.last_pointer_pos[1], .{ 0, 0 }, @intCast(btn_idx), .{}, null);
+            self.dispatchPointerWithPolicy(route, self.press_source, .pointer_up, self.last_pointer_pos[0], self.last_pointer_pos[1], .{ 0, 0 }, @intCast(btn_idx), .{}, null);
         }
         self.pointer_capture = .none;
+    }
+
+    /// Inject a trusted logical-coordinate host event without advancing simulation. Source comes
+    /// from the event. Viewport capture lasts until all buttons are up. Other events reach on_event.
+    pub fn injectEvent(self: *AgentSession, route: InputRoute, event: host_mod.Event) void {
+        switch (event) {
+            inline .pointer_down, .pointer_up => |p| self.dispatchPointerWithPolicy(route, p.source, if (event == .pointer_down) .pointer_down else .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), p.mods, null),
+            .pointer_move => |p| self.dispatchPointerWithPolicy(route, p.source, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, .{}, null),
+            .wheel => |p| self.dispatchPointerWithPolicy(route, p.source, .wheel, p.x, p.y, .{ p.dx, p.dy }, 0, p.mods, null),
+            else => {
+                if (self.app.on_event) |cb| cb(self.app.ctx, event);
+                if (event == .window_focus and !event.window_focus.focused) self.releaseActivePointer(route);
+            },
+        }
     }
 
     const ViewportRouteDecision = struct { try_viewport: bool, owned_by_viewport: bool, started_capture: bool };
@@ -891,9 +989,17 @@ pub const AgentSession = struct {
         }
     }
 
+    fn routeToViewport(self: *AgentSession, route: InputRoute, source: host_mod.InputSource, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, delta: [2]f32, button: u8, mods: host_mod.Modifiers) bool {
+        return switch (route) {
+            .renderer => |r| r.routeViewportInputCheckedWithSource(self.layout_ctx, &self.semantics, kind, x, y, delta, button, @backingInt(mods), source),
+            .backend => |b| if (b.route_viewport_input) |cb| cb(b.ctx, kind, x, y, delta, button, @backingInt(mods), source) else false,
+        };
+    }
+
     fn dispatchPointerWithPolicy(
         self: *AgentSession,
-        backend: BackendHooks,
+        route: InputRoute,
+        source: host_mod.InputSource,
         kind: @FieldType(viewport_mod.ViewportInput, "kind"),
         x: f32,
         y: f32,
@@ -902,9 +1008,14 @@ pub const AgentSession = struct {
         mods: host_mod.Modifiers,
         allow_viewport_override: ?bool,
     ) void {
+        // A press belongs to the source that started it until every button is up.
+        if (kind != .wheel and self.pointer_capture != .none and self.press_source != source) return;
         if (kind != .wheel) self.last_pointer_pos = .{ x, y };
-        const default_allow = allow_viewport_override orelse
-            (!self.semantics.truncated and (backend.viewport_input_gated or self.semantics.canRouteToViewport(x, y)));
+        if (kind == .pointer_down and self.pointer_capture == .none) self.press_source = source;
+        const default_allow = allow_viewport_override orelse (!self.semantics.truncated and switch (route) {
+            .renderer => true, // `routeViewportInputChecked` gates occlusion per viewport
+            .backend => |b| b.viewport_input_gated or self.semantics.canRouteToViewport(x, y),
+        });
         const decision = self.updateCapture(kind, button, default_allow);
 
         if (kind != .wheel) {
@@ -912,9 +1023,7 @@ pub const AgentSession = struct {
             self.layout_ctx.setPointerState(x, y, down);
         }
         if (decision.try_viewport) {
-            if (backend.route_viewport_input) |route_fn| {
-                if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods), .agent)) return;
-            }
+            if (self.routeToViewport(route, source, kind, x, y, delta, button, mods)) return;
             if (decision.owned_by_viewport) return;
             if (decision.started_capture) switch (self.pointer_capture) {
                 .viewport => |set| self.pointer_capture = .{ .app = set },
@@ -924,10 +1033,10 @@ pub const AgentSession = struct {
         const cb = self.app.on_event orelse return;
         const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
         cb(self.app.ctx, switch (kind) {
-            .pointer_move => .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = .agent } },
-            .pointer_down => .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = .agent } },
-            .pointer_up => .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = .agent } },
-            .wheel => .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = .agent } },
+            .pointer_move => .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } },
+            .pointer_down => .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
+            .pointer_up => .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
+            .wheel => .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = source } },
         });
     }
 
@@ -967,6 +1076,7 @@ pub const AgentSession = struct {
             dy,
             steps,
             from,
+            move_to,
         };
         var req = CommandReq{ .dpr = default_dpr };
         errdefer req.deinit(self.allocator);
@@ -987,7 +1097,7 @@ pub const AgentSession = struct {
             .height => req.height = try cur.signed(i32),
             .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
             .steps => try self.parseStepsField(cur, &req),
-            inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from => |sf| {
+            inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
                 try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
             },
         };
@@ -1013,7 +1123,9 @@ pub const AgentSession = struct {
             while (try cur.nextElement(&arr)) {
                 if (req.batch.items.len >= MAX_BATCH_STEPS) return error.TooManySteps;
                 if (!try cur.begin('{')) return error.InvalidActionParam;
-                try req.batch.append(self.allocator, try parseStepObject(self.allocator, cur));
+                var spec = try parseStepObject(self.allocator, cur);
+                errdefer spec.deinit(self.allocator);
+                try req.batch.append(self.allocator, spec);
             }
         } else {
             req.single.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1);
@@ -1093,6 +1205,8 @@ pub const AgentSession = struct {
         const start_ns = tmp_name.monotonicNs();
         var restored = false;
         errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null) catch {};
+        self.exporting = true;
+        defer self.exporting = false;
 
         if (req.width != null or req.dpr != prev_vp.dpr) {
             try backend.resize(backend.ctx, req.width orelse prev_vp.width, req.height orelse prev_vp.height, req.dpr);
@@ -1193,6 +1307,14 @@ pub fn writeErr(writer: *std.Io.Writer, code: []const u8) !void {
     try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{code});
 }
 
+fn testMeasureText(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+    return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
+}
+
+fn testMeasureFixed(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+    return .{ .width = 16, .height = @floatFromInt(sz) };
+}
+
 test "maskPrivatePixels and maskedPixelAt redact secret and hide hidden regions" {
     var tree = semantics_mod.SemanticTree.init(std.testing.allocator);
     defer tree.deinit();
@@ -1291,13 +1413,8 @@ test "AgentSession.settle reports exact steps taken matching VirtualClock across
             return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var app = SettleApp{};
@@ -1422,16 +1539,11 @@ test "AgentSession fails closed on snapshot png/probe and export_frame when Sema
             };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var sem_fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -1677,13 +1789,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = MockApp{};
@@ -1703,7 +1809,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     // Multi-step batch: focus -> text -> adjust -> wheel -> key with chord -> custom action + inline snapshot
     try sess.handleCommandJson(
         backend.hooks(),
-        "{\"op\":\"act\",\"include_snapshot\":true,\"steps\":[{\"action\":\"focus\",\"target\":\"Search\"},{\"action\":\"text\",\"target\":\"inp.search\",\"text\":\"dune\"},{\"action\":\"adjust\",\"target\":\"Aperture\",\"delta\":0.6},{\"action\":\"wheel\",\"target\":\"btn.go\",\"dy\":-60},{\"action\":\"key\",\"key\":\"ctrl+shift+k\"},{\"action\":\"apply_preset\",\"args\":[\"macro\"]}]}",
+        "{\"op\":\"act\",\"include_snapshot\":true,\"steps\":[{\"action\":\"fo\\u0063us\",\"target\":\"Search\"},{\"action\":\"text\",\"target\":\"inp.search\",\"text\":\"dune\"},{\"action\":\"adjust\",\"target\":\"Aperture\",\"delta\":0.6},{\"action\":\"wheel\",\"target\":\"btn.go\",\"dy\":-60},{\"action\":\"key\",\"key\":\"ctrl+shift+k\"},{\"action\":\"apply_preset\",\"args\":[\"macro\"]}]}",
         &out.writer,
     );
     const r1 = out.written();
@@ -1744,11 +1850,36 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     try std.testing.expect(std.mem.find(u8, r2, "\"steps_executed\":1") != null);
     // Third step must NOT have run
     try std.testing.expectApproxEqAbs(@as(f32, 2.0), app.aperture, 0.01);
+
+    // Hover: policy sees an empty action (no custom action can collide), steps with an explicit
+    // action ignore `move_to` as before hover existed, and only an exact [u,v] number pair hovers.
+    const denyHover = struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            return act.action.len != 0;
+        }
+    }.allow;
+    sess.setPolicyGate(denyHover, null);
+    for ([_][2][]const u8{
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.25,0.5]}", "action_refused" },
+        .{ "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn.go\",\"move_to\":[\"meta\"]}", "\"ok\":true" },
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.5]}", "unknown_action" },
+        .{ "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.5,0.5,0.5]}", "unknown_action" },
+    }) |case| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), case[0], &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), case[1]) != null);
+    }
+    sess.setPolicyGate(null, null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.25,0.5]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"hit_pos\":[30.0,20.0]") != null);
+    try std.testing.expect(sess.pointer_capture == .none);
 }
 
 test "AgentSession parses overloaded top-level act steps as drag count or batch array" {
     const DragApp = struct {
         drag_moves: u32 = 0,
+        last_button: ?host_mod.MouseButton = null,
 
         fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
             return false;
@@ -1766,6 +1897,7 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
             if (ev == .pointer_move and (ev.pointer_move.dx != 0 or ev.pointer_move.dy != 0)) {
                 self.drag_moves += 1;
             }
+            if (ev == .pointer_down) self.last_button = ev.pointer_down.button;
         }
     };
 
@@ -1780,13 +1912,7 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = DragApp{};
@@ -1816,6 +1942,8 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
         try sess.handleCommandJson(backend.hooks(), case.json, &out.writer);
         try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
         try std.testing.expectEqual(case.expected_moves, app.drag_moves);
+        // Agent presses must look like a real primary click (SDL maps the left button to `.left`).
+        try std.testing.expectEqual(@as(?host_mod.MouseButton, .left), app.last_button);
     }
 
     // Empty batch returns ok:true with steps_executed:0
@@ -1997,13 +2125,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 600, .height = 400 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 600, .height = 400 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = OverlayApp{};
@@ -2099,9 +2221,10 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
 
     app.resetCounts();
     backend.resetCounts();
-    sess.dispatchPointer(backend.hooks(), .pointer_down, 150, 130, .{ 0, 0 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_move, 450, 350, .{ 300, 220 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_up, 450, 350, .{ 0, 0 }, 1, .{});
+    const app_route = InputRoute{ .backend = backend.hooks() };
+    sess.injectEvent(app_route, .{ .pointer_down = .{ .x = 150, .y = 130, .button = .left, .mods = .{} } });
+    sess.injectEvent(app_route, .{ .pointer_move = .{ .x = 450, .y = 350, .dx = 300, .dy = 220 } });
+    sess.injectEvent(app_route, .{ .pointer_up = .{ .x = 450, .y = 350, .button = .left, .mods = .{} } });
     try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 0), backend.vp_moves);
     try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
@@ -2139,8 +2262,15 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     sess.stepOne(backend.hooks());
     app.resetCounts();
     backend.resetCounts();
-    sess.dispatchPointer(backend.hooks(), .pointer_down, 300, 200, .{ 0, 0 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_up, 300, 200, .{ 0, 0 }, 1, .{});
+    const route = InputRoute{ .backend = backend.hooks() };
+    sess.injectEvent(route, .{ .pointer_down = .{ .x = 300, .y = 200, .button = .left, .mods = .{}, .source = .programmatic } });
+    try std.testing.expectEqual(host_mod.InputSource.programmatic, backend.last_source);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"stage.viewport\",\"move_to\":[0.2,0.7]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "pointer_busy") != null);
+    sess.injectEvent(route, .{ .window_focus = .{ .focused = false } });
+    try std.testing.expectEqual(host_mod.InputSource.programmatic, backend.last_source);
+    try std.testing.expect(sess.pointer_capture == .none);
     sess.dispatchPointer(backend.hooks(), .wheel, 300, 200, .{ 0, 60 }, 0, .{});
     try std.testing.expectEqual(@as(u32, 1), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 1), backend.vp_ups);
@@ -2270,13 +2400,8 @@ test "AgentSession pairs on_batch_begin and on_batch_end across success, error, 
             return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var app = TraceApp{};
@@ -2523,13 +2648,8 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
             };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -2694,4 +2814,70 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
         sess.stepOne(backend.hooks());
         try std.testing.expectApproxEqAbs(@as(f64, 65.0), app.last_update_time, 1e-6);
     }
+}
+
+test "AgentSession reveal keeps the target identity and a press stays with its source" {
+    const SwapApp = struct {
+        offset: f32 = 0,
+        swapped: bool = false,
+        downs: u32 = 0,
+        moves: u32 = 0,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn row(sem: *semantics_mod.SemanticTree, name: []const u8, label: []const u8) void {
+            const cid = clay_mod.id(name);
+            clay_mod.openElement(.{ .id = cid, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(cid, .{ .id = name, .role = .button, .label = label, .actions = .{ .click = true } });
+            clay_mod.closeElement();
+        }
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .layoutDirection = clay_mod.c.CLAY_TOP_TO_BOTTOM } });
+            clay_mod.openElement(.{ .id = clay_mod.id("panel"), .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(40) }, .layoutDirection = clay_mod.c.CLAY_TOP_TO_BOTTOM }, .clip = .{ .vertical = true, .childOffset = .{ .x = 0, .y = -self.offset } } });
+            row(sem, "row.filler", "Filler");
+            row(sem, "row.target", if (self.swapped) "Row" else "Target");
+            clay_mod.closeElement();
+            row(sem, "decoy", if (self.swapped) "Target" else "Decoy"); // always visible
+            clay_mod.closeElement();
+        }
+        fn reveal(raw: *anyopaque, _: *const semantics_mod.ResolvedNode) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.offset = 40;
+            self.swapped = true; // the label now names a different, visible node
+            return true;
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev == .pointer_down) self.downs += 1;
+            if (ev == .pointer_move) self.moves += 1;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 320, .height = 240, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = SwapApp{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{ .ctx = &app, .update = SwapApp.update, .layout = SwapApp.layout, .on_event = SwapApp.onEvent, .scroll_into_view = SwapApp.reveal });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = SwapApp.render, .viewport_info = SwapApp.vp, .resize = SwapApp.resize };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"Target\"}", &out.writer);
+    try std.testing.expect(app.swapped);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_not_found\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), app.downs);
+
+    const route = InputRoute{ .backend = backend };
+    sess.injectEvent(route, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .left, .mods = .{}, .source = .user } });
+    sess.injectEvent(route, .{ .pointer_move = .{ .x = 20, .y = 10, .dx = 10, .dy = 0, .source = .programmatic } });
+    try std.testing.expectEqual(@as(u32, 0), app.moves); // another source cannot steer a held press
+    sess.injectEvent(route, .{ .pointer_move = .{ .x = 30, .y = 10, .dx = 10, .dy = 0, .source = .user } });
+    sess.injectEvent(route, .{ .pointer_up = .{ .x = 30, .y = 10, .button = .left, .mods = .{}, .source = .user } });
+    try std.testing.expectEqual(@as(u32, 1), app.moves);
+    try std.testing.expect(sess.pointer_capture == .none);
 }

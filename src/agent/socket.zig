@@ -47,8 +47,10 @@ pub const ServerConfig = struct {
     /// Maximum time (ms) unsent outbound response bytes may stall without forward write progress
     /// before disconnecting the client. Enforced non-blockingly across `pollOnce` ticks (a hard
     /// total-flush cap of `10 * write_timeout_ms`, capped at 30s, also bounds trickle readers).
-    /// Values `<= 0` drop a client immediately if a write cannot complete without blocking.
+    /// Values `<= 0` disable queuing. The response must fit both the pump's budget and the socket buffer.
     write_timeout_ms: i32 = 500,
+    /// Maximum response bytes sent per client per pump. Each pump also caps non-blocking send attempts.
+    write_budget_bytes: usize = 512 * 1024,
     /// Maximum inbound NDJSON line length in bytes (`1..=HARD_MAX_LINE_BYTES`).
     /// Longer lines are discarded and answered with `{"ok":false,"error":"line_too_long"}`.
     max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
@@ -114,6 +116,8 @@ fn trySendOnce(fd: std.c.fd_t, data: []const u8) SendStep {
 
 const ClientSlot = struct {
     fd: std.c.fd_t,
+    write_left: usize = 0,
+    attempts_left: u8 = 0,
     in_buf: std.ArrayList(u8) = .empty,
     out_buf: std.ArrayList(u8) = .empty,
     out_state: OutState = .idle,
@@ -133,6 +137,19 @@ const ClientSlot = struct {
 
     fn hasCompleteLine(self: *const ClientSlot) bool {
         return std.mem.findScalar(u8, self.in_buf.items, '\n') != null;
+    }
+
+    fn pollFd(self: *const ClientSlot) std.c.pollfd {
+        const ev: i16 = if (self.hasPendingOut()) std.posix.POLL.OUT else if (!self.peer_eof) std.posix.POLL.IN else 0;
+        return .{ .fd = self.fd, .events = ev, .revents = 0 };
+    }
+
+    /// Earliest stalled-writer deadline, or `maxInt` when nothing is queued.
+    fn deadline(self: *const ClientSlot) u64 {
+        return switch (self.out_state) {
+            .idle => std.math.maxInt(u64),
+            .pending => |p| @min(p.stall_deadline_ns, p.total_deadline_ns),
+        };
     }
 
     fn clearOut(self: *ClientSlot, allocator: std.mem.Allocator) void {
@@ -258,12 +275,14 @@ pub const LiveSocketServer = struct {
     dir_path: []u8,
     socket_path: []u8,
     write_timeout_ms: i32,
+    write_budget_bytes: usize,
     max_line_bytes: usize,
     max_outbuf_bytes: usize,
     clients: std.ArrayList(ClientSlot) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: ServerConfig) !LiveSocketServer {
         if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
+        if (cfg.write_budget_bytes == 0) return error.InvalidConfig;
         const max_line_bytes = try validateMaxLineBytes(cfg.max_line_bytes);
         const max_outbuf_bytes = try resolveMaxOutbufBytes(max_line_bytes, cfg.max_outbuf_bytes);
 
@@ -301,6 +320,7 @@ pub const LiveSocketServer = struct {
             .dir_path = dir_path,
             .socket_path = sock_path,
             .write_timeout_ms = cfg.write_timeout_ms,
+            .write_budget_bytes = cfg.write_budget_bytes,
             .max_line_bytes = max_line_bytes,
             .max_outbuf_bytes = max_outbuf_bytes,
         };
@@ -334,6 +354,41 @@ pub const LiveSocketServer = struct {
         return self.clients.items.len;
     }
 
+    /// True while any response still has bytes queued in user space.
+    pub fn hasPendingWrites(self: *const LiveSocketServer) bool {
+        for (self.clients.items) |slot| if (slot.hasPendingOut()) return true;
+        return false;
+    }
+
+    /// Descriptors a host blocks on before the next `pollOnce`: the listener, then each client's
+    /// read or pending-write interest. `ready` means a `pollOnce` already has work (a buffered
+    /// request or peer EOF); `timeout_ms` is the time until the earliest stalled-writer deadline.
+    const PollSet = struct { len: u32, timeout_ms: i32, fds: [MAX_CLIENTS + 1]std.c.pollfd, ready: bool };
+
+    fn pollSet(self: *const LiveSocketServer, timeout_ms: i32) PollSet {
+        var set: PollSet = .{ .len = @intCast(self.clients.items.len + 1), .timeout_ms = timeout_ms, .fds = undefined, .ready = false };
+        set.fds[0] = .{ .fd = self.listen_fd, .events = std.posix.POLL.IN, .revents = 0 };
+        for (self.clients.items, set.fds[1..][0..self.clients.items.len]) |*slot, *pfd| {
+            if (!slot.hasPendingOut() and (slot.peer_eof or slot.hasCompleteLine())) set.ready = true;
+            const deadline = slot.deadline();
+            if (deadline != std.math.maxInt(u64)) {
+                const until_expiry = remainingMs(deadline);
+                if (set.timeout_ms < 0 or until_expiry < set.timeout_ms) set.timeout_ms = until_expiry;
+            }
+            pfd.* = slot.pollFd();
+        }
+        return set;
+    }
+
+    /// Wait for accept, read, writable output, buffered requests or a stalled writer's deadline.
+    /// No session handlers run here. A negative timeout waits indefinitely.
+    pub fn waitForWork(self: *const LiveSocketServer, timeout_ms: i32) bool {
+        var set = self.pollSet(timeout_ms);
+        if (set.ready) return true;
+        // A wait cut short by a stall deadline reports work: `pollOnce` must expire that writer.
+        return std.c.poll(&set.fds, set.len, set.timeout_ms) != 0 or set.timeout_ms != timeout_ms;
+    }
+
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
     /// Returns the number of NDJSON commands processed during this poll.
     pub fn pollOnce(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks) usize {
@@ -360,11 +415,7 @@ pub const LiveSocketServer = struct {
         if (n == 0) return 0;
 
         var pfds: [MAX_CLIENTS]std.c.pollfd = undefined;
-        for (0..n) |idx| {
-            const slot = &self.clients.items[idx];
-            const ev: i16 = if (slot.hasPendingOut()) std.posix.POLL.OUT else if (!slot.peer_eof) std.posix.POLL.IN else 0;
-            pfds[idx] = .{ .fd = slot.fd, .events = ev, .revents = 0 };
-        }
+        for (self.clients.items[0..n], pfds[0..n]) |*slot, *pfd| pfd.* = slot.pollFd();
         if (!pollOnceNonBlock(pfds[0..n])) return 0;
 
         var handled: usize = 0;
@@ -393,6 +444,8 @@ pub const LiveSocketServer = struct {
         handled: *usize,
     ) bool {
         if ((rev & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return false;
+        slot.write_left = self.write_budget_bytes;
+        slot.attempts_left = 32;
         if (slot.hasPendingOut()) return self.pumpPendingOut(slot, rev);
 
         var client_cmds: usize = 0;
@@ -410,12 +463,7 @@ pub const LiveSocketServer = struct {
         if ((rev & (std.posix.POLL.OUT | std.posix.POLL.HUP)) != 0) {
             if (!self.flushClient(slot)) return false;
         }
-        const pending = switch (slot.out_state) {
-            .idle => return true,
-            .pending => |p| p,
-        };
-        const now_ns = monotonicNs();
-        return now_ns < pending.stall_deadline_ns and now_ns < pending.total_deadline_ns;
+        return monotonicNs() < slot.deadline();
     }
 
     fn readClientLoop(
@@ -517,7 +565,7 @@ pub const LiveSocketServer = struct {
             out_scratch.clearRetainingCapacity();
             handle(ctx, trimmed, &out_scratch.writer) catch |err| {
                 out_scratch.clearRetainingCapacity();
-                session_mod.writeErr(&out_scratch.writer, @errorName(err)) catch {};
+                session_mod.writeErr(&out_scratch.writer, @errorName(err)) catch return false;
             };
             if (out_scratch.written().len == 0 or out_scratch.written()[out_scratch.written().len - 1] != '\n') {
                 out_scratch.writer.writeByte('\n') catch return false;
@@ -531,16 +579,9 @@ pub const LiveSocketServer = struct {
     }
 
     fn queueResponse(self: *LiveSocketServer, slot: *ClientSlot, data: []const u8) bool {
-        if (data.len == 0) return true;
-        var rem = data;
-        if (!slot.hasPendingOut()) {
-            while (rem.len > 0) switch (trySendOnce(slot.fd, rem)) {
-                .sent => |n| rem = rem[n..],
-                .would_block => break,
-                .closed => return false,
-            };
-            if (rem.len == 0) return true;
-        }
+        const sent = if (slot.hasPendingOut()) 0 else writeAvailable(slot, data) orelse return false;
+        const rem = data[sent..];
+        if (rem.len == 0) return true;
         if (self.write_timeout_ms <= 0) return false;
         const pending = slot.pendingOutLen();
         if (rem.len > self.max_outbuf_bytes or pending > self.max_outbuf_bytes - rem.len) return false;
@@ -559,23 +600,33 @@ pub const LiveSocketServer = struct {
         return true;
     }
 
+    // Retry EAGAIN within a fixed syscall budget: a concurrent reader may already have
+    // freed space. Never sleep or wait for writability on the UI thread.
+    fn writeAvailable(slot: *ClientSlot, data: []const u8) ?usize {
+        const limit = @min(slot.write_left, data.len);
+        var sent: usize = 0;
+        while (sent < limit and slot.attempts_left > 0) {
+            slot.attempts_left -= 1;
+            switch (trySendOnce(slot.fd, data[sent..limit])) {
+                .sent => |n| sent += n,
+                .would_block => {},
+                .closed => return null,
+            }
+        }
+        slot.write_left -= sent;
+        return sent;
+    }
+
     fn flushClient(self: *LiveSocketServer, slot: *ClientSlot) bool {
         const p = switch (slot.out_state) {
             .idle => return true,
             .pending => |*ptr| ptr,
         };
-        var made_progress = false;
-        while (p.offset < slot.out_buf.items.len) switch (trySendOnce(slot.fd, slot.out_buf.items[p.offset..])) {
-            .sent => |n| {
-                p.offset += n;
-                made_progress = true;
-            },
-            .would_block => break,
-            .closed => return false,
-        };
+        const sent = writeAvailable(slot, slot.out_buf.items[p.offset..]) orelse return false;
+        p.offset += sent;
         if (p.offset >= slot.out_buf.items.len) {
             slot.clearOut(self.allocator);
-        } else if (made_progress) {
+        } else if (sent > 0) {
             if (p.offset >= 4096 and p.offset * 2 >= slot.out_buf.items.len) slot.compactOut();
             slot.out_state.pending.stall_deadline_ns = deadlineFromTimeoutMs(monotonicNs(), self.write_timeout_ms);
         }
@@ -590,13 +641,83 @@ pub const LiveSocketServer = struct {
                 _ = std.c.close(cfd);
                 continue;
             }
-            configureAcceptedSocket(cfd) catch {
+            configureAcceptedSocket(cfd, @min(self.write_budget_bytes, self.max_outbuf_bytes)) catch {
                 _ = std.c.close(cfd);
                 continue;
             };
             self.clients.append(self.allocator, .{ .fd = cfd }) catch {
                 _ = std.c.close(cfd);
             };
+        }
+    }
+};
+
+/// Wakes an idle host loop when agent work arrives, without the host polling. A background thread
+/// blocks in `poll` on the descriptors the host thread hands it via `arm()` just before the host
+/// sleeps, then calls `wake` once (e.g. `kiln.host.sdl3.pushWakeEvent`) and sleeps until re-armed.
+/// The thread shares no memory with the server: snapshots travel over a pipe and it never reads,
+/// writes or closes the server's sockets. A descriptor closed after `arm()` only causes one
+/// spurious wake.
+pub const Waker = struct {
+    wake: *const fn () void,
+    ctl: [2]std.c.fd_t,
+    thread: std.Thread,
+
+    /// One `arm()` snapshot, written whole (atomic below POSIX `PIPE_BUF`).
+    const Snapshot = extern struct { len: u32, timeout_ms: i32, fds: [MAX_CLIENTS + 1]std.c.pollfd };
+    comptime {
+        std.debug.assert(@sizeOf(Snapshot) <= 512);
+    }
+
+    pub fn start(self: *Waker, wake: *const fn () void) !void {
+        var ctl: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&ctl) != 0) return error.PipeFailed;
+        errdefer for (ctl) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (ctl) |fd| try setNonBlockAndCloexec(fd); // `arm` must never block the host thread
+        self.* = .{ .wake = wake, .ctl = ctl, .thread = try std.Thread.spawn(.{}, run, .{ ctl[0], wake }) };
+    }
+
+    /// Call on the host thread right before it blocks. Wakes at once when `pollOnce` already has
+    /// work; otherwise wakes on new work or when a stalled writer's deadline expires.
+    pub fn arm(self: *Waker, server: *const LiveSocketServer) void {
+        const set = server.pollSet(-1);
+        if (set.ready) return self.wake();
+        var snap: Snapshot = .{ .len = set.len, .timeout_ms = set.timeout_ms, .fds = set.fds };
+        // A full pipe (stalled worker) would leave it polling a stale snapshot: wake instead of sleeping.
+        if (std.c.write(self.ctl[1], std.mem.asBytes(&snap), @sizeOf(Snapshot)) != @sizeOf(Snapshot)) self.wake();
+    }
+
+    /// Closing the pipe's write end ends the thread at its next read.
+    pub fn deinit(self: *Waker) void {
+        _ = std.c.close(self.ctl[1]);
+        self.thread.join();
+        _ = std.c.close(self.ctl[0]);
+    }
+
+    fn run(ctl: std.c.fd_t, wake: *const fn () void) void {
+        var fds: [MAX_CLIENTS + 2]std.c.pollfd = undefined;
+        fds[0] = .{ .fd = ctl, .events = std.posix.POLL.IN, .revents = 0 };
+        var n: usize = 1;
+        var timeout_ms: i32 = -1;
+        while (true) {
+            const rc = std.c.poll(&fds, @intCast(n), timeout_ms);
+            if (rc < 0) continue; // EINTR
+            if (rc == 0 or fds[0].revents == 0) {
+                wake();
+                n = 1; // sleep until the host re-arms
+                timeout_ms = -1;
+                continue;
+            }
+            var snaps: [16]Snapshot = undefined; // whole snapshots only; a backlog collapses to the latest
+            const got = std.c.read(ctl, std.mem.asBytes(&snaps), @sizeOf(@TypeOf(snaps)));
+            if (got == 0) return;
+            if (got < @sizeOf(Snapshot)) continue;
+            const snap = snaps[@as(usize, @intCast(got)) / @sizeOf(Snapshot) - 1];
+            n = 1 + snap.len;
+            timeout_ms = snap.timeout_ms;
+            @memcpy(fds[1..n], snap.fds[0..snap.len]);
         }
     }
 };
@@ -647,9 +768,8 @@ pub fn sendLineWithOptions(
     if (!peerUidMatches(fd, std.c.getuid())) return error.InsecureSocket;
 
     const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-    if (!writeAllDeadline(fd, trimmed, deadline_ns) or !writeAllDeadline(fd, "\n", deadline_ns)) {
-        return error.WriteFailed;
-    }
+    try writeDeadline(fd, trimmed, deadline_ns);
+    try writeDeadline(fd, "\n", deadline_ns);
     return readLineDeadline(allocator, fd, max_line_bytes, deadline_ns);
 }
 
@@ -661,6 +781,15 @@ fn pollSingleFd(fd: std.c.fd_t, events: i16, deadline_ns: ?u64) enum { ready, ti
         if (rc == 0) return .timeout;
         if (std.c.errno(rc) != .INTR) return .failed;
     }
+}
+
+fn connectError(err: std.c.E) error{ SocketNotFound, ConnectionRefused, ConnectTimeout, ConnectFailed } {
+    return switch (err) {
+        .NOENT => error.SocketNotFound,
+        .CONNREFUSED => error.ConnectionRefused,
+        .TIMEDOUT => error.ConnectTimeout,
+        else => error.ConnectFailed,
+    };
 }
 
 fn connectWithDeadline(fd: std.c.fd_t, socket_path: []const u8, deadline_ns: ?u64) !void {
@@ -685,12 +814,11 @@ fn connectWithDeadline(fd: std.c.fd_t, socket_path: []const u8, deadline_ns: ?u6
                 }
                 var so_err: c_int = 0;
                 var so_len: std.c.socklen_t = @sizeOf(c_int);
-                if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0 or so_err != 0) {
-                    return error.ConnectFailed;
-                }
+                if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0) return error.ConnectFailed;
+                if (so_err != 0) return connectError(@fromBackingInt(@intCast(so_err)));
                 return;
             },
-            else => return error.ConnectFailed,
+            else => |e| return connectError(e),
         }
     }
 }
@@ -699,7 +827,6 @@ fn readLineDeadline(allocator: std.mem.Allocator, fd: std.c.fd_t, max_line_bytes
     var resp: std.ArrayList(u8) = .empty;
     errdefer resp.deinit(allocator);
     var buf: [4096]u8 = undefined;
-    var got_newline = false;
     while (true) {
         switch (pollSingleFd(fd, std.posix.POLL.IN, deadline_ns)) {
             .timeout => return error.ReadTimeout,
@@ -715,13 +842,12 @@ fn readLineDeadline(allocator: std.mem.Allocator, fd: std.c.fd_t, max_line_bytes
                 const allowed = max_line_bytes + has_cr;
                 if (resp.items.len > allowed or nl > allowed - resp.items.len) return error.ResponseTooLong;
                 try resp.appendSlice(allocator, chunk[0..nl]);
-                got_newline = true;
                 break;
             }
             if (unterminatedExceedsLimit(resp.items.len, chunk, max_line_bytes)) return error.ResponseTooLong;
             try resp.appendSlice(allocator, chunk);
         } else if (n == 0) {
-            if (resp.items.len == 0 and !got_newline) return error.UnexpectedEof;
+            if (resp.items.len == 0) return error.UnexpectedEof;
             break;
         } else {
             const e = std.c.errno(n);
@@ -998,7 +1124,7 @@ fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void
 
     var parent_vdir = openVerifiedDirDetailed(allocator, parent_dir) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.NotFound => error.ConnectFailed,
+        error.NotFound => error.SocketNotFound,
         error.Insecure => error.InsecureSocket,
     };
     defer parent_vdir.close();
@@ -1006,7 +1132,7 @@ fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void
     const base_z = try allocator.dupeSentinel(u8, base_name, 0);
     defer allocator.free(base_z);
     const est = statTarget(parent_vdir.fd, base_z) catch |err| return switch (err) {
-        error.FileNotFound => error.ConnectFailed,
+        error.FileNotFound => error.SocketNotFound,
         error.StatFailed => error.InsecureSocket,
     };
     if (!est.isSecure(std.c.S.IFSOCK, std.c.getuid())) return error.InsecureSocket;
@@ -1155,8 +1281,16 @@ fn configureNoSigpipe(fd: std.c.fd_t) void {
     }
 }
 
-fn configureAcceptedSocket(fd: std.c.fd_t) !void {
+fn configureAcceptedSocket(fd: std.c.fd_t, write_capacity: usize) !void {
     if (builtin.os.tag != .linux) try setNonBlockAndCloexec(fd);
+    // Let a responsive reader take a full budget without a frame boundary on small-buffer
+    // AF_UNIX implementations. The request is best effort. The queue handles backpressure.
+    const desired: c_int = @intCast(@min(write_capacity, 512 * 1024));
+    var current: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &current, &len) == 0 and current < desired) {
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &desired, @sizeOf(c_int));
+    }
     configureNoSigpipe(fd);
 }
 
@@ -1187,23 +1321,21 @@ fn remainingMs(deadline_ns: ?u64) i32 {
 }
 
 fn writeAllDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) bool {
+    writeDeadline(fd, data, deadline_ns) catch return false;
+    return true;
+}
+
+fn writeDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) error{ WriteFailed, WriteTimeout }!void {
     var off: usize = 0;
     while (off < data.len) switch (trySendOnce(fd, data[off..])) {
         .sent => |n| off += n,
-        .closed => return false,
-        .would_block => {
-            if (remainingMs(deadline_ns) == 0) return false;
-            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            const prc = std.c.poll(&pfd, 1, remainingMs(deadline_ns));
-            if (prc == 0) return false;
-            if (prc < 0) {
-                if (std.c.errno(prc) == .INTR) continue;
-                return false;
-            }
-            if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) return false;
+        .closed => return error.WriteFailed,
+        .would_block => switch (pollSingleFd(fd, std.posix.POLL.OUT, deadline_ns)) {
+            .timeout => return error.WriteTimeout,
+            .failed => return error.WriteFailed,
+            .ready => {},
         },
     };
-    return true;
 }
 
 test "LiveSocketServer round-trips CpuDriver snapshot/act, discovers live socket, and cleans stale sockets" {
@@ -1288,8 +1420,7 @@ test "LiveSocketServer round-trips CpuDriver snapshot/act, discovers live socket
     while (pumped == 0 and spins < 400) : (spins += 1) {
         pumped += srv.pollOnceWithHandler(&drv, CpuDriver.handleCommandJson);
         if (pumped == 0) {
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 5);
+            _ = srv.waitForWork(5);
         }
     }
     thr.join();
@@ -1306,10 +1437,7 @@ fn connectTestUnixSocket(socket_path: []const u8) !std.c.fd_t {
     errdefer _ = std.c.close(fd);
     configureNoSigpipe(fd);
 
-    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..socket_path.len], socket_path);
-    addr.path[socket_path.len] = 0;
+    const addr = makeUnixAddr(socket_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) {
@@ -1325,10 +1453,7 @@ fn bindAndCloseStaleSocket(sock_path: []const u8) !void {
     const fd = try createNonBlockUnixSocket();
     defer _ = std.c.close(fd);
 
-    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..sock_path.len], sock_path);
-    addr.path[sock_path.len] = 0;
+    const addr = makeUnixAddr(sock_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;
@@ -1558,6 +1683,28 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
     };
     var handler = EchoBig{};
 
+    // Four bytes per pump, even when the kernel has room for the whole response.
+    {
+        try std.testing.expect(!srv.waitForWork(0));
+        const client = try connectTestUnixSocket(srv.path());
+        try std.testing.expect(srv.waitForWork(0));
+        _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
+        try std.testing.expect(!srv.waitForWork(0));
+        defer _ = std.c.close(client);
+        try writeDeadline(client, "ping\n", null);
+        try std.testing.expect(srv.waitForWork(0));
+        srv.write_budget_bytes = 4;
+        try std.testing.expectEqual(@as(usize, 1), srv.pollOnceWithHandler(&handler, EchoBig.handle));
+        const response = "{\"ok\":true,\"pong\":true}\n";
+        try std.testing.expectEqual(response.len - 4, srv.clients.items[0].pendingOutLen());
+        try std.testing.expect(srv.hasPendingWrites());
+        try std.testing.expect(srv.waitForWork(0));
+        srv.write_budget_bytes = response.len;
+        _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
+        try std.testing.expect(!srv.hasPendingWrites());
+    }
+    _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
+    srv.write_budget_bytes = 512 * 1024;
     const stalled_fd = try connectTestUnixSocket(srv.path());
     defer _ = std.c.close(stalled_fd);
 
@@ -1567,8 +1714,7 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
     var accept_spins: usize = 0;
     while (srv.clientCount() == 0 and accept_spins < 100) : (accept_spins += 1) {
         _ = srv.pollOnceWithHandler(&handler, EchoBig.handle);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
     _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1629,8 +1775,7 @@ test "pollOnce is strictly non-blocking on stalled client, drains via POLL.OUT i
         const dt_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
         try std.testing.expect(dt_ms < 100);
         if (handled > 0) break;
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     thr.join();
     try std.testing.expect(job.err == null);
@@ -1705,8 +1850,7 @@ test "permanently stalled client is dropped after write_timeout_ms without stall
     var spins: usize = 0;
     while (srv.clientCount() == 0 and spins < 100) : (spins += 1) {
         _ = srv.pollOnceWithHandler(&handler, BigResp.handle);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 2);
+        _ = srv.waitForWork(2);
     }
     try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
     _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1736,8 +1880,7 @@ test "permanently stalled client is dropped after write_timeout_ms without stall
         _ = srv.pollOnceWithHandler(&handler, BigResp.handle);
         const dt_ms = (monotonicNs() - t0) / std.time.ns_per_ms;
         try std.testing.expect(dt_ms < 50);
-        var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        _ = std.c.poll(&pfd, 1, 5);
+        _ = srv.waitForWork(5);
     }
     try std.testing.expectEqual(@as(usize, 0), srv.clientCount());
 }
@@ -1778,8 +1921,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         var spins: usize = 0;
         while (srv.clientCount() == 0 and spins < 100) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
         _ = std.c.setsockopt(srv.clients.items[0].fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &small_buf, @sizeOf(c_int));
@@ -1809,8 +1951,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         while (spins < 50) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
             if (srv.clientCount() == 0 and spins > 5) break;
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         try std.testing.expectEqual(@as(usize, 0), srv.clientCount());
     }
@@ -1828,8 +1969,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
             var s: usize = 0;
             while (srv.clientCount() < filled and s < 50) : (s += 1) {
                 _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.c.poll(&pfd, 1, 2);
+                _ = srv.waitForWork(2);
             }
         }
         try std.testing.expectEqual(MAX_CLIENTS, srv.clientCount());
@@ -1853,8 +1993,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         var s: usize = 0;
         while (s < 100 and !rj.done.load(.acquire)) : (s += 1) {
             _ = srv.pollOnceWithHandler(&handler, HugeResp.handle);
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 2);
+            _ = srv.waitForWork(2);
         }
         thr.join();
         try std.testing.expect(rj.err != null);
@@ -1939,8 +2078,7 @@ test "oversized input line returns line_too_long and preserves subsequent comman
     while (handled < 2 and spins < 400) : (spins += 1) {
         handled += srv.pollOnceWithHandler(&handler, Echo.handle);
         if (handled < 2) {
-            var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            _ = std.c.poll(&pfd, 1, 5);
+            _ = srv.waitForWork(5);
         }
     }
     thr.join();
@@ -2059,48 +2197,26 @@ test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max
             }
         };
 
-        // 3a. Succeeds with 512 KiB limit (and default 1 MiB limit).
-        {
-            var job = Job{
-                .sock_path = srv.path(),
-                .req = req,
-                .opts = .{ .timeout_ms = 5_000, .max_line_bytes = 512 * 1024 },
-            };
+        // The identical 350 KiB round-trip must respect each client's response limit.
+        for ([_]usize{ 512 * 1024, 64 * 1024 }) |limit| {
+            var job = Job{ .sock_path = srv.path(), .req = req, .opts = .{ .timeout_ms = 5_000, .max_line_bytes = limit } };
             var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
             var spins: usize = 0;
             while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
                 _ = srv.pollOnceWithHandler(&handler, Echo.handle);
                 if (!job.done.load(.acquire)) {
-                    var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                    _ = std.c.poll(&pfd, 1, 2);
+                    _ = srv.waitForWork(2);
                 }
             }
             thr.join();
-            try std.testing.expect(job.err == null);
-            const resp = job.resp.?;
-            defer alloc.free(resp);
-            try std.testing.expectEqualStrings(req, resp);
-        }
-
-        // 3b. Client rejects response exceeding its configured max_line_bytes with ResponseTooLong.
-        {
-            var job = Job{
-                .sock_path = srv.path(),
-                .req = req,
-                .opts = .{ .timeout_ms = 5_000, .max_line_bytes = 64 * 1024 },
-            };
-            var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
-            var spins: usize = 0;
-            while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
-                _ = srv.pollOnceWithHandler(&handler, Echo.handle);
-                if (!job.done.load(.acquire)) {
-                    var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                    _ = std.c.poll(&pfd, 1, 2);
-                }
+            if (limit >= req.len) {
+                try std.testing.expect(job.err == null);
+                defer alloc.free(job.resp.?);
+                try std.testing.expectEqualStrings(req, job.resp.?);
+            } else {
+                try std.testing.expectEqual(@as(?anyerror, error.ResponseTooLong), job.err);
+                try std.testing.expect(job.resp == null);
             }
-            thr.join();
-            try std.testing.expectEqual(@as(?anyerror, error.ResponseTooLong), job.err);
-            try std.testing.expect(job.resp == null);
         }
     }
 
@@ -2174,8 +2290,7 @@ test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max
         while (!job.done.load(.acquire) and spins < 400) : (spins += 1) {
             _ = srv.pollOnceWithHandler(&handler, Echo.handle);
             if (!job.done.load(.acquire)) {
-                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
-                _ = std.c.poll(&pfd, 1, 5);
+                _ = srv.waitForWork(5);
             }
         }
         thr.join();
@@ -2428,10 +2543,14 @@ test "discoverSocket, cleanupStaleSockets, and sendLine reject permissive dirs, 
         try std.testing.expectError(error.InsecureSocket, sendLine(alloc, fifo_sock_abs, "ping", 200));
     }
 
-    // 7. Missing socket inside a valid 0o700 dir still returns ConnectFailed, and embedded NUL returns InsecureSocket.
-    const missing_sock = try std.fmt.allocPrint(alloc, "{s}/does-not-exist.sock", .{dir_abs});
+    // A missing node and a securely owned socket with no listener have different remedies.
+    const missing_sock = try std.fmt.allocPrintSentinel(alloc, "{s}/does-not-exist.sock", .{dir_abs}, 0);
     defer alloc.free(missing_sock);
-    try std.testing.expectError(error.ConnectFailed, sendLine(alloc, missing_sock, "ping", 200));
+    try std.testing.expectError(error.SocketNotFound, sendLine(alloc, missing_sock, "ping", 200));
+    try bindAndCloseStaleSocket(missing_sock);
+    defer _ = std.c.unlink(missing_sock);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(missing_sock, 0o600));
+    try std.testing.expectError(error.ConnectionRefused, sendLine(alloc, missing_sock, "ping", 200));
     try std.testing.expectError(error.InsecureSocket, sendLine(alloc, "/tmp/bad\x00.sock", "ping", 200));
 }
 
@@ -2488,4 +2607,76 @@ test "long-path fallback discovery rejects permissive requested dir and permissi
         defer alloc.free(found);
         try std.testing.expectEqualStrings(srv.path(), found);
     }
+}
+
+test "Waker wakes once per arm on connect and on client input" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(dir_abs);
+    var srv = try LiveSocketServer.init(alloc, .{ .app_name = "waker", .dir_override = dir_abs });
+    defer srv.deinit();
+
+    const Wakes = struct {
+        var count = std.atomic.Value(u32).init(0);
+        fn wake() void {
+            _ = count.fetchAdd(1, .acq_rel);
+        }
+        fn nap(ms: c_int) void {
+            var none: [0]std.c.pollfd = .{};
+            _ = std.c.poll(&none, 0, ms);
+        }
+        /// Waits up to ~1 s for `count` to reach `n`.
+        fn reach(n: u32) !void {
+            var spins: usize = 0;
+            while (count.load(.acquire) < n and spins < 1000) : (spins += 1) nap(1);
+            try std.testing.expectEqual(n, count.load(.acquire));
+        }
+    };
+    var waker: Waker = undefined;
+    try waker.start(Wakes.wake);
+    defer waker.deinit();
+
+    // Idle server: an armed waker stays asleep and waitForWork() times out.
+    waker.arm(&srv);
+    try std.testing.expect(!srv.waitForWork(20));
+    try Wakes.reach(0);
+
+    // A connecting client wakes the host once; the wake does not repeat until re-armed.
+    const fd = try connectTestUnixSocket(srv.path());
+    defer _ = std.c.close(fd);
+    try Wakes.reach(1);
+    try std.testing.expect(srv.waitForWork(0));
+    Wakes.nap(20);
+    try Wakes.reach(1);
+
+    // After the host pumps (accepting the client) and re-arms, client input wakes it again.
+    const Noop = struct {
+        fn handle(_: *const u8, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true}\n");
+        }
+    };
+    const ctx: u8 = 0;
+    _ = srv.pollOnceWithHandler(&ctx, Noop.handle);
+    try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
+    waker.arm(&srv);
+    Wakes.nap(20);
+    try Wakes.reach(1);
+    try std.testing.expectEqual(@as(isize, 6), std.c.write(fd, "{\"a\"}\n", 6));
+    try Wakes.reach(2);
+    try std.testing.expectEqual(@as(usize, 1), srv.pollOnceWithHandler(&ctx, Noop.handle));
+
+    // With the worker stalled (here: absent), arm() wakes the host once the control pipe fills.
+    var stalled: Waker = .{ .wake = Wakes.wake, .ctl = undefined, .thread = undefined };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stalled.ctl));
+    defer for (stalled.ctl) |p| {
+        _ = std.c.close(p);
+    };
+    for (stalled.ctl) |p| try setNonBlockAndCloexec(p);
+    stalled.arm(&srv);
+    try Wakes.reach(2); // idle server: the first arm only queues a snapshot
+    var arms: usize = 1;
+    while (Wakes.count.load(.acquire) == 2 and arms < 100_000) : (arms += 1) stalled.arm(&srv);
+    try Wakes.reach(3);
 }

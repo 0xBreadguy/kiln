@@ -6,8 +6,8 @@ Security fixes are applied to the latest minor release on `master`:
 
 | Version | Supported |
 | --- | --- |
-| `0.5.x` | Yes |
-| `< 0.5.0` | No |
+| `1.1.x` | Yes |
+| `< 1.1.0` | No |
 
 ## Reporting a vulnerability
 
@@ -29,6 +29,7 @@ Include enough detail to reproduce the issue:
 Kiln is a local native/embedded UI engine and headless test harness. Areas explicitly treated as security-sensitive include:
 
 - **Headless capture path confinement (`src/headless/driver.zig`, `src/headless/png.zig`):** NDJSON `snapshot` and `export_frame` `png` paths must stay confined inside `SessionConfig.output_dir` (pinned at init via `O_NOFOLLOW`) and reject absolute paths, traversal segments, backslashes, NUL bytes, and symlinks.
+- **Live agent socket (`src/agent/socket.zig`):** `kiln-agent` sockets must stay in a current-UID-owned `0o700` directory with `0o600` socket nodes. Symlinks are refused, and peers must pass a matching UID check (`SO_PEERCRED` / `getpeereid`) on both connect and accept.
 - **Host font baking (`tools/bake_atlas.zig`):** SFNT table validation runs before `stb_truetype` rasterization to guard against malformed font files.
 - **Binary & streaming parsers (`src/text/{atlas,eac_r11_codec,lz4}.zig`, `src/json/{cursor,scan}.zig`, `src/gfx/shaders.zig`):** Malformed `KLA1` atlases, `KSH1` shader caches, LZ4 blocks, or NDJSON commands should fail cleanly without out-of-bounds reads/writes or integer overflow.
 - **Memory & thread safety (`deps/clay.h`, `src/headless/readback.zig`, `src/gfx/textures.zig`):** Overflow-safe buffer sizing and thread-isolated Clay contexts.

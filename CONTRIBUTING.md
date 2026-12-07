@@ -18,6 +18,9 @@ Run the checks that cover your change before opening a pull request:
 # Formatting check
 zig fmt --check build.zig build.zig.zon src tools examples
 
+# AST lint gate (function size, branches, nesting, discriminated unions, TLS and GL hot-loop guards)
+zig build lint -- --stats
+
 # Pure-CPU unit tests (native + libc-free kiln-core) and KLA1 baked-atlas tests
 zig build test
 zig build -Doptimize=ReleaseFast test
@@ -26,8 +29,9 @@ zig build -Doptimize=ReleaseFast test
 zig build test-headless
 zig build -Doptimize=ReleaseFast test-headless
 
-# Freestanding wasm32 zero-import smoke check for kiln-core
+# Freestanding wasm32 zero-import smoke checks for kiln-core and kiln-behaviors
 zig build smoke-core
+zig build smoke-behaviors
 
 # ReleaseFast benchmark & correctness gates (required for hot-path renderer/text/PNG/readback changes)
 zig build bench
