@@ -135,7 +135,8 @@ pub const HeadlessDriver = struct {
         return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.55, .height = @floatFromInt(size) };
     }
 
-    fn backendHooks(self: *HeadlessDriver) session_mod.BackendHooks {
+    /// Hooks for attaching an external live transport to this driver and its existing session.
+    pub fn backendHooks(self: *HeadlessDriver) session_mod.BackendHooks {
         return .{
             .ctx = self,
             .render_frame = renderFrameCb,
@@ -218,6 +219,31 @@ pub const HeadlessDriver = struct {
 
     pub fn stepOne(self: *HeadlessDriver) void {
         self.session.stepOne(self.backendHooks());
+    }
+
+    /// Stream raw, top-row-first RGBA8 framebuffer pixels to a trusted local writer.
+    /// Before each update/render tick, the optional hook can inject input or pump a live session.
+    /// The output ordinal is independent of session ticks taken inside the hook. The caller
+    /// owns the writer and encoder. A write or hook error can leave a partial stream.
+    pub fn recordFrames(
+        self: *HeadlessDriver,
+        count: usize,
+        sink: *std.Io.Writer,
+        ctx: anytype,
+        comptime before_frame: ?*const fn (@TypeOf(ctx), *HeadlessDriver, usize) anyerror!void,
+    ) !void {
+        if (count == 0) return;
+        const width = self.egl.width;
+        const height = self.egl.height;
+        var ring = try @import("readback.zig").ReadbackRing.init(self.allocator, width, height, .rgba8);
+        defer ring.deinit();
+        for (0..count) |ordinal| {
+            if (before_frame) |prepare| try prepare(ctx, self, ordinal);
+            if (self.egl.width != width or self.egl.height != height) return error.RecordingSizeChanged;
+            self.stepOne();
+            if (try ring.pushAndPop(self.egl.fbo)) |pixels| try sink.writeAll(pixels);
+        }
+        if (try ring.flushLast()) |pixels| try sink.writeAll(pixels);
     }
 
     pub fn renderCurrent(self: *HeadlessDriver) void {

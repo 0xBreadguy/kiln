@@ -325,6 +325,8 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 ### Offscreen GPU, Virtual Clock, Readback, and PNG
 
+`HeadlessDriver.recordFrames(count, sink, ctx, before_frame)` drives one update and render per output frame and drains the final PBO before returning. The hook (or `null`) runs before each tick as `before_frame(ctx, driver, ordinal)`. Keep framebuffer dimensions fixed and leave `now_secs` unset for deterministic timing. Output is the raw, top-down RGBA8 framebuffer for the trusted local writer, including private UI. Agent PNGs and probes retain their privacy masks. The host can attach a live socket to `&driver.session` using `driver.backendHooks()`. Kiln has no encoder or transport dependency.
+
 - **`EglHeadless` (`src/headless/egl.zig`):** Surfaceless Mesa / pbuffer EGL + GLES 3.x on Linux and headless `OpenGL.framework` CGL (OpenGL 4.1 Core) on macOS, with resizable `rgba8` or `rgba16f` offscreen FBOs (no window server or SDL3 required). `HeadlessDriver` enforces `width, height <= 8192`, `width * height <= 8192 * 4320`, `0.25 <= dpr <= 8.0`, and `SessionConfig.max_elements` (default `2048`, valid `16..=262_144`, matching `CpuDriver.Config.max_elements` and `LayoutConfig.max_elements`).
 - **`VirtualClock` (`src/headless/clock.zig`):** Exact rational `fps_num / fps_den` frame stepping (`u128` nanosecond math, zero drift across e.g. `60/1` or `24000/1001`) plus deterministic per-frame `frameRng()`.
 - **`ReadbackRing` (`src/headless/readback.zig`):** 2-slot async PBO ring supporting four `PixelFormat` modes:

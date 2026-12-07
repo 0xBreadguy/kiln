@@ -98,7 +98,9 @@ test "GlCaps.probe queries live EGL/CGL capabilities under builtin.is_test" {
 
 test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
     const DummyApp = struct {
-        dummy: u8 = 0,
+        fn prepare(_: void, drv: *kiln.headless.driver.HeadlessDriver, ordinal: usize) !void {
+            drv.clear_color = .{ 0, if (ordinal % 2 == 0) 1 else 0, 0, 1 };
+        }
 
         fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
             return false;
@@ -108,7 +110,7 @@ test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
             const cl = kiln.layout.clay;
             cl.openElement(.{
                 .id = cl.id("root"),
-                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(32) } },
                 .backgroundColor = cl.rgba(16, 20, 28, 255),
             });
             cl.closeElement();
@@ -141,6 +143,24 @@ test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
     driver.stepOne();
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+
+    var stream: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stream.deinit();
+    for ([_]usize{ 0, 1, 3 }) |count| {
+        stream.clearRetainingCapacity();
+        const start = driver.session.clock.frame_index;
+        try driver.recordFrames(count, &stream.writer, {}, DummyApp.prepare);
+        const bytes = stream.written();
+        const stride = 128 * 128 * 4;
+        try std.testing.expectEqual(count * stride, bytes.len);
+        try std.testing.expectEqual(start + count, driver.session.clock.frame_index);
+        for (0..count) |i| {
+            const frame = bytes[i * stride ..][0..stride];
+            const green: u8 = if (i % 2 == 0) 255 else 0;
+            try std.testing.expectEqualSlices(u8, &.{ 0, green, 0, 255 }, frame[stride - 4 ..]);
+            try std.testing.expect(frame[2] != 0); // The colored Clay element is at the top.
+        }
+    }
 }
 
 test "gl.clearDepth and desktop glClearDepth clear depth attachment accurately" {
