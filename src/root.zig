@@ -40,6 +40,7 @@ pub const headless = struct {
     pub const egl = @import("headless/egl.zig");
     pub const readback = @import("headless/readback.zig");
     pub const png = @import("headless/png.zig");
+    pub const session = @import("headless/session.zig");
     pub const driver = @import("headless/driver.zig");
 };
 
@@ -64,6 +65,7 @@ test {
     _ = gfx.viewport;
     _ = headless.png;
     _ = headless.readback;
+    _ = headless.session;
     _ = headless.driver;
     _ = host.types;
     _ = host.sdl3;

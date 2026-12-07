@@ -61,7 +61,8 @@ kiln/
 │       ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
 │       ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
 │       ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
-│       └── driver.zig               # HeadlessDriver implementing the NDJSON wire contract
+│       ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
+│       └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
@@ -312,7 +313,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 | Command | Request JSON | Response JSON |
 | --- | --- | --- |
 | `snapshot` | `{"op":"snapshot","png":"captures/f0.png","include_hidden":false,"probe":[[960,540]]}` | `{"ok":true,"frame":42,"time_ms":700.00,"viewport":{"w":1920,"h":1080,"dpr":1.00},"settled":true,"draws":6,"vram_bytes":1245184,"focus":"lens.aperture","png":"captures/f0.png","probes":[[12,11,10,255]],"nodes":[{"id":"lens.aperture","role":"slider","label":"Aperture","value":"f/1.4","bounds":[48.0,320.0,240.0,36.0],"visible_bounds":[48.0,320.0,240.0,36.0],"visible":true,"clipped":false,"occluded":false,"focused":true,"disabled":false,"actions":["click","adjust","drag"]}]}` |
-| `act` | `{"op":"act","action":"click","target":"export.render_4k"}` or `{"op":"act","action":"drag","target":"stage.viewport","from":[0.5,0.5],"dx":120,"dy":-40,"steps":10}` or `{"op":"act","action":"key","key":"Space"}` | `{"ok":true,"frame":43,"hit_pos":[1760.0,980.0],"settled":false}` (for `click`/`drag`) or `{"ok":true,"frame":43,"settled":false}` (for `key`). Targets resolve by `id` or `label` inside `visible_bounds`. Structured errors: `missing_target`, `target_not_found`, `target_ambiguous`, `target_clipped`, `target_occluded`, `target_disabled`, `missing_key`, `unknown_action`. |
+| `act` | Single-step `{"op":"act","action":"click","target":"export.render_4k"}` (`click`, `drag`, `wheel`, `key` with `"ctrl+shift+k"`/`mods`, `text`, `focus`, `adjust`, or custom `on_action`) OR batched `{"op":"act","steps":[...],"include_snapshot":true}` | `{"ok":true,"frame":43,"hit_pos":[1760.0,980.0],"steps_executed":2,"settled":false,"changes":[{"id":"...","value":"..."}],"snapshot":{...}}` (stops on first failing step with `failed_step` + partial `changes`). Targets resolve by `id` or `label` inside `visible_bounds` and enforce `node.actions` + optional `allow` policy gate. Structured errors: `missing_target`, `target_not_found`, `target_ambiguous`, `target_clipped`, `target_occluded`, `target_disabled`, `action_not_supported`, `action_not_handled`, `action_refused`, `missing_key`, `missing_text`, `unknown_action`. |
 | `seek` | `{"op":"seek","frames":30}` or `{"op":"seek","time_ms":2500.0}` or `{"op":"seek","settle":true,"max_frames":180}` | `{"ok":true,"frame":73,"time_ms":1216.67,"settled":true,"steps_taken":14}` (`frames` capped at `3600`, `max_frames` capped at `600`). |
 | `resize` | `{"op":"resize","width":3840,"height":2160,"dpr":2.0}` | `{"ok":true,"viewport":{"w":3840,"h":2160,"dpr":2.00}}` |
 | `export_frame` | `{"op":"export_frame","width":3840,"height":2160,"time_ms":1000.0,"png":"captures/4k.png"}` | `{"ok":true,"frame":60,"png":"captures/4k.png","render_ms":18.40}` (temporarily renders at target dimensions/time, captures the PNG, then restores the prior viewport size and clock frame). |

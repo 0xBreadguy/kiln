@@ -366,7 +366,7 @@ fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
         const snap = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[60,60]]}", "\"ok\":true", error.SnapshotFailed);
         if (std.mem.find(u8, snap, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
         if (std.mem.find(u8, snap, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
-        const target_node = driver.semantics.find("stage.focus_target") orelse return error.Missing3DSemanticNode;
+        const target_node = driver.semantics().find("stage.focus_target") orelse return error.Missing3DSemanticNode;
         const bx: i32 = @trunc(target_node.bounds.x + target_node.bounds.w * 0.5);
         const by: i32 = @trunc(target_node.bounds.y + target_node.bounds.h * 0.5);
         const beacon_px = driver.probePixel(bx, by);
