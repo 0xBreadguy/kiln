@@ -599,7 +599,7 @@ pub const LiveSocketServer = struct {
                 _ = std.c.close(cfd);
                 continue;
             }
-            configureAcceptedSocket(cfd) catch {
+            configureAcceptedSocket(cfd, @min(self.write_budget_bytes, self.max_outbuf_bytes)) catch {
                 _ = std.c.close(cfd);
                 continue;
             };
@@ -1327,9 +1327,17 @@ fn configureNoSigpipe(fd: std.c.fd_t) void {
     }
 }
 
-fn configureAcceptedSocket(fd: std.c.fd_t) !void {
+fn configureAcceptedSocket(fd: std.c.fd_t, write_capacity: usize) !void {
     if (builtin.os.tag != .linux) {
         try setNonBlockAndCloexec(fd);
+    }
+    // Let a responsive reader take a full budget without a frame boundary on small-buffer
+    // AF_UNIX implementations. The request is best effort. The queue handles backpressure.
+    const desired: c_int = @intCast(@min(write_capacity, 512 * 1024));
+    var current: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &current, &len) == 0 and current < desired) {
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, &desired, @sizeOf(c_int));
     }
     configureNoSigpipe(fd);
 }
