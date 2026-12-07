@@ -248,7 +248,44 @@ pub fn build(b: *std.Build) void {
     controls_inspector_tests.root_module.linkSystemLibrary("m", .{});
     const run_controls_inspector_tests = b.addRunArtifact(controls_inspector_tests);
 
-    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, companion module tests, and pure-CPU example tests");
+    // Compile-only object check (`-fno-emit-bin`, never linked against `-lSDL3`)
+    // that forces Zig Sema across every `sdl` binding signature and every concrete
+    // public `DesktopWindow` method body (catching lazy-compiled Zig API drift
+    // such as removed `Allocator` methods on hosts where SDL3 is not installed).
+    const sdl3_sema_wf = b.addWriteFiles();
+    const sdl3_sema_src = sdl3_sema_wf.add("sdl3_sema_check.zig",
+        \\const std = @import("std");
+        \\const sdl3 = @import("kiln").host.sdl3;
+        \\
+        \\export fn kiln_sdl3_sema_check() usize {
+        \\    comptime {
+        \\        for (std.meta.declarations(sdl3.sdl)) |decl_name| {
+        \\            _ = @TypeOf(@field(sdl3.sdl, decl_name));
+        \\        }
+        \\    }
+        \\    var acc: usize = 0;
+        \\    inline for (comptime std.meta.declarations(sdl3.DesktopWindow)) |decl_name| {
+        \\        const decl = @field(sdl3.DesktopWindow, decl_name);
+        \\        if (@typeInfo(@TypeOf(decl)) == .@"fn") {
+        \\            acc +%= @intFromPtr(&decl);
+        \\        }
+        \\    }
+        \\    return acc;
+        \\}
+        \\
+    );
+    const sdl3_sema_obj = b.addObject(.{
+        .name = "kiln-sdl3-sema-check",
+        .root_module = b.createModule(.{
+            .root_source_file = sdl3_sema_src,
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+
+    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, companion module tests, SDL3 host Sema check, and pure-CPU example tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_core_tests.step);
     test_step.dependOn(&run_behaviors_tests.step);
@@ -256,6 +293,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_agent_tests.step);
     test_step.dependOn(&run_minimal_ui_tests.step);
     test_step.dependOn(&run_controls_inspector_tests.step);
+    test_step.dependOn(&sdl3_sema_obj.step);
 
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
