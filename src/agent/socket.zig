@@ -88,53 +88,83 @@ fn unterminatedExceedsLimit(prefix_len: usize, chunk: []const u8, max_line_bytes
     return prefix_len > allowed or chunk.len > allowed - prefix_len;
 }
 
+fn clearBufBounded(buf: *std.ArrayList(u8), allocator: std.mem.Allocator) void {
+    if (buf.capacity > OUTBUF_SHRINK_THRESHOLD) buf.clearAndFree(allocator) else buf.clearRetainingCapacity();
+}
+
+const OutState = union(enum) {
+    idle,
+    pending: struct {
+        offset: usize,
+        stall_deadline_ns: u64,
+        total_deadline_ns: u64,
+    },
+};
+
+const SendStep = union(enum) { sent: usize, would_block, closed };
+
+fn trySendOnce(fd: std.c.fd_t, data: []const u8) SendStep {
+    while (true) {
+        const rc = sendNoSigpipe(fd, data);
+        if (rc > 0) return .{ .sent = @intCast(rc) };
+        if (rc == 0) return .closed;
+        const e = std.c.errno(rc);
+        if (e == .INTR) continue;
+        return if (e == .AGAIN) .would_block else .closed;
+    }
+}
+
 const ClientSlot = struct {
     fd: std.c.fd_t,
     write_left: usize = 0,
     attempts_left: u8 = 0,
     in_buf: std.ArrayList(u8) = .empty,
     out_buf: std.ArrayList(u8) = .empty,
-    out_offset: usize = 0,
-    write_deadline_ns: ?u64 = null,
-    write_total_deadline_ns: ?u64 = null,
+    out_state: OutState = .idle,
     oversized: bool = false,
     peer_eof: bool = false,
 
     fn pendingOutLen(self: *const ClientSlot) usize {
-        return self.out_buf.items.len - self.out_offset;
+        return switch (self.out_state) {
+            .idle => 0,
+            .pending => |p| self.out_buf.items.len - p.offset,
+        };
     }
 
     fn hasPendingOut(self: *const ClientSlot) bool {
-        return self.out_offset < self.out_buf.items.len;
+        return self.out_state == .pending;
     }
 
-    fn clearOut(self: *ClientSlot, allocator: std.mem.Allocator) void {
-        if (self.out_buf.capacity > OUTBUF_SHRINK_THRESHOLD) {
-            self.out_buf.clearAndFree(allocator);
-        } else {
-            self.out_buf.clearRetainingCapacity();
-        }
-        self.out_offset = 0;
-        self.write_deadline_ns = null;
-        self.write_total_deadline_ns = null;
+    fn hasCompleteLine(self: *const ClientSlot) bool {
+        return std.mem.findScalar(u8, self.in_buf.items, '\n') != null;
     }
 
     fn pollFd(self: *const ClientSlot) std.c.pollfd {
-        return .{ .fd = self.fd, .events = if (self.hasPendingOut()) std.posix.POLL.OUT else std.posix.POLL.IN, .revents = 0 };
+        const ev: i16 = if (self.hasPendingOut()) std.posix.POLL.OUT else if (!self.peer_eof) std.posix.POLL.IN else 0;
+        return .{ .fd = self.fd, .events = ev, .revents = 0 };
     }
 
+    /// Earliest stalled-writer deadline, or `maxInt` when nothing is queued.
     fn deadline(self: *const ClientSlot) u64 {
-        return @min(self.write_deadline_ns orelse std.math.maxInt(u64), self.write_total_deadline_ns orelse std.math.maxInt(u64));
+        return switch (self.out_state) {
+            .idle => std.math.maxInt(u64),
+            .pending => |p| @min(p.stall_deadline_ns, p.total_deadline_ns),
+        };
+    }
+
+    fn clearOut(self: *ClientSlot, allocator: std.mem.Allocator) void {
+        clearBufBounded(&self.out_buf, allocator);
+        self.out_state = .idle;
     }
 
     fn compactOut(self: *ClientSlot) void {
-        if (self.out_offset == 0) return;
-        const rem = self.out_buf.items.len - self.out_offset;
-        if (rem > 0) {
-            std.mem.copyForwards(u8, self.out_buf.items[0..rem], self.out_buf.items[self.out_offset..]);
-        }
-        self.out_buf.items.len = rem;
-        self.out_offset = 0;
+        const p = switch (self.out_state) {
+            .idle => return,
+            .pending => |*ptr| ptr,
+        };
+        if (p.offset == 0) return;
+        consumePrefix(&self.out_buf, p.offset);
+        p.offset = 0;
     }
 
     fn deinit(self: *ClientSlot, allocator: std.mem.Allocator) void {
@@ -143,6 +173,98 @@ const ClientSlot = struct {
         self.out_buf.deinit(allocator);
     }
 };
+
+const ResolvedDirs = struct {
+    safe_name_buf: [32]u8 = undefined,
+    safe_name_len: usize = 0,
+    canon_dir: []u8,
+    canon_vdir: VerifiedDir,
+    fb_dir: []u8,
+    fb_prefix_buf: [16]u8 = undefined,
+    fb_prefix_len: usize = 0,
+
+    fn safeName(self: *const ResolvedDirs) []const u8 {
+        return self.safe_name_buf[0..self.safe_name_len];
+    }
+
+    fn fbPrefix(self: *const ResolvedDirs) []const u8 {
+        return self.fb_prefix_buf[0..self.fb_prefix_len];
+    }
+
+    fn open(allocator: std.mem.Allocator, requested_dir: []const u8, app_name: []const u8, create: bool) !ResolvedDirs {
+        var out: ResolvedDirs = .{
+            .canon_dir = &.{},
+            .canon_vdir = undefined,
+            .fb_dir = &.{},
+        };
+        const safe = sanitizeAppName(app_name, &out.safe_name_buf);
+        out.safe_name_len = safe.len;
+
+        var req_vdir = if (create)
+            try ensureSecureDir(allocator, requested_dir)
+        else
+            openVerifiedDir(allocator, requested_dir) orelse return error.NoLiveSocket;
+        defer req_vdir.close();
+
+        const canon_dir = try canonicalizeDirAlloc(allocator, requested_dir);
+        errdefer allocator.free(canon_dir);
+        var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return if (create) error.InsecureSocketDir else error.NoLiveSocket;
+        errdefer canon_vdir.close();
+        if (!canon_vdir.sameInode(req_vdir)) return if (create) error.InsecureSocketDir else error.NoLiveSocket;
+
+        cleanupStaleSocketsInFd(canon_vdir.fd, safe);
+
+        const fb_dir = try fallbackDirAlloc(allocator);
+        errdefer allocator.free(fb_dir);
+        const fbp = fallbackPrefix(canon_dir, safe, &out.fb_prefix_buf);
+
+        out.canon_dir = canon_dir;
+        out.canon_vdir = canon_vdir;
+        out.fb_dir = fb_dir;
+        out.fb_prefix_len = fbp.len;
+        return out;
+    }
+
+    fn deinit(self: *ResolvedDirs, allocator: std.mem.Allocator) void {
+        self.canon_vdir.close();
+        allocator.free(self.canon_dir);
+        allocator.free(self.fb_dir);
+    }
+};
+
+fn bindAndLockSocket(bind_dir_fd: std.c.fd_t, sock_name_z: [*:0]const u8, sock_path: []const u8, my_uid: std.c.uid_t) !struct { fd: std.c.fd_t, st: StatInfo } {
+    if (sock_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+    _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
+
+    const fd = try createNonBlockUnixSocket();
+    errdefer _ = std.c.close(fd);
+
+    var addr = makeUnixAddr(sock_path);
+    const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
+    if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;
+    errdefer _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
+
+    const pre_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.InsecureSocketDir;
+    if (!pre_st.isOwnedType(std.c.S.IFSOCK, my_uid)) return error.InsecureSocketDir;
+
+    const fchmod_flags: c_uint = if (builtin.os.tag != .linux and @hasDecl(std.c.AT, "SYMLINK_NOFOLLOW"))
+        std.c.AT.SYMLINK_NOFOLLOW
+    else
+        0;
+    if (std.c.fchmodat(bind_dir_fd, sock_name_z, 0o600, fchmod_flags) != 0) return error.SocketChmodFailed;
+    const post_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.SocketChmodFailed;
+    if (!post_st.sameInode(pre_st) or !post_st.isSecure(std.c.S.IFSOCK, my_uid)) return error.SocketChmodFailed;
+    if (std.c.listen(fd, 8) != 0) return error.SocketListenFailed;
+    return .{ .fd = fd, .st = post_st };
+}
+
+fn makeUnixAddr(sock_path: []const u8) std.c.sockaddr.un {
+    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = std.posix.AF.UNIX;
+    @memcpy(addr.path[0..sock_path.len], sock_path);
+    addr.path[sock_path.len] = 0;
+    return addr;
+}
 
 pub const LiveSocketServer = struct {
     allocator: std.mem.Allocator,
@@ -159,94 +281,42 @@ pub const LiveSocketServer = struct {
     clients: std.ArrayList(ClientSlot) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: ServerConfig) !LiveSocketServer {
-        if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) {
-            return error.UnsupportedPlatform;
-        }
+        if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
         if (cfg.write_budget_bytes == 0) return error.InvalidConfig;
         const max_line_bytes = try validateMaxLineBytes(cfg.max_line_bytes);
         const max_outbuf_bytes = try resolveMaxOutbufBytes(max_line_bytes, cfg.max_outbuf_bytes);
 
-        var safe_name_buf: [32]u8 = undefined;
-        const safe_name = sanitizeAppName(cfg.app_name, &safe_name_buf);
-
         const requested_dir = try resolveSocketDir(allocator, cfg.dir_override);
         defer allocator.free(requested_dir);
-        var req_vdir = try ensureSecureDir(allocator, requested_dir);
-        defer req_vdir.close();
+        var dirs = try ResolvedDirs.open(allocator, requested_dir, cfg.app_name, true);
+        defer dirs.deinit(allocator);
 
-        const canon_dir = try canonicalizeDirAlloc(allocator, requested_dir);
-        defer allocator.free(canon_dir);
-        var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return error.InsecureSocketDir;
-        defer canon_vdir.close();
-        if (!canon_vdir.sameInode(req_vdir)) return error.InsecureSocketDir;
-
-        // Always prune any stale direct sockets in the canonical requested directory.
-        cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
-
-        const use_fallback = needsLongPathFallback(canon_dir, safe_name);
-        const dir_path = if (use_fallback)
-            try fallbackDirAlloc(allocator)
-        else
-            try allocator.dupe(u8, canon_dir);
+        const use_fallback = needsLongPathFallback(dirs.canon_dir, dirs.safeName());
+        const dir_path = try allocator.dupe(u8, if (use_fallback) dirs.fb_dir else dirs.canon_dir);
         errdefer allocator.free(dir_path);
 
         var fb_vdir: ?VerifiedDir = null;
         defer if (fb_vdir) |*d| d.close();
-
-        const pid: i32 = std.c.getpid();
-        const my_uid = std.c.getuid();
-        var fb_prefix_buf: [16]u8 = undefined;
         const bind_prefix = if (use_fallback) blk: {
             fb_vdir = try ensureSecureDir(allocator, dir_path);
-            const p = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
-            cleanupStaleSocketsInFd(fb_vdir.?.fd, p);
-            break :blk p;
-        } else safe_name;
+            cleanupStaleSocketsInFd(fb_vdir.?.fd, dirs.fbPrefix());
+            break :blk dirs.fbPrefix();
+        } else dirs.safeName();
 
-        const bind_dir_fd = if (fb_vdir) |d| d.fd else canon_vdir.fd;
-        const sock_name_z = try std.fmt.allocPrintSentinel(allocator, "{s}-{d}.sock", .{ bind_prefix, pid }, 0);
+        const bind_dir_fd = if (fb_vdir) |d| d.fd else dirs.canon_vdir.fd;
+        const sock_name_z = try std.fmt.allocPrintSentinel(allocator, "{s}-{d}.sock", .{ bind_prefix, std.c.getpid() }, 0);
         defer allocator.free(sock_name_z);
         const sock_path = try joinPathAlloc(allocator, dir_path, sock_name_z);
         errdefer allocator.free(sock_path);
-        const addr = try unixAddress(sock_path);
 
-        _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
-
-        const fd = try createNonBlockUnixSocket();
-        errdefer _ = std.c.close(fd);
-
-        const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
-        if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;
-        errdefer _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
-
-        // Verify the bound socket landed inside our verified directory fd before chmod/listen.
-        const pre_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.InsecureSocketDir;
-        if ((pre_st.mode & std.c.S.IFMT) != std.c.S.IFSOCK or pre_st.uid != my_uid) {
-            return error.InsecureSocketDir;
-        }
-
-        // Lock the socket node to owner-only read/write and verify the mode actually took effect.
-        const fchmod_flags: c_uint = if (builtin.os.tag != .linux and @hasDecl(std.c.AT, "SYMLINK_NOFOLLOW"))
-            std.c.AT.SYMLINK_NOFOLLOW
-        else
-            0;
-        if (std.c.fchmodat(bind_dir_fd, sock_name_z, 0o600, fchmod_flags) != 0) return error.SocketChmodFailed;
-        const post_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.SocketChmodFailed;
-        if (!post_st.sameInode(pre_st) or
-            (post_st.mode & std.c.S.IFMT) != std.c.S.IFSOCK or
-            post_st.uid != my_uid or
-            (post_st.mode & 0o077) != 0)
-        {
-            return error.SocketChmodFailed;
-        }
-        if (std.c.listen(fd, 8) != 0) return error.SocketListenFailed;
-
+        const my_uid = std.c.getuid();
+        const bound = try bindAndLockSocket(bind_dir_fd, sock_name_z, sock_path, my_uid);
         return .{
             .allocator = allocator,
-            .listen_fd = fd,
+            .listen_fd = bound.fd,
             .owner_uid = my_uid,
-            .socket_dev = post_st.dev,
-            .socket_ino = post_st.ino,
+            .socket_dev = bound.st.dev,
+            .socket_ino = bound.st.ino,
             .dir_path = dir_path,
             .socket_path = sock_path,
             .write_timeout_ms = cfg.write_timeout_ms,
@@ -260,24 +330,20 @@ pub const LiveSocketServer = struct {
         for (self.clients.items) |*slot| slot.deinit(self.allocator);
         self.clients.deinit(self.allocator);
         _ = std.c.close(self.listen_fd);
-        if (openVerifiedDir(self.allocator, self.dir_path)) |vdir_val| {
-            var vdir = vdir_val;
-            defer vdir.close();
-            const base = std.fs.path.basename(self.socket_path);
-            if (self.allocator.dupeSentinel(u8, base, 0)) |base_z| {
-                defer self.allocator.free(base_z);
-                if (statAtNoFollow(vdir.fd, base_z)) |st| {
-                    if ((st.mode & std.c.S.IFMT) == std.c.S.IFSOCK and
-                        st.dev == self.socket_dev and
-                        st.ino == self.socket_ino)
-                    {
-                        _ = std.c.unlinkat(vdir.fd, base_z, 0);
-                    }
-                } else |_| {}
-            } else |_| {}
-        }
+        self.unlinkOwnSocket();
         self.allocator.free(self.socket_path);
         self.allocator.free(self.dir_path);
+    }
+
+    fn unlinkOwnSocket(self: *const LiveSocketServer) void {
+        var vdir = openVerifiedDir(self.allocator, self.dir_path) orelse return;
+        defer vdir.close();
+        const base_z = self.allocator.dupeSentinel(u8, std.fs.path.basename(self.socket_path), 0) catch return;
+        defer self.allocator.free(base_z);
+        const st = statAtNoFollow(vdir.fd, base_z) catch return;
+        if ((st.mode & std.c.S.IFMT) == std.c.S.IFSOCK and st.dev == self.socket_dev and st.ino == self.socket_ino) {
+            _ = std.c.unlinkat(vdir.fd, base_z, 0);
+        }
     }
 
     pub fn path(self: *const LiveSocketServer) []const u8 {
@@ -303,7 +369,7 @@ pub const LiveSocketServer = struct {
         var set: PollSet = .{ .len = @intCast(self.clients.items.len + 1), .timeout_ms = timeout_ms, .fds = undefined, .ready = false };
         set.fds[0] = .{ .fd = self.listen_fd, .events = std.posix.POLL.IN, .revents = 0 };
         for (self.clients.items, set.fds[1..][0..self.clients.items.len]) |*slot, *pfd| {
-            if (!slot.hasPendingOut() and (slot.peer_eof or std.mem.findScalar(u8, slot.in_buf.items, '\n') != null)) set.ready = true;
+            if (!slot.hasPendingOut() and (slot.peer_eof or slot.hasCompleteLine())) set.ready = true;
             const deadline = slot.deadline();
             if (deadline != std.math.maxInt(u64)) {
                 const until_expiry = remainingMs(deadline);
@@ -345,18 +411,12 @@ pub const LiveSocketServer = struct {
         comptime handle: fn (@TypeOf(ctx), []const u8, *std.Io.Writer) anyerror!void,
     ) usize {
         self.acceptPending();
-        if (self.clients.items.len == 0) return 0;
+        const n = @min(self.clients.items.len, MAX_CLIENTS);
+        if (n == 0) return 0;
 
         var pfds: [MAX_CLIENTS]std.c.pollfd = undefined;
-        const n = @min(self.clients.items.len, MAX_CLIENTS);
         for (self.clients.items[0..n], pfds[0..n]) |*slot, *pfd| pfd.* = slot.pollFd();
-
-        while (true) {
-            const rc = std.c.poll(&pfds, @intCast(n), 0);
-            if (rc >= 0) break;
-            if (std.c.errno(rc) == .INTR) continue;
-            return 0;
-        }
+        if (!pollOnceNonBlock(pfds[0..n])) return 0;
 
         var handled: usize = 0;
         var out_scratch: std.Io.Writer.Allocating = .init(self.allocator);
@@ -365,105 +425,113 @@ pub const LiveSocketServer = struct {
         var i: usize = n;
         while (i > 0) {
             i -= 1;
-            const rev = pfds[i].revents;
             const slot = &self.clients.items[i];
-            slot.write_left = self.write_budget_bytes;
-            slot.attempts_left = 32;
-
-            var close_client = (rev & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0;
-
-            // 1. Flush any pending outbound response bytes (non-blocking).
-            if (!close_client and slot.hasPendingOut()) {
-                if ((rev & (std.posix.POLL.OUT | std.posix.POLL.HUP)) != 0) {
-                    if (!self.flushClient(slot)) {
-                        close_client = true;
-                    }
-                }
-                if (!close_client and slot.hasPendingOut()) {
-                    close_client = monotonicNs() >= slot.deadline();
-                }
-            }
-
-            // 2. When outbound queue is drained and global frame budget remains, process buffered lines and read more input.
-            if (!close_client and !slot.hasPendingOut()) {
-                var client_cmds: usize = 0;
-                if (!self.drainBufferedLines(slot, ctx, handle, &out_scratch, &handled, &client_cmds)) {
-                    close_client = true;
-                }
-
-                // Only read from the kernel when outbound is empty, budgets remain,
-                // and no complete newline-delimited command is still waiting in `in_buf`.
-                if (!close_client and !slot.hasPendingOut() and !slot.peer_eof and
-                    client_cmds < MAX_COMMANDS_PER_POLL and
-                    handled < MAX_TOTAL_COMMANDS_PER_POLL and
-                    std.mem.findScalar(u8, slot.in_buf.items, '\n') == null and
-                    (rev & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0)
-                {
-                    var bytes_read: usize = 0;
-                    var tmp: [4096]u8 = undefined;
-                    while (bytes_read < MAX_READ_BYTES_PER_POLL and
-                        client_cmds < MAX_COMMANDS_PER_POLL and
-                        handled < MAX_TOTAL_COMMANDS_PER_POLL and
-                        !slot.hasPendingOut() and !close_client)
-                    {
-                        const rc = std.c.read(slot.fd, &tmp, tmp.len);
-                        if (rc > 0) {
-                            var chunk = tmp[0..@intCast(rc)];
-                            bytes_read += chunk.len;
-                            if (slot.oversized) {
-                                const nl = std.mem.findScalar(u8, chunk, '\n') orelse continue;
-                                slot.oversized = false;
-                                if (!self.queueResponse(slot, "{\"ok\":false,\"error\":\"line_too_long\"}\n")) {
-                                    close_client = true;
-                                    break;
-                                }
-                                handled += 1;
-                                client_cmds += 1;
-                                chunk = chunk[nl + 1 ..];
-                            }
-                            if (std.mem.findScalar(u8, chunk, '\n') == null and
-                                unterminatedExceedsLimit(slot.in_buf.items.len, chunk, self.max_line_bytes))
-                            {
-                                slot.oversized = true;
-                                slot.in_buf.clearAndFree(self.allocator);
-                                continue;
-                            }
-                            slot.in_buf.appendSlice(self.allocator, chunk) catch {
-                                close_client = true;
-                                break;
-                            };
-                            if (!self.drainBufferedLines(slot, ctx, handle, &out_scratch, &handled, &client_cmds)) {
-                                close_client = true;
-                                break;
-                            }
-                            if (std.mem.findScalar(u8, slot.in_buf.items, '\n') != null) break;
-                        } else if (rc == 0) {
-                            slot.peer_eof = true;
-                            break;
-                        } else {
-                            const err = std.c.errno(rc);
-                            if (err == .INTR) continue;
-                            if (err == .AGAIN) break;
-                            close_client = true;
-                            break;
-                        }
-                    }
-                }
-
-                // If the peer closed its write side and all queued output & complete lines are done, close.
-                if (!close_client and slot.peer_eof and !slot.hasPendingOut() and
-                    std.mem.findScalar(u8, slot.in_buf.items, '\n') == null)
-                {
-                    close_client = true;
-                }
-            }
-
-            if (close_client) {
+            if (!self.pumpClient(slot, pfds[i].revents, ctx, handle, &out_scratch, &handled)) {
                 var removed = self.clients.orderedRemove(i);
                 removed.deinit(self.allocator);
             }
         }
         return handled;
+    }
+
+    fn pumpClient(
+        self: *LiveSocketServer,
+        slot: *ClientSlot,
+        rev: i16,
+        ctx: anytype,
+        comptime handle: fn (@TypeOf(ctx), []const u8, *std.Io.Writer) anyerror!void,
+        out_scratch: *std.Io.Writer.Allocating,
+        handled: *usize,
+    ) bool {
+        if ((rev & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) return false;
+        slot.write_left = self.write_budget_bytes;
+        slot.attempts_left = 32;
+        if (slot.hasPendingOut()) return self.pumpPendingOut(slot, rev);
+
+        var client_cmds: usize = 0;
+        if (!self.drainBufferedLines(slot, ctx, handle, out_scratch, handled, &client_cmds)) return false;
+
+        const can_read = !slot.hasPendingOut() and !slot.peer_eof and
+            client_cmds < MAX_COMMANDS_PER_POLL and handled.* < MAX_TOTAL_COMMANDS_PER_POLL and
+            !slot.hasCompleteLine() and (rev & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0;
+        if (can_read and !self.readClientLoop(slot, ctx, handle, out_scratch, handled, &client_cmds)) return false;
+
+        return !(slot.peer_eof and !slot.hasPendingOut() and !slot.hasCompleteLine());
+    }
+
+    fn pumpPendingOut(self: *LiveSocketServer, slot: *ClientSlot, rev: i16) bool {
+        if ((rev & (std.posix.POLL.OUT | std.posix.POLL.HUP)) != 0) {
+            if (!self.flushClient(slot)) return false;
+        }
+        return monotonicNs() < slot.deadline();
+    }
+
+    fn readClientLoop(
+        self: *LiveSocketServer,
+        slot: *ClientSlot,
+        ctx: anytype,
+        comptime handle: fn (@TypeOf(ctx), []const u8, *std.Io.Writer) anyerror!void,
+        out_scratch: *std.Io.Writer.Allocating,
+        handled: *usize,
+        client_cmds: *usize,
+    ) bool {
+        var bytes_read: usize = 0;
+        var tmp: [4096]u8 = undefined;
+        while (bytes_read < MAX_READ_BYTES_PER_POLL and
+            client_cmds.* < MAX_COMMANDS_PER_POLL and
+            handled.* < MAX_TOTAL_COMMANDS_PER_POLL and
+            !slot.hasPendingOut())
+        {
+            const rc = std.c.read(slot.fd, &tmp, tmp.len);
+            if (rc == 0) {
+                slot.peer_eof = true;
+                return true;
+            }
+            if (rc < 0) {
+                const err = std.c.errno(rc);
+                if (err == .INTR) continue;
+                return err == .AGAIN;
+            }
+            const chunk = tmp[0..@intCast(rc)];
+            bytes_read += chunk.len;
+            if (!self.ingestChunk(slot, chunk, ctx, handle, out_scratch, handled, client_cmds)) return false;
+            if (slot.hasCompleteLine()) break;
+        }
+        return true;
+    }
+
+    fn ingestChunk(
+        self: *LiveSocketServer,
+        slot: *ClientSlot,
+        chunk: []const u8,
+        ctx: anytype,
+        comptime handle: fn (@TypeOf(ctx), []const u8, *std.Io.Writer) anyerror!void,
+        out_scratch: *std.Io.Writer.Allocating,
+        handled: *usize,
+        client_cmds: *usize,
+    ) bool {
+        var rest = chunk;
+        if (slot.oversized) {
+            const nl = std.mem.findScalar(u8, rest, '\n') orelse return true;
+            slot.oversized = false;
+            if (!self.queueLineTooLong(slot, handled, client_cmds)) return false;
+            rest = rest[nl + 1 ..];
+            if (rest.len == 0) return true;
+        }
+        if (std.mem.findScalar(u8, rest, '\n') == null and unterminatedExceedsLimit(slot.in_buf.items.len, rest, self.max_line_bytes)) {
+            slot.oversized = true;
+            clearBufBounded(&slot.in_buf, self.allocator);
+            return true;
+        }
+        slot.in_buf.appendSlice(self.allocator, rest) catch return false;
+        return self.drainBufferedLines(slot, ctx, handle, out_scratch, handled, client_cmds);
+    }
+
+    fn queueLineTooLong(self: *LiveSocketServer, slot: *ClientSlot, handled: *usize, client_cmds: *usize) bool {
+        if (!self.queueResponse(slot, "{\"ok\":false,\"error\":\"line_too_long\"}\n")) return false;
+        handled.* += 1;
+        client_cmds.* += 1;
+        return true;
     }
 
     fn drainBufferedLines(
@@ -479,33 +547,31 @@ pub const LiveSocketServer = struct {
             const nl = std.mem.findScalar(u8, slot.in_buf.items, '\n') orelse {
                 if (unterminatedExceedsLimit(0, slot.in_buf.items, self.max_line_bytes)) {
                     slot.oversized = true;
-                    if (slot.in_buf.capacity > OUTBUF_SHRINK_THRESHOLD) {
-                        slot.in_buf.clearAndFree(self.allocator);
-                    } else {
-                        slot.in_buf.clearRetainingCapacity();
-                    }
+                    clearBufBounded(&slot.in_buf, self.allocator);
                 }
                 break;
             };
             const logical_len = if (nl > 0 and slot.in_buf.items[nl - 1] == '\r') nl - 1 else nl;
+            if (logical_len > self.max_line_bytes) {
+                consumeLinePrefix(&slot.in_buf, self.allocator, nl + 1);
+                if (!self.queueLineTooLong(slot, handled, client_cmds)) return false;
+                continue;
+            }
             const trimmed = std.mem.trim(u8, slot.in_buf.items[0..nl], " \t\r\n");
-            const response = if (logical_len > self.max_line_bytes)
-                "{\"ok\":false,\"error\":\"line_too_long\"}\n"
-            else if (trimmed.len == 0)
-                ""
-            else blk: {
+            if (trimmed.len == 0) {
+                consumePrefix(&slot.in_buf, nl + 1);
+                continue;
+            }
+            out_scratch.clearRetainingCapacity();
+            handle(ctx, trimmed, &out_scratch.writer) catch |err| {
                 out_scratch.clearRetainingCapacity();
-                handle(ctx, trimmed, &out_scratch.writer) catch |err| {
-                    out_scratch.clearRetainingCapacity();
-                    session_mod.writeErr(&out_scratch.writer, @errorName(err)) catch return false;
-                };
-                if (!std.mem.endsWith(u8, out_scratch.written(), "\n")) out_scratch.writer.writeByte('\n') catch return false;
-                break :blk out_scratch.written();
+                session_mod.writeErr(&out_scratch.writer, @errorName(err)) catch return false;
             };
-            consumePrefix(&slot.in_buf, nl + 1);
-            if (slot.in_buf.items.len == 0 and slot.in_buf.capacity > OUTBUF_SHRINK_THRESHOLD) slot.in_buf.clearAndFree(self.allocator);
-            if (response.len == 0) continue;
-            if (!self.queueResponse(slot, response)) return false;
+            if (out_scratch.written().len == 0 or out_scratch.written()[out_scratch.written().len - 1] != '\n') {
+                out_scratch.writer.writeByte('\n') catch return false;
+            }
+            consumeLinePrefix(&slot.in_buf, self.allocator, nl + 1);
+            if (!self.queueResponse(slot, out_scratch.written())) return false;
             handled.* += 1;
             client_cmds.* += 1;
         }
@@ -518,20 +584,18 @@ pub const LiveSocketServer = struct {
         if (rem.len == 0) return true;
         if (self.write_timeout_ms <= 0) return false;
         const pending = slot.pendingOutLen();
-        if (rem.len > self.max_outbuf_bytes or pending > self.max_outbuf_bytes - rem.len) {
-            return false;
-        }
-        if (slot.out_offset > 0 and slot.out_buf.items.len + rem.len > self.max_outbuf_bytes) {
-            slot.compactOut();
-        }
+        if (rem.len > self.max_outbuf_bytes or pending > self.max_outbuf_bytes - rem.len) return false;
+        if (slot.out_state == .pending and slot.out_buf.items.len + rem.len > self.max_outbuf_bytes) slot.compactOut();
         slot.out_buf.appendSlice(self.allocator, rem) catch return false;
 
-        const now_ns = monotonicNs();
-        if (slot.write_deadline_ns == null) {
-            slot.write_deadline_ns = self.writeDeadlineFromNow(now_ns);
-        }
-        if (slot.write_total_deadline_ns == null) {
-            slot.write_total_deadline_ns = self.writeTotalDeadlineFromNow(now_ns);
+        if (slot.out_state == .idle) {
+            const now_ns = monotonicNs();
+            const total_ms: i32 = @intCast(@min(@as(u64, @intCast(self.write_timeout_ms)) *| 10, 30_000));
+            slot.out_state = .{ .pending = .{
+                .offset = 0,
+                .stall_deadline_ns = deadlineFromTimeoutMs(now_ns, self.write_timeout_ms),
+                .total_deadline_ns = deadlineFromTimeoutMs(now_ns, total_ms),
+            } };
         }
         return true;
     }
@@ -543,15 +607,10 @@ pub const LiveSocketServer = struct {
         var sent: usize = 0;
         while (sent < limit and slot.attempts_left > 0) {
             slot.attempts_left -= 1;
-            const rc = sendNoSigpipe(slot.fd, data[sent..limit]);
-            if (rc > 0) {
-                sent += @intCast(rc);
-                continue;
-            }
-            if (rc == 0) return null;
-            switch (std.c.errno(rc)) {
-                .AGAIN, .INTR => continue,
-                else => return null,
+            switch (trySendOnce(slot.fd, data[sent..limit])) {
+                .sent => |n| sent += n,
+                .would_block => {},
+                .closed => return null,
             }
         }
         slot.write_left -= sent;
@@ -559,42 +618,26 @@ pub const LiveSocketServer = struct {
     }
 
     fn flushClient(self: *LiveSocketServer, slot: *ClientSlot) bool {
-        const sent = writeAvailable(slot, slot.out_buf.items[slot.out_offset..]) orelse return false;
-        slot.out_offset += sent;
-        if (!slot.hasPendingOut()) {
+        const p = switch (slot.out_state) {
+            .idle => return true,
+            .pending => |*ptr| ptr,
+        };
+        const sent = writeAvailable(slot, slot.out_buf.items[p.offset..]) orelse return false;
+        p.offset += sent;
+        if (p.offset >= slot.out_buf.items.len) {
             slot.clearOut(self.allocator);
         } else if (sent > 0) {
-            if (slot.out_offset >= 4096 and slot.out_offset * 2 >= slot.out_buf.items.len) {
-                slot.compactOut();
-            }
-            slot.write_deadline_ns = self.writeDeadlineFromNow(monotonicNs());
+            if (p.offset >= 4096 and p.offset * 2 >= slot.out_buf.items.len) slot.compactOut();
+            slot.out_state.pending.stall_deadline_ns = deadlineFromTimeoutMs(monotonicNs(), self.write_timeout_ms);
         }
         return true;
     }
 
-    fn writeDeadlineFromNow(self: *const LiveSocketServer, now_ns: u64) u64 {
-        if (self.write_timeout_ms <= 0) return now_ns;
-        const delta_ns: u64 = @as(u64, @intCast(self.write_timeout_ms)) * std.time.ns_per_ms;
-        return now_ns +| delta_ns;
-    }
-
-    fn writeTotalDeadlineFromNow(self: *const LiveSocketServer, now_ns: u64) u64 {
-        if (self.write_timeout_ms <= 0) return now_ns;
-        const base_ms: u64 = @intCast(self.write_timeout_ms);
-        const total_ms: u64 = @min(base_ms *| 10, 30_000);
-        return now_ns +| (total_ms *| std.time.ns_per_ms);
-    }
-
     fn acceptPending(self: *LiveSocketServer) void {
         var accepted: usize = 0;
-        while (accepted < 4) {
+        while (accepted < 4) : (accepted += 1) {
             const cfd = acceptNonBlockClient(self.listen_fd) orelse break;
-            accepted += 1;
-            if (self.clients.items.len >= MAX_CLIENTS) {
-                _ = std.c.close(cfd);
-                continue;
-            }
-            if (!peerUidMatches(cfd, self.owner_uid)) {
+            if (self.clients.items.len >= MAX_CLIENTS or !peerUidMatches(cfd, self.owner_uid)) {
                 _ = std.c.close(cfd);
                 continue;
             }
@@ -604,7 +647,6 @@ pub const LiveSocketServer = struct {
             };
             self.clients.append(self.allocator, .{ .fd = cfd }) catch {
                 _ = std.c.close(cfd);
-                continue;
             };
         }
     }
@@ -680,6 +722,19 @@ pub const Waker = struct {
     }
 };
 
+fn pollOnceNonBlock(pfds: []std.c.pollfd) bool {
+    while (true) {
+        const rc = std.c.poll(pfds.ptr, @intCast(pfds.len), 0);
+        if (rc >= 0) return true;
+        if (std.c.errno(rc) != .INTR) return false;
+    }
+}
+
+fn consumeLinePrefix(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, count: usize) void {
+    consumePrefix(buf, count);
+    if (buf.items.len == 0 and buf.capacity > OUTBUF_SHRINK_THRESHOLD) buf.clearAndFree(allocator);
+}
+
 /// Sends one NDJSON command line to a live Kiln Unix socket and returns the single response line
 /// (trimmed of trailing `\r\n`). Caller frees the returned slice.
 /// `timeout_ms < 0` waits indefinitely (matching `poll(2)` semantics); `0` times out immediately.
@@ -689,17 +744,43 @@ pub fn sendLine(
     line: []const u8,
     timeout_ms: i32,
 ) ![]u8 {
-    return sendLineWithOptions(allocator, socket_path, line, .{
-        .timeout_ms = timeout_ms,
-    });
+    return sendLineWithOptions(allocator, socket_path, line, .{ .timeout_ms = timeout_ms });
 }
 
-fn unixAddress(path: []const u8) !std.c.sockaddr.un {
-    if (path.len == 0 or path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
-    var addr = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..path.len], path);
-    return addr;
+/// Same as `sendLine`, with configurable `timeout_ms` and `max_line_bytes`.
+pub fn sendLineWithOptions(
+    allocator: std.mem.Allocator,
+    socket_path: []const u8,
+    line: []const u8,
+    opts: SendOptions,
+) ![]u8 {
+    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
+    const max_line_bytes = try validateMaxLineBytes(opts.max_line_bytes);
+    if (socket_path.len == 0 or socket_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+    try verifySocketPath(allocator, socket_path);
+
+    const fd = try createNonBlockUnixSocket();
+    defer _ = std.c.close(fd);
+    configureNoSigpipe(fd);
+
+    const deadline_ns: ?u64 = if (opts.timeout_ms < 0) null else deadlineFromTimeoutMs(monotonicNs(), opts.timeout_ms);
+    try connectWithDeadline(fd, socket_path, deadline_ns);
+    if (!peerUidMatches(fd, std.c.getuid())) return error.InsecureSocket;
+
+    const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+    try writeDeadline(fd, trimmed, deadline_ns);
+    try writeDeadline(fd, "\n", deadline_ns);
+    return readLineDeadline(allocator, fd, max_line_bytes, deadline_ns);
+}
+
+fn pollSingleFd(fd: std.c.fd_t, events: i16, deadline_ns: ?u64) enum { ready, timeout, failed } {
+    while (true) {
+        var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const rc = std.c.poll(&pfd, 1, remainingMs(deadline_ns));
+        if (rc > 0) return .ready;
+        if (rc == 0) return .timeout;
+        if (std.c.errno(rc) != .INTR) return .failed;
+    }
 }
 
 fn connectError(err: std.c.E) error{ SocketNotFound, ConnectionRefused, ConnectTimeout, ConnectFailed } {
@@ -711,80 +792,46 @@ fn connectError(err: std.c.E) error{ SocketNotFound, ConnectionRefused, ConnectT
     };
 }
 
-/// Same as `sendLine`, with configurable `timeout_ms` and `max_line_bytes`.
-pub fn sendLineWithOptions(
-    allocator: std.mem.Allocator,
-    socket_path: []const u8,
-    line: []const u8,
-    opts: SendOptions,
-) ![]u8 {
-    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) {
-        return error.UnsupportedPlatform;
-    }
-    const max_line_bytes = try validateMaxLineBytes(opts.max_line_bytes);
-    const addr = try unixAddress(socket_path);
-    try verifySocketPath(allocator, socket_path);
-
-    const fd = try createNonBlockUnixSocket();
-    defer _ = std.c.close(fd);
-    configureNoSigpipe(fd);
-
-    const deadline_ns: ?u64 = if (opts.timeout_ms < 0)
-        null
-    else
-        deadlineFromTimeoutMs(monotonicNs(), opts.timeout_ms);
-
+fn connectWithDeadline(fd: std.c.fd_t, socket_path: []const u8, deadline_ns: ?u64) !void {
+    var addr = makeUnixAddr(socket_path);
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     while (true) {
-        if (std.c.connect(fd, @ptrCast(&addr), addr_len) == 0) break;
-        const e = std.c.errno(-1);
-        if (e == .INTR) continue;
-        if (e == .AGAIN) {
-            // On Linux AF_UNIX, EAGAIN indicates a transiently full listen backlog; retry until deadline.
-            const rem_ms = remainingMs(deadline_ns);
-            if (rem_ms == 0) return error.ConnectTimeout;
-            const wait_ms: i32 = if (rem_ms < 0) 5 else @min(rem_ms, 5);
-            var dummy: [0]std.c.pollfd = .{};
-            _ = std.c.poll(&dummy, 0, wait_ms);
-            continue;
+        if (std.c.connect(fd, @ptrCast(&addr), addr_len) == 0) return;
+        switch (std.c.errno(-1)) {
+            .INTR => continue,
+            .AGAIN => {
+                // On Linux AF_UNIX, EAGAIN indicates a transiently full listen backlog; retry until deadline.
+                const rem_ms = remainingMs(deadline_ns);
+                if (rem_ms == 0) return error.ConnectTimeout;
+                var dummy: [0]std.c.pollfd = .{};
+                _ = std.c.poll(&dummy, 0, if (rem_ms < 0) 5 else @min(rem_ms, 5));
+            },
+            .INPROGRESS => {
+                switch (pollSingleFd(fd, std.posix.POLL.OUT, deadline_ns)) {
+                    .timeout => return error.ConnectTimeout,
+                    .failed => return error.ConnectFailed,
+                    .ready => {},
+                }
+                var so_err: c_int = 0;
+                var so_len: std.c.socklen_t = @sizeOf(c_int);
+                if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0) return error.ConnectFailed;
+                if (so_err != 0) return connectError(@fromBackingInt(@intCast(so_err)));
+                return;
+            },
+            else => |e| return connectError(e),
         }
-        if (e != .INPROGRESS) return connectError(e);
-        while (true) {
-            const rem_ms = remainingMs(deadline_ns);
-            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            const prc = std.c.poll(&pfd, 1, rem_ms);
-            if (prc == 0) return error.ConnectTimeout;
-            if (prc < 0) {
-                if (std.c.errno(prc) == .INTR) continue;
-                return error.ConnectFailed;
-            }
-            var so_err: c_int = 0;
-            var so_len: std.c.socklen_t = @sizeOf(c_int);
-            if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0) return error.ConnectFailed;
-            if (so_err != 0) return connectError(@fromBackingInt(@intCast(so_err)));
-            break;
-        }
-        break;
     }
+}
 
-    // Verify the connected peer's effective UID matches ours before transmitting any data.
-    if (!peerUidMatches(fd, std.c.getuid())) return error.InsecureSocket;
-
-    const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-    try writeDeadline(fd, trimmed, deadline_ns);
-    try writeDeadline(fd, "\n", deadline_ns);
-
+fn readLineDeadline(allocator: std.mem.Allocator, fd: std.c.fd_t, max_line_bytes: usize, deadline_ns: ?u64) ![]u8 {
     var resp: std.ArrayList(u8) = .empty;
     errdefer resp.deinit(allocator);
     var buf: [4096]u8 = undefined;
     while (true) {
-        const rem_ms = remainingMs(deadline_ns);
-        var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const rc = std.c.poll(&pfd, 1, rem_ms);
-        if (rc == 0) return error.ReadTimeout;
-        if (rc < 0) {
-            if (std.c.errno(rc) == .INTR) continue;
-            return error.ReadFailed;
+        switch (pollSingleFd(fd, std.posix.POLL.IN, deadline_ns)) {
+            .timeout => return error.ReadTimeout,
+            .failed => return error.ReadFailed,
+            .ready => {},
         }
         const n = std.c.read(fd, &buf, buf.len);
         if (n > 0) {
@@ -804,65 +851,30 @@ pub fn sendLineWithOptions(
             break;
         } else {
             const e = std.c.errno(n);
-            if (e == .AGAIN or e == .INTR) continue;
-            return error.ReadFailed;
+            if (e != .AGAIN and e != .INTR) return error.ReadFailed;
         }
     }
-    while (resp.items.len > 0 and resp.items[resp.items.len - 1] == '\r') {
-        resp.items.len -= 1;
-    }
+    while (resp.items.len > 0 and resp.items[resp.items.len - 1] == '\r') resp.items.len -= 1;
     return try resp.toOwnedSlice(allocator);
 }
 
 /// Discovers a live `<app_name>-<pid>.sock` inside the per-user socket directory (or its
 /// deterministic `/tmp/ka-<uid>` long-path fallback), cleaning stale entries along the way.
 pub fn discoverSocket(allocator: std.mem.Allocator, app_name: []const u8, dir_override: ?[]const u8) ![]u8 {
-    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) {
-        return error.UnsupportedPlatform;
-    }
-    var safe_buf: [32]u8 = undefined;
-    const safe_name = sanitizeAppName(app_name, &safe_buf);
+    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
     const requested_dir = try resolveSocketDir(allocator, dir_override);
     defer allocator.free(requested_dir);
+    var dirs = try ResolvedDirs.open(allocator, requested_dir, app_name, false);
+    defer dirs.deinit(allocator);
 
-    // Reject missing, non-directory, symlinked, other-UID, or group/world-accessible directories before realpath.
-    var req_vdir = openVerifiedDir(allocator, requested_dir) orelse return error.NoLiveSocket;
-    defer req_vdir.close();
-
-    const canon_dir = try canonicalizeDirAlloc(allocator, requested_dir);
-    defer allocator.free(canon_dir);
-    var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return error.NoLiveSocket;
-    defer canon_vdir.close();
-    if (!canon_vdir.sameInode(req_vdir)) return error.NoLiveSocket;
-
-    cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
-
-    const fb_dir = try fallbackDirAlloc(allocator);
-    defer allocator.free(fb_dir);
-    var fb_prefix_buf: [16]u8 = undefined;
-    const fb_prefix = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
-
-    if (needsLongPathFallback(canon_dir, safe_name)) {
-        var fb_vdir = openVerifiedDir(allocator, fb_dir) orelse return error.NoLiveSocket;
-        defer fb_vdir.close();
-        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
-        if (try scanDirFdForLiveSocket(allocator, fb_vdir.fd, fb_dir, fb_prefix)) |found| {
-            return found;
-        }
-        return error.NoLiveSocket;
+    if (!needsLongPathFallback(dirs.canon_dir, dirs.safeName())) {
+        if (try scanDirFdForLiveSocket(allocator, dirs.canon_vdir.fd, dirs.canon_dir, dirs.safeName())) |found| return found;
     }
-
-    if (try scanDirFdForLiveSocket(allocator, canon_vdir.fd, canon_dir, safe_name)) |found| {
-        return found;
-    }
-    // Also check fallback dir for the unique hashed prefix in case an older or aliased instance used it.
-    if (openVerifiedDir(allocator, fb_dir)) |fb_val| {
+    if (openVerifiedDir(allocator, dirs.fb_dir)) |fb_val| {
         var fb_vdir = fb_val;
         defer fb_vdir.close();
-        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
-        if (try scanDirFdForLiveSocket(allocator, fb_vdir.fd, fb_dir, fb_prefix)) |found| {
-            return found;
-        }
+        cleanupStaleSocketsInFd(fb_vdir.fd, dirs.fbPrefix());
+        if (try scanDirFdForLiveSocket(allocator, fb_vdir.fd, dirs.fb_dir, dirs.fbPrefix())) |found| return found;
     }
     return error.NoLiveSocket;
 }
@@ -871,29 +883,12 @@ pub fn discoverSocket(allocator: std.mem.Allocator, app_name: []const u8, dir_ov
 /// long-path fallback if present) whose owning process no longer exists.
 pub fn cleanupStaleSockets(allocator: std.mem.Allocator, dir_path: []const u8, app_name: []const u8) void {
     if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return;
-    var safe_buf: [32]u8 = undefined;
-    const safe_name = sanitizeAppName(app_name, &safe_buf);
-    const norm_dir = trimTrailingSlashes(dir_path);
-
-    var req_vdir = openVerifiedDir(allocator, norm_dir) orelse return;
-    defer req_vdir.close();
-
-    const canon_dir = canonicalizeDirAlloc(allocator, norm_dir) catch return;
-    defer allocator.free(canon_dir);
-    var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return;
-    defer canon_vdir.close();
-    if (!canon_vdir.sameInode(req_vdir)) return;
-
-    cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
-
-    const fb_dir = fallbackDirAlloc(allocator) catch return;
-    defer allocator.free(fb_dir);
-    var fb_prefix_buf: [16]u8 = undefined;
-    const fb_prefix = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
-    if (openVerifiedDir(allocator, fb_dir)) |fb_val| {
+    var dirs = ResolvedDirs.open(allocator, trimTrailingSlashes(dir_path), app_name, false) catch return;
+    defer dirs.deinit(allocator);
+    if (openVerifiedDir(allocator, dirs.fb_dir)) |fb_val| {
         var fb_vdir = fb_val;
         defer fb_vdir.close();
-        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
+        cleanupStaleSocketsInFd(fb_vdir.fd, dirs.fbPrefix());
     }
 }
 
@@ -901,15 +896,9 @@ pub fn resolveSocketDir(allocator: std.mem.Allocator, dir_override: ?[]const u8)
     if (dir_override) |d| return try allocator.dupe(u8, trimTrailingSlashes(d));
     if (std.c.getenv("XDG_RUNTIME_DIR")) |raw| {
         const xdg = trimTrailingSlashes(std.mem.span(raw));
-        if (xdg.len > 0 and xdg[0] == '/') {
-            if (std.mem.eql(u8, xdg, "/")) {
-                return try allocator.dupe(u8, "/kiln-agent");
-            }
-            return try std.fmt.allocPrint(allocator, "{s}/kiln-agent", .{xdg});
-        }
+        if (xdg.len > 0 and xdg[0] == '/') return joinPathAlloc(allocator, xdg, "kiln-agent");
     }
-    const uid = std.c.getuid();
-    return try std.fmt.allocPrint(allocator, "/tmp/kiln-agent-{d}", .{uid});
+    return try std.fmt.allocPrint(allocator, "/tmp/kiln-agent-{d}", .{std.c.getuid()});
 }
 
 fn trimTrailingSlashes(p: []const u8) []const u8 {
@@ -919,28 +908,23 @@ fn trimTrailingSlashes(p: []const u8) []const u8 {
 }
 
 fn joinPathAlloc(allocator: std.mem.Allocator, dir_path: []const u8, name: []const u8) ![]u8 {
-    if (std.mem.eql(u8, dir_path, "/")) {
-        return try std.fmt.allocPrint(allocator, "/{s}", .{name});
-    }
+    if (std.mem.eql(u8, dir_path, "/")) return try std.fmt.allocPrint(allocator, "/{s}", .{name});
     return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
 }
 
 fn formatSocketPathAlloc(allocator: std.mem.Allocator, dir_path: []const u8, prefix: []const u8, pid: i32) ![]u8 {
-    if (std.mem.eql(u8, dir_path, "/")) {
-        return try std.fmt.allocPrint(allocator, "/{s}-{d}.sock", .{ prefix, pid });
-    }
-    return try std.fmt.allocPrint(allocator, "{s}/{s}-{d}.sock", .{ dir_path, prefix, pid });
+    const name = try std.fmt.allocPrint(allocator, "{s}-{d}.sock", .{ prefix, pid });
+    defer allocator.free(name);
+    return joinPathAlloc(allocator, dir_path, name);
 }
 
 fn needsLongPathFallback(dir_path: []const u8, safe_name: []const u8) bool {
-    const sep_len: usize = if (std.mem.eql(u8, dir_path, "/")) 0 else 1;
-    const max_len = dir_path.len + sep_len + safe_name.len + 1 + MAX_PID_DIGITS + ".sock".len;
-    return max_len > MAX_SUN_PATH;
+    const sep_len: usize = @intFromBool(!std.mem.eql(u8, dir_path, "/"));
+    return dir_path.len + sep_len + safe_name.len + 1 + MAX_PID_DIGITS + ".sock".len > MAX_SUN_PATH;
 }
 
 fn fallbackDirAlloc(allocator: std.mem.Allocator) ![]u8 {
-    const uid = std.c.getuid();
-    return try std.fmt.allocPrint(allocator, "/tmp/ka-{d}", .{uid});
+    return try std.fmt.allocPrint(allocator, "/tmp/ka-{d}", .{std.c.getuid()});
 }
 
 fn fallbackPrefix(canon_dir: []const u8, safe_name: []const u8, out: *[16]u8) []const u8 {
@@ -948,15 +932,13 @@ fn fallbackPrefix(canon_dir: []const u8, safe_name: []const u8, out: *[16]u8) []
     hasher.update(canon_dir);
     hasher.update("\x00");
     hasher.update(safe_name);
-    const h: u64 = hasher.final();
-    return std.fmt.bufPrint(out, "{x:0>16}", .{h}) catch unreachable;
+    return std.fmt.bufPrint(out, "{x:0>16}", .{hasher.final()}) catch unreachable;
 }
 
 fn canonicalizeDirAlloc(allocator: std.mem.Allocator, dir_path: []const u8) ![]u8 {
     const norm = trimTrailingSlashes(dir_path);
     const dir_z = try allocator.dupeSentinel(u8, norm, 0);
     defer allocator.free(dir_z);
-
     var resolved_buf: [4096]u8 = undefined;
     if (std.c.realpath(dir_z, &resolved_buf)) |res| {
         return try allocator.dupe(u8, trimTrailingSlashes(std.mem.span(res)));
@@ -972,6 +954,14 @@ const StatInfo = struct {
 
     fn sameInode(self: StatInfo, other: StatInfo) bool {
         return self.dev == other.dev and self.ino == other.ino;
+    }
+
+    fn isOwnedType(self: StatInfo, ftype: u32, expected_uid: std.c.uid_t) bool {
+        return (self.mode & std.c.S.IFMT) == ftype and self.uid == expected_uid;
+    }
+
+    fn isSecure(self: StatInfo, ftype: u32, expected_uid: std.c.uid_t) bool {
+        return self.isOwnedType(ftype, expected_uid) and (self.mode & 0o077) == 0;
     }
 };
 
@@ -993,61 +983,32 @@ fn statInfoFromCStat(st: std.c.Stat) StatInfo {
         @bitCast(@as(i64, st.dev))
     else
         @intCast(st.dev);
-    return .{
-        .dev = dev_u64,
-        .ino = @intCast(st.ino),
-        .uid = st.uid,
-        .mode = st.mode,
-    };
+    return .{ .dev = dev_u64, .ino = @intCast(st.ino), .uid = st.uid, .mode = st.mode };
 }
 
-fn statFd(fd: std.c.fd_t) !StatInfo {
+fn statTarget(dir_fd: std.c.fd_t, name_z: ?[*:0]const u8) error{ FileNotFound, StatFailed }!StatInfo {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
         const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .INO = true };
-        const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx);
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.StatFailed;
-        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID or !stx.mask.INO) return error.StatFailed;
-        return .{
-            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
-            .ino = stx.ino,
-            .uid = stx.uid,
-            .mode = stx.mode,
-        };
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
-        return statInfoFromCStat(st);
-    }
-}
-
-fn statAtNoFollowDetailed(dir_fd: std.c.fd_t, name_z: [*:0]const u8) error{ FileNotFound, StatFailed }!StatInfo {
-    if (builtin.os.tag == .linux) {
-        var stx: std.os.linux.Statx = undefined;
-        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .INO = true };
-        const rc = std.os.linux.statx(dir_fd, name_z, std.os.linux.AT.SYMLINK_NOFOLLOW, mask, &stx);
+        const flags: u32 = if (name_z == null) std.os.linux.AT.EMPTY_PATH else std.os.linux.AT.SYMLINK_NOFOLLOW;
+        const rc = std.os.linux.statx(dir_fd, name_z orelse "", flags, mask, &stx);
         const e = std.os.linux.errno(rc);
         if (e == .NOENT) return error.FileNotFound;
-        if (e != .SUCCESS) return error.StatFailed;
-        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID or !stx.mask.INO) return error.StatFailed;
-        return .{
-            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
-            .ino = stx.ino,
-            .uid = stx.uid,
-            .mode = stx.mode,
-        };
-    } else {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstatat(dir_fd, name_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
-            if (std.c.errno(-1) == .NOENT) return error.FileNotFound;
-            return error.StatFailed;
-        }
-        return statInfoFromCStat(st);
+        if (e != .SUCCESS or !stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID or !stx.mask.INO) return error.StatFailed;
+        return .{ .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor, .ino = stx.ino, .uid = stx.uid, .mode = stx.mode };
     }
+    var st: std.c.Stat = undefined;
+    const rc = if (name_z) |nz| std.c.fstatat(dir_fd, nz, &st, std.c.AT.SYMLINK_NOFOLLOW) else std.c.fstat(dir_fd, &st);
+    if (rc != 0) return if (std.c.errno(-1) == .NOENT) error.FileNotFound else error.StatFailed;
+    return statInfoFromCStat(st);
+}
+
+fn statFd(fd: std.c.fd_t) error{StatFailed}!StatInfo {
+    return statTarget(fd, null) catch return error.StatFailed;
 }
 
 fn statAtNoFollow(dir_fd: std.c.fd_t, name_z: [*:0]const u8) error{StatFailed}!StatInfo {
-    return statAtNoFollowDetailed(dir_fd, name_z) catch return error.StatFailed;
+    return statTarget(dir_fd, name_z) catch return error.StatFailed;
 }
 
 const DirIter = if (builtin.os.tag == .linux) struct {
@@ -1103,11 +1064,11 @@ const DirIter = if (builtin.os.tag == .linux) struct {
     }
 };
 
-const OpenVerifiedDirError = error{
-    OutOfMemory,
-    NotFound,
-    Insecure,
-};
+const OpenVerifiedDirError = error{ OutOfMemory, NotFound, Insecure };
+
+fn openDirNoFollow(dir_z: [*:0]const u8) std.c.fd_t {
+    return std.c.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+}
 
 fn openVerifiedDirDetailed(allocator: std.mem.Allocator, dir_path: []const u8) OpenVerifiedDirError!VerifiedDir {
     const norm = trimTrailingSlashes(dir_path);
@@ -1115,23 +1076,12 @@ fn openVerifiedDirDetailed(allocator: std.mem.Allocator, dir_path: []const u8) O
     const dir_z = try allocator.dupeSentinel(u8, norm, 0);
     defer allocator.free(dir_z);
 
-    const fd = std.c.open(dir_z, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    });
-    if (fd < 0) {
-        if (std.c.errno(-1) == .NOENT) return error.NotFound;
-        return error.Insecure;
-    }
+    const fd = openDirNoFollow(dir_z);
+    if (fd < 0) return if (std.c.errno(-1) == .NOENT) error.NotFound else error.Insecure;
     errdefer _ = std.c.close(fd);
 
     const st = statFd(fd) catch return error.Insecure;
-    if ((st.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.Insecure;
-    if (st.uid != std.c.getuid()) return error.Insecure;
-    if ((st.mode & 0o077) != 0) return error.Insecure;
+    if (!st.isSecure(std.c.S.IFDIR, std.c.getuid())) return error.Insecure;
     return .{ .fd = fd, .st = st };
 }
 
@@ -1140,14 +1090,8 @@ fn openVerifiedDir(allocator: std.mem.Allocator, dir_path: []const u8) ?Verified
 }
 
 fn openIterDirFd(dir_fd: std.c.fd_t) ?std.c.fd_t {
-    const fd = std.c.openat(dir_fd, ".", .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    });
-    if (fd < 0) return null;
-    return fd;
+    const fd = std.c.openat(dir_fd, ".", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NONBLOCK = true, .CLOEXEC = true });
+    return if (fd < 0) null else fd;
 }
 
 fn ensureSecureDir(allocator: std.mem.Allocator, dir_path: []const u8) !VerifiedDir {
@@ -1156,109 +1100,73 @@ fn ensureSecureDir(allocator: std.mem.Allocator, dir_path: []const u8) !Verified
     const dir_z = try allocator.dupeSentinel(u8, norm, 0);
     defer allocator.free(dir_z);
 
-    if (std.c.mkdir(dir_z, 0o700) != 0) {
-        const e = std.c.errno(-1);
-        if (e != .EXIST) return error.DirCreateFailed;
-    }
-    // Opening with O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC rejects symlinks, FIFOs, and non-directories atomically.
-    const fd = std.c.open(dir_z, .{
-        .ACCMODE = .RDONLY,
-        .DIRECTORY = true,
-        .NOFOLLOW = true,
-        .NONBLOCK = true,
-        .CLOEXEC = true,
-    });
+    if (std.c.mkdir(dir_z, 0o700) != 0 and std.c.errno(-1) != .EXIST) return error.DirCreateFailed;
+    const fd = openDirNoFollow(dir_z);
     if (fd < 0) return error.InsecureSocketDir;
     errdefer _ = std.c.close(fd);
 
     const my_uid = std.c.getuid();
     const st = statFd(fd) catch return error.DirStatFailed;
-    if ((st.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.InsecureSocketDir;
-    if (st.uid != my_uid) return error.InsecureSocketDir;
+    if (!st.isOwnedType(std.c.S.IFDIR, my_uid)) return error.InsecureSocketDir;
     if (std.c.fchmod(fd, 0o700) != 0) return error.InsecureSocketDir;
 
     // Re-stat the opened fd after fchmod to reject filesystems where fchmod succeeds as a no-op.
     const st_after = statFd(fd) catch return error.DirStatFailed;
-    if ((st_after.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.InsecureSocketDir;
-    if (st_after.uid != my_uid) return error.InsecureSocketDir;
-    if ((st_after.mode & 0o077) != 0) return error.InsecureSocketDir;
+    if (!st_after.isSecure(std.c.S.IFDIR, my_uid)) return error.InsecureSocketDir;
     return .{ .fd = fd, .st = st_after };
 }
 
 fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void {
-    if (std.mem.findScalar(u8, socket_path, 0) != null) return error.InsecureSocket;
-    if (socket_path[socket_path.len - 1] == '/') return error.InsecureSocket;
-
+    if (std.mem.findScalar(u8, socket_path, 0) != null or socket_path[socket_path.len - 1] == '/') return error.InsecureSocket;
     const parent_dir = std.fs.path.dirname(socket_path) orelse ".";
     const base_name = std.fs.path.basename(socket_path);
-    if (base_name.len == 0 or std.mem.eql(u8, base_name, ".") or std.mem.eql(u8, base_name, "..")) {
-        return error.InsecureSocket;
-    }
+    if (base_name.len == 0 or std.mem.eql(u8, base_name, ".") or std.mem.eql(u8, base_name, "..")) return error.InsecureSocket;
 
-    var parent_vdir = openVerifiedDirDetailed(allocator, parent_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotFound => return error.SocketNotFound,
-        error.Insecure => return error.InsecureSocket,
+    var parent_vdir = openVerifiedDirDetailed(allocator, parent_dir) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotFound => error.SocketNotFound,
+        error.Insecure => error.InsecureSocket,
     };
     defer parent_vdir.close();
 
     const base_z = try allocator.dupeSentinel(u8, base_name, 0);
     defer allocator.free(base_z);
-
-    const est = statAtNoFollowDetailed(parent_vdir.fd, base_z) catch |err| switch (err) {
-        error.FileNotFound => return error.SocketNotFound,
-        error.StatFailed => return error.InsecureSocket,
+    const est = statTarget(parent_vdir.fd, base_z) catch |err| return switch (err) {
+        error.FileNotFound => error.SocketNotFound,
+        error.StatFailed => error.InsecureSocket,
     };
-    if ((est.mode & std.c.S.IFMT) != std.c.S.IFSOCK) return error.InsecureSocket;
-    if (est.uid != std.c.getuid()) return error.InsecureSocket;
-    if ((est.mode & 0o077) != 0) return error.InsecureSocket;
+    if (!est.isSecure(std.c.S.IFSOCK, std.c.getuid())) return error.InsecureSocket;
 }
 
 fn peerUidMatches(fd: std.c.fd_t, expected_uid: std.c.uid_t) bool {
     if (builtin.os.tag == .linux) {
-        const Ucred = extern struct {
-            pid: std.c.pid_t,
-            uid: std.c.uid_t,
-            gid: std.c.gid_t,
-        };
+        const Ucred = extern struct { pid: std.c.pid_t, uid: std.c.uid_t, gid: std.c.gid_t };
         var cred: Ucred = undefined;
         var len: std.c.socklen_t = @sizeOf(Ucred);
-        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &len) != 0) {
-            return false;
-        }
+        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &len) != 0) return false;
         return len == @sizeOf(Ucred) and cred.uid == expected_uid;
     } else if (builtin.os.tag.isDarwin() or
-        builtin.os.tag == .freebsd or
-        builtin.os.tag == .openbsd or
-        builtin.os.tag == .netbsd or
-        builtin.os.tag == .dragonfly)
+        builtin.os.tag == .freebsd or builtin.os.tag == .openbsd or
+        builtin.os.tag == .netbsd or builtin.os.tag == .dragonfly)
     {
         const bsd = struct {
             extern "c" fn getpeereid(s: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
         };
         var euid: std.c.uid_t = 0;
         var egid: std.c.gid_t = 0;
-        if (bsd.getpeereid(fd, &euid, &egid) != 0) return false;
-        return euid == expected_uid;
-    } else {
-        // Fail closed on platforms without a verified peer-credential query.
-        return false;
+        return bsd.getpeereid(fd, &euid, &egid) == 0 and euid == expected_uid;
     }
+    return false; // Fail closed on platforms without verified peer-credential queries.
 }
 
 fn parseSocketPid(entry_name: []const u8, prefix: []const u8) ?i32 {
     if (entry_name.len <= prefix.len + 1 + ".sock".len) return null;
-    if (!std.mem.startsWith(u8, entry_name, prefix)) return null;
-    if (entry_name[prefix.len] != '-') return null;
-    if (!std.mem.endsWith(u8, entry_name, ".sock")) return null;
+    if (!std.mem.startsWith(u8, entry_name, prefix) or entry_name[prefix.len] != '-' or !std.mem.endsWith(u8, entry_name, ".sock")) return null;
     const pid_str = entry_name[prefix.len + 1 .. entry_name.len - ".sock".len];
     if (pid_str.len == 0 or pid_str[0] < '1' or pid_str[0] > '9') return null;
-    for (pid_str) |ch| {
-        if (ch < '0' or ch > '9') return null;
-    }
+    for (pid_str) |ch| if (ch < '0' or ch > '9') return null;
     const pid = std.fmt.parseInt(i32, pid_str, 10) catch return null;
-    if (pid <= 0) return null;
-    return pid;
+    return if (pid > 0) pid else null;
 }
 
 fn cleanupStaleSocketsInFd(dir_fd: std.c.fd_t, prefix: []const u8) void {
@@ -1269,23 +1177,17 @@ fn cleanupStaleSocketsInFd(dir_fd: std.c.fd_t, prefix: []const u8) void {
     const self_pid = std.c.getpid();
     const my_uid = std.c.getuid();
     while (iter.next()) |name_z| {
-        const name = std.mem.span(name_z);
-        const pid = parseSocketPid(name, prefix) orelse continue;
+        const pid = parseSocketPid(std.mem.span(name_z), prefix) orelse continue;
         if (pid == self_pid or pidIsAlive(pid)) continue;
         const est = statAtNoFollow(iter.fd, name_z) catch continue;
         const ftype = est.mode & std.c.S.IFMT;
-        if (ftype != std.c.S.IFSOCK and ftype != std.c.S.IFREG) continue;
-        if (est.uid != my_uid) continue;
-        _ = std.c.unlinkat(iter.fd, name_z, 0);
+        if ((ftype == std.c.S.IFSOCK or ftype == std.c.S.IFREG) and est.uid == my_uid) {
+            _ = std.c.unlinkat(iter.fd, name_z, 0);
+        }
     }
 }
 
-fn scanDirFdForLiveSocket(
-    allocator: std.mem.Allocator,
-    dir_fd: std.c.fd_t,
-    dir_path: []const u8,
-    prefix: []const u8,
-) !?[]u8 {
+fn scanDirFdForLiveSocket(allocator: std.mem.Allocator, dir_fd: std.c.fd_t, dir_path: []const u8, prefix: []const u8) !?[]u8 {
     const iter_fd = openIterDirFd(dir_fd) orelse return null;
     var iter = DirIter.init(iter_fd) orelse return null;
     defer iter.deinit();
@@ -1298,17 +1200,13 @@ fn scanDirFdForLiveSocket(
     while (iter.next()) |name_z| {
         const name = std.mem.span(name_z);
         const pid = parseSocketPid(name, prefix) orelse continue;
-        if (!pidIsAlive(pid)) continue;
+        if (pid < best_pid or !pidIsAlive(pid)) continue;
         const est = statAtNoFollow(iter.fd, name_z) catch continue;
-        if ((est.mode & std.c.S.IFMT) != std.c.S.IFSOCK) continue;
-        if (est.uid != my_uid) continue;
-        if ((est.mode & 0o077) != 0) continue;
-        if (pid >= best_pid) {
-            const candidate = try joinPathAlloc(allocator, dir_path, name);
-            if (best_name) |old| allocator.free(old);
-            best_name = candidate;
-            best_pid = pid;
-        }
+        if (!est.isSecure(std.c.S.IFSOCK, my_uid)) continue;
+        const candidate = try joinPathAlloc(allocator, dir_path, name);
+        if (best_name) |old| allocator.free(old);
+        best_name = candidate;
+        best_pid = pid;
     }
     return best_name;
 }
@@ -1317,17 +1215,14 @@ fn sanitizeAppName(raw: []const u8, out: *[32]u8) []const u8 {
     var n: usize = 0;
     for (raw) |ch| {
         if (n >= out.len) break;
-        const ok = (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or
-            (ch >= '0' and ch <= '9') or ch == '-' or ch == '_' or ch == '.';
-        if (ok) {
+        if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.') {
             out[n] = ch;
             n += 1;
         }
     }
     if (n == 0) {
-        const fallback = "kiln";
-        @memcpy(out[0..fallback.len], fallback);
-        return out[0..fallback.len];
+        @memcpy(out[0..4], "kiln");
+        return out[0..4];
     }
     return out[0..n];
 }
@@ -1335,48 +1230,38 @@ fn sanitizeAppName(raw: []const u8, out: *[32]u8) []const u8 {
 fn pidIsAlive(pid: i32) bool {
     if (pid <= 0) return false;
     const rc = std.c.kill(pid, @fromBackingInt(0));
-    if (rc == 0) return true;
-    return std.c.errno(rc) != .SRCH;
+    return rc == 0 or std.c.errno(rc) != .SRCH;
 }
 
 fn consumePrefix(list: *std.ArrayList(u8), count: usize) void {
     const rem_len = list.items.len - count;
-    if (rem_len > 0) {
-        std.mem.copyForwards(u8, list.items[0..rem_len], list.items[count..]);
-    }
+    if (rem_len > 0) std.mem.copyForwards(u8, list.items[0..rem_len], list.items[count..]);
     list.items.len = rem_len;
 }
 
 fn createNonBlockUnixSocket() !std.c.fd_t {
     if (builtin.os.tag == .linux) {
-        const flags: u32 = std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC;
-        const fd = std.c.socket(std.posix.AF.UNIX, flags, 0);
-        if (fd < 0) return error.SocketCreateFailed;
-        return fd;
-    } else {
-        const fd = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
-        if (fd < 0) return error.SocketCreateFailed;
-        errdefer _ = std.c.close(fd);
-        try setNonBlockAndCloexec(fd);
-        return fd;
+        const fd = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC, 0);
+        return if (fd < 0) error.SocketCreateFailed else fd;
     }
+    const fd = std.c.socket(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0);
+    if (fd < 0) return error.SocketCreateFailed;
+    errdefer _ = std.c.close(fd);
+    try setNonBlockAndCloexec(fd);
+    return fd;
 }
 
 fn acceptNonBlockClient(listen_fd: std.c.fd_t) ?std.c.fd_t {
-    if (builtin.os.tag == .linux) {
-        while (true) {
+    while (true) {
+        if (builtin.os.tag == .linux) {
             const rc = std.os.linux.accept4(listen_fd, null, null, std.posix.SOCK.NONBLOCK | std.posix.SOCK.CLOEXEC);
             const e = std.os.linux.errno(rc);
             if (e == .SUCCESS) return @intCast(rc);
-            if (e == .INTR) continue;
-            return null;
-        }
-    } else {
-        while (true) {
+            if (e != .INTR) return null;
+        } else {
             const cfd = std.c.accept(listen_fd, null, null);
             if (cfd >= 0) return cfd;
-            if (std.c.errno(cfd) == .INTR) continue;
-            return null;
+            if (std.c.errno(cfd) != .INTR) return null;
         }
     }
 }
@@ -1397,9 +1282,7 @@ fn configureNoSigpipe(fd: std.c.fd_t) void {
 }
 
 fn configureAcceptedSocket(fd: std.c.fd_t, write_capacity: usize) !void {
-    if (builtin.os.tag != .linux) {
-        try setNonBlockAndCloexec(fd);
-    }
+    if (builtin.os.tag != .linux) try setNonBlockAndCloexec(fd);
     // Let a responsive reader take a full budget without a frame boundary on small-buffer
     // AF_UNIX implementations. The request is best effort. The queue handles backpressure.
     const desired: c_int = @intCast(@min(write_capacity, 512 * 1024));
@@ -1426,16 +1309,14 @@ fn monotonicNs() u64 {
 
 fn deadlineFromTimeoutMs(start_ns: u64, timeout_ms: i32) u64 {
     if (timeout_ms <= 0) return start_ns;
-    const delta_ns: u64 = @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
-    return start_ns +| delta_ns;
+    return start_ns +| (@as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms);
 }
 
 fn remainingMs(deadline_ns: ?u64) i32 {
     const dl = deadline_ns orelse return -1;
     const now = monotonicNs();
     if (now >= dl) return 0;
-    const diff_ns = dl - now;
-    const ms = (diff_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+    const ms = (dl - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
     return @intCast(@min(ms, @as(u64, std.math.maxInt(i32))));
 }
 
@@ -1446,32 +1327,15 @@ fn writeAllDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) bool {
 
 fn writeDeadline(fd: std.c.fd_t, data: []const u8, deadline_ns: ?u64) error{ WriteFailed, WriteTimeout }!void {
     var off: usize = 0;
-    while (off < data.len) {
-        const rc = sendNoSigpipe(fd, data[off..]);
-        if (rc > 0) {
-            off += @intCast(rc);
-            continue;
-        }
-        if (rc == 0) return error.WriteFailed;
-        const e = std.c.errno(rc);
-        if (e == .INTR) continue;
-        if (e == .AGAIN) {
-            const rem_ms = remainingMs(deadline_ns);
-            if (rem_ms == 0) return error.WriteTimeout;
-            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
-            const prc = std.c.poll(&pfd, 1, rem_ms);
-            if (prc == 0) return error.WriteTimeout;
-            if (prc < 0) {
-                if (std.c.errno(prc) == .INTR) continue;
-                return error.WriteFailed;
-            }
-            if ((pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) != 0) {
-                return error.WriteFailed;
-            }
-            continue;
-        }
-        return error.WriteFailed;
-    }
+    while (off < data.len) switch (trySendOnce(fd, data[off..])) {
+        .sent => |n| off += n,
+        .closed => return error.WriteFailed,
+        .would_block => switch (pollSingleFd(fd, std.posix.POLL.OUT, deadline_ns)) {
+            .timeout => return error.WriteTimeout,
+            .failed => return error.WriteFailed,
+            .ready => {},
+        },
+    };
 }
 
 test "LiveSocketServer round-trips CpuDriver snapshot/act, discovers live socket, and cleans stale sockets" {
@@ -1573,7 +1437,7 @@ fn connectTestUnixSocket(socket_path: []const u8) !std.c.fd_t {
     errdefer _ = std.c.close(fd);
     configureNoSigpipe(fd);
 
-    const addr = try unixAddress(socket_path);
+    const addr = makeUnixAddr(socket_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) {
@@ -1589,7 +1453,7 @@ fn bindAndCloseStaleSocket(sock_path: []const u8) !void {
     const fd = try createNonBlockUnixSocket();
     defer _ = std.c.close(fd);
 
-    const addr = try unixAddress(sock_path);
+    const addr = makeUnixAddr(sock_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;

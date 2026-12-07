@@ -123,11 +123,7 @@ pub const Scanner = struct {
         return token;
     }
 
-    pub fn nextAllocMax(self: *Scanner, arena: Allocator, _: std.json.AllocWhen, max_len: usize) AllocError!Token {
-        self.skipWhitespace();
-        var b = self.peek();
-        if (self.state == .end) return if (self.pos == self.bytes.len) .end_of_document else error.SyntaxError;
-        if (self.pos == self.bytes.len) return error.UnexpectedEndOfInput;
+    fn advanceDelimiter(self: *Scanner, b: u8) AllocError!?Token {
         switch (self.state) {
             .object_tail, .array_tail => {
                 const object = self.state == .object_tail;
@@ -140,17 +136,25 @@ pub const Scanner = struct {
                 self.state = if (object) .key else .value;
                 self.pos += 1;
                 self.skipWhitespace();
-                b = self.peek();
             },
             .colon => {
                 if (b != ':') return error.SyntaxError;
                 self.pos += 1;
                 self.skipWhitespace();
-                b = self.peek();
             },
             else => {},
         }
+        return null;
+    }
+
+    pub fn nextAllocMax(self: *Scanner, arena: Allocator, _: std.json.AllocWhen, max_len: usize) AllocError!Token {
+        self.skipWhitespace();
+        if (self.state == .end) return if (self.pos == self.bytes.len) .end_of_document else error.SyntaxError;
         if (self.pos == self.bytes.len) return error.UnexpectedEndOfInput;
+        if (try self.advanceDelimiter(self.peek())) |tok| return tok;
+        if (self.pos == self.bytes.len) return error.UnexpectedEndOfInput;
+
+        const b = self.peek();
         switch (self.state) {
             .key_or_end, .key => {
                 if (b == '}' and self.state == .key_or_end) {
@@ -175,6 +179,10 @@ pub const Scanner = struct {
             .value, .value_or_end => .array_tail,
             else => unreachable,
         };
+        return self.scanValue(arena, b, max_len);
+    }
+
+    fn scanValue(self: *Scanner, arena: Allocator, b: u8, max_len: usize) AllocError!Token {
         return switch (b) {
             '"' => self.string(arena, max_len),
             '-', '0'...'9' => self.number(max_len),

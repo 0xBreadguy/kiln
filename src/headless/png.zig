@@ -381,6 +381,8 @@ fn ensureScratch(alloc: std.mem.Allocator, buf: *[]u8, need: usize) ![]u8 {
     return buf.*;
 }
 
+// Host PNG encoder worker scratch (not linked into Android API < 29 shared libraries; see README).
+// kiln-lint: allow(no-threadlocal)
 threadlocal var tl_filt: []u8 = &.{};
 
 fn ensureTlFilt(job: *EncodeJob) bool {
@@ -435,15 +437,10 @@ inline fn visitRle(filt: []const u8, n: usize, visitor: anytype) void {
     }
 }
 
-fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first: bool, is_last: bool) void {
+inline fn filterChunkRows(job: *const EncodeJob, y_start: usize, rows: usize, filt: []u8, tmp: []u8) void {
     const rgba = job.rgba;
     const row_bytes = job.row_bytes;
     const frl = row_bytes + 1;
-    const rows = y_end - y_start;
-    const n = rows * frl;
-    const filt = tl_filt[0 .. n + 32];
-    const tmp = tl_filt[n + 32 ..][0 .. row_bytes + 32];
-
     for (0..rows) |r| {
         const y = y_start + r;
         const sy = if (job.bottom_up) job.height - 1 - y else y;
@@ -461,37 +458,15 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
             }
         }
     }
-    @memset(filt[n..], 0xA5);
+}
 
-    const ch = &job.chunks[c];
-    ch.ulen = n;
-    ch.adler = adler32Fast(1, filt[0..n]);
-
-    var lit_counts: [286]u32 = @splat(0);
-    const Counter = struct {
-        c: *[286]u32,
-        inline fn lit(s: @This(), b: u8, rep: usize) void {
-            s.c[b] += @intCast(rep);
-        }
-        inline fn match(s: @This(), len: usize, rep: usize) void {
-            s.c[257 + @as(usize, LEN_SYM[len])] += @intCast(rep);
-        }
-    };
-    visitRle(filt, n, Counter{ .c = &lit_counts });
-    lit_counts[256] = 1;
-    var lens: [286]u8 = undefined;
-    buildLengths(&lit_counts, &lens, 15);
-    var codes: [286]u16 = undefined;
-    canonical(&lens, &codes);
-
-    const out = job.out[c * job.stride ..][0..job.stride];
+inline fn emitDeflateChunk(out: []u8, filt: []const u8, n: usize, lens: *const [286]u8, codes: *const [286]u16, is_first: bool, is_last: bool) usize {
     var start: usize = 0;
     if (is_first) {
         out[0] = 0x78;
         out[1] = 0x01;
         start = 2;
     }
-
     var bw = BitWriter{ .buf = out.ptr + start };
     bw.put(@intFromBool(is_last), 1);
     bw.put(2, 2); // dynamic Huffman block
@@ -532,7 +507,6 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
     visitRle(filt, n, &emit);
     bw.put(codes[256], @intCast(lens[256]));
     if (!is_last) {
-        // Sync flush: empty stored block for byte-aligned chunk concatenation
         bw.put(0, 3);
         bw.alignByte();
         std.mem.writeInt(u32, bw.buf[bw.pos..][0..4], 0xFFFF0000, .little);
@@ -540,10 +514,42 @@ fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first
     } else {
         bw.alignByte();
     }
-    ch.len = start + bw.pos;
-    if (!is_last) {
-        ch.crc = crc32Slice8(crc32Slice8(0, "IDAT"), out[0..ch.len]);
-    }
+    return start + bw.pos;
+}
+
+fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first: bool, is_last: bool) void {
+    const rows = y_end - y_start;
+    const n = rows * (job.row_bytes + 1);
+    const filt = tl_filt[0 .. n + 32];
+    const tmp = tl_filt[n + 32 ..][0 .. job.row_bytes + 32];
+
+    filterChunkRows(job, y_start, rows, filt, tmp);
+    @memset(filt[n..], 0xA5);
+
+    const ch = &job.chunks[c];
+    ch.ulen = n;
+    ch.adler = adler32Fast(1, filt[0..n]);
+
+    var lit_counts: [286]u32 = @splat(0);
+    const Counter = struct {
+        c: *[286]u32,
+        inline fn lit(s: @This(), b: u8, rep: usize) void {
+            s.c[b] += @intCast(rep);
+        }
+        inline fn match(s: @This(), len: usize, rep: usize) void {
+            s.c[257 + @as(usize, LEN_SYM[len])] += @intCast(rep);
+        }
+    };
+    visitRle(filt, n, Counter{ .c = &lit_counts });
+    lit_counts[256] = 1;
+    var lens: [286]u8 = undefined;
+    buildLengths(&lit_counts, &lens, 15);
+    var codes: [286]u16 = undefined;
+    canonical(&lens, &codes);
+
+    const out = job.out[c * job.stride ..][0..job.stride];
+    ch.len = emitDeflateChunk(out, filt, n, &lens, &codes, is_first, is_last);
+    if (!is_last) ch.crc = crc32Slice8(crc32Slice8(0, "IDAT"), out[0..ch.len]);
 }
 
 fn appendPngChunk(out: *std.ArrayList(u8), chunk_type: *const [4]u8, payload: []const u8, precomputed_crc: ?u32) void {
@@ -955,30 +961,36 @@ fn verifyTestPngChunksAndPixels(
     expected_top_down_rgba: []const u8,
     expected_srgb: ?SrgbIntent,
 ) !void {
-    try std.testing.expect(png_bytes.len >= 8);
-    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", png_bytes[0..8]);
-
     var idat: std.ArrayList(u8) = .empty;
     defer idat.deinit(allocator);
+    try verifyTestPngChunks(allocator, png_bytes, width, height, expected_srgb, &idat);
+    try verifyTestPngPixels(allocator, idat.items, width, height, expected_top_down_rgba);
+}
 
+fn verifyTestPngChunks(
+    allocator: std.mem.Allocator,
+    png_bytes: []const u8,
+    width: usize,
+    height: usize,
+    expected_srgb: ?SrgbIntent,
+    idat: *std.ArrayList(u8),
+) !void {
+    try std.testing.expect(png_bytes.len >= 8);
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", png_bytes[0..8]);
     var pos: usize = 8;
     var chunk_idx: usize = 0;
     var saw_srgb = false;
     var saw_idat = false;
     var saw_iend = false;
-
     while (pos < png_bytes.len) : (chunk_idx += 1) {
-        try std.testing.expect(!saw_iend);
-        try std.testing.expect(pos + 12 <= png_bytes.len);
+        try std.testing.expect(!saw_iend and pos + 12 <= png_bytes.len);
         const clen = std.mem.readInt(u32, png_bytes[pos..][0..4], .big);
         const ctype = png_bytes[pos + 4 ..][0..4];
         try std.testing.expect(pos + 12 + clen <= png_bytes.len);
         const payload = png_bytes[pos + 8 ..][0..clen];
         const crc_stored = std.mem.readInt(u32, png_bytes[pos + 8 + clen ..][0..4], .big);
-        const crc_std = std.hash.Crc32.hash(png_bytes[pos + 4 .. pos + 8 + clen]);
-        try std.testing.expectEqual(crc_std, crc_stored);
+        try std.testing.expectEqual(std.hash.Crc32.hash(png_bytes[pos + 4 .. pos + 8 + clen]), crc_stored);
         try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), crc_stored);
-
         if (chunk_idx == 0) {
             try std.testing.expectEqualStrings("IHDR", ctype);
             try std.testing.expectEqual(@as(u32, 13), clen);
@@ -987,40 +999,26 @@ fn verifyTestPngChunksAndPixels(
             try std.testing.expectEqualSlices(u8, &.{ 8, 6, 0, 0, 0 }, payload[8..13]);
         } else if (std.mem.eql(u8, ctype, "sRGB")) {
             const want_intent = expected_srgb orelse return error.UnexpectedSrgbChunk;
-            try std.testing.expectEqual(@as(usize, 1), chunk_idx);
-            try std.testing.expect(!saw_idat);
-            try std.testing.expect(!saw_srgb);
-            try std.testing.expectEqual(@as(u32, 1), clen);
+            try std.testing.expect(chunk_idx == 1 and !saw_idat and !saw_srgb and clen == 1);
             try std.testing.expectEqual(@backingInt(want_intent), payload[0]);
-            if (want_intent == .perceptual) {
-                try std.testing.expectEqual(@as(u32, 0xAECE1CE9), crc_stored);
-                try std.testing.expectEqualStrings("\x00\x00\x00\x01sRGB\x00\xae\xce\x1c\xe9", png_bytes[pos..][0..13]);
-            }
+            if (want_intent == .perceptual) try std.testing.expectEqualStrings("\x00\x00\x00\x01sRGB\x00\xae\xce\x1c\xe9", png_bytes[pos..][0..13]);
             saw_srgb = true;
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            if (expected_srgb != null) {
-                try std.testing.expect(saw_srgb);
-            } else if (!saw_idat) {
-                try std.testing.expectEqual(@as(usize, 1), chunk_idx);
-            }
+            try std.testing.expect(if (expected_srgb != null) saw_srgb else (saw_idat or chunk_idx == 1));
             saw_idat = true;
             try idat.appendSlice(allocator, payload);
         } else if (std.mem.eql(u8, ctype, "IEND")) {
-            try std.testing.expectEqual(@as(u32, 0), clen);
-            try std.testing.expect(saw_idat);
+            try std.testing.expect(clen == 0 and saw_idat);
             saw_iend = true;
-        } else {
-            return error.UnexpectedPngChunk;
-        }
+        } else return error.UnexpectedPngChunk;
         pos += 12 + clen;
     }
-    try std.testing.expectEqual(png_bytes.len, pos);
-    try std.testing.expectEqual(expected_srgb != null, saw_srgb);
-    try std.testing.expect(saw_idat);
-    try std.testing.expect(saw_iend);
+    try std.testing.expect(pos == png_bytes.len and saw_srgb == (expected_srgb != null) and saw_idat and saw_iend);
+}
 
+fn verifyTestPngPixels(allocator: std.mem.Allocator, idat: []const u8, width: usize, height: usize, expected_top_down_rgba: []const u8) !void {
     const row_bytes = width * 4;
-    var in_r: std.Io.Reader = .fixed(idat.items);
+    var in_r: std.Io.Reader = .fixed(idat);
     var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
     var inflated: std.Io.Writer.Allocating = .init(allocator);
     defer inflated.deinit();
@@ -1036,13 +1034,11 @@ fn verifyTestPngChunksAndPixels(
 
     for (0..height) |y| {
         const src = raw_filtered[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
-        const filter = src[0];
         const filt = src[1..];
-        switch (filter) {
+        switch (src[0]) {
             0 => @memcpy(cur, filt),
             1 => for (0..row_bytes) |i| {
-                const left: u8 = if (i >= 4) cur[i - 4] else 0;
-                cur[i] = filt[i] +% left;
+                cur[i] = filt[i] +% if (i >= 4) cur[i - 4] else 0;
             },
             2 => for (0..row_bytes) |i| {
                 cur[i] = filt[i] +% prev[i];

@@ -17,6 +17,9 @@ Run the checks relevant to your change before finishing (all require Zig `0.17.1
 # Formatting check
 zig fmt --check build.zig build.zig.zon src tools examples
 
+# Zero-dependency Zig AST static analyzer (TigerStyle / AI guardrails on src/)
+zig build lint -- --stats
+
 # Pure-CPU native + libc-free kiln-core + KLA1 baked-atlas tests
 zig build test
 zig build -Doptimize=ReleaseFast test
@@ -72,6 +75,10 @@ Do not break these without an explicit requirement and updated tests:
    - Keep core Kiln a deterministic GPU UI micro-engine, never a styled widget kit, CSS/DOM engine, retained OOP/reactive widget framework, or runtime complex-script text shaper.
    - Apps own domain state and focus ownership; core Kiln provides geometry-backed semantic observation and hit-testing (`src/layout/semantics.zig`).
    - Keep desktop-OS/socket/IPC code out of `kiln-core` and Android-reachable paths so unused layers cost zero bytes and zero syscalls.
+7. **Enforced AST static analysis (`tools/lint.zig`, `zig build lint`):**
+   - Every production function in `src/` must stay within `<= 75` lines, `<= 15` branches (`if`/`switch`/`catch`/`orelse`), and `<= 4` control-flow nesting levels.
+   - Non-`extern`, non-`packed` unions must be discriminated unions (`union(enum)` / `union(Tag)`), never bare `union`.
+   - `std.debug.print` in `src/`, Zig `threadlocal` outside explicitly annotated host-only pool/PNG scratch, and `glGetError()` in hot `renderer.zig`/`textures.zig` paths are rejected unless explicitly annotated with `// kiln-lint: allow(<rule>)`.
 
 ## Documentation & repository hygiene
 

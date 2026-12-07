@@ -51,7 +51,51 @@ pub const Modifiers = packed struct(u8) {
     pub fn eql(a: Modifiers, b: Modifiers) bool {
         return a.shift == b.shift and a.ctrl == b.ctrl and a.alt == b.alt and a.super == b.super;
     }
+
+    pub fn merge(a: Modifiers, b: Modifiers) Modifiers {
+        return .{
+            .shift = a.shift or b.shift,
+            .ctrl = a.ctrl or b.ctrl,
+            .alt = a.alt or b.alt,
+            .super = a.super or b.super,
+        };
+    }
+
+    const ModTag = enum { ctrl, shift, alt, super };
+    const MOD_NAMES = std.StaticStringMap(ModTag).initComptime(.{
+        .{ "ctrl", .ctrl },
+        .{ "control", .ctrl },
+        .{ "shift", .shift },
+        .{ "alt", .alt },
+        .{ "option", .alt },
+        .{ "opt", .alt },
+        .{ "super", .super },
+        .{ "cmd", .super },
+        .{ "command", .super },
+        .{ "meta", .super },
+        .{ "gui", .super },
+    });
+
+    /// Parses a case-insensitive modifier token (`ctrl`, `shift`, `alt`/`option`, `super`/`cmd`/`meta`).
+    pub fn applyName(self: *Modifiers, tok: []const u8) bool {
+        var lower_buf: [16]u8 = undefined;
+        const lower = asciiLowerBuf(tok, &lower_buf) orelse return false;
+        const tag = MOD_NAMES.get(lower) orelse return false;
+        switch (tag) {
+            .ctrl => self.ctrl = true,
+            .shift => self.shift = true,
+            .alt => self.alt = true,
+            .super => self.super = true,
+        }
+        return true;
+    }
 };
+
+fn asciiLowerBuf(s: []const u8, buf: []u8) ?[]const u8 {
+    if (s.len > buf.len) return null;
+    for (s, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+    return buf[0..s.len];
+}
 
 pub const MouseButton = enum(u8) {
     left = 0,
@@ -144,69 +188,102 @@ pub const Key = enum(u16) {
     media_prev_track,
     browser_back,
 
+    const NAMED_KEYS = std.StaticStringMap(Key).initComptime(.{
+        .{ "escape", .escape },
+        .{ "esc", .escape },
+        .{ "enter", .enter },
+        .{ "return", .enter },
+        .{ "space", .space },
+        .{ "tab", .tab },
+        .{ "backspace", .backspace },
+        .{ "delete", .delete },
+        .{ "del", .delete },
+        .{ "left", .left },
+        .{ "arrowleft", .left },
+        .{ "right", .right },
+        .{ "arrowright", .right },
+        .{ "up", .up },
+        .{ "arrowup", .up },
+        .{ "down", .down },
+        .{ "arrowdown", .down },
+        .{ "home", .home },
+        .{ "end", .end },
+        .{ "page_up", .page_up },
+        .{ "pageup", .page_up },
+        .{ "pgup", .page_up },
+        .{ "page_down", .page_down },
+        .{ "pagedown", .page_down },
+        .{ "pgdn", .page_down },
+        .{ "minus", .minus },
+        .{ "dash", .minus },
+        .{ "equals", .equals },
+        .{ "equal", .equals },
+        .{ "plus", .equals },
+        .{ "left_bracket", .left_bracket },
+        .{ "bracketleft", .left_bracket },
+        .{ "right_bracket", .right_bracket },
+        .{ "bracketright", .right_bracket },
+        .{ "backslash", .backslash },
+        .{ "semicolon", .semicolon },
+        .{ "apostrophe", .apostrophe },
+        .{ "quote", .apostrophe },
+        .{ "grave", .grave },
+        .{ "backtick", .grave },
+        .{ "comma", .comma },
+        .{ "period", .period },
+        .{ "dot", .period },
+        .{ "slash", .slash },
+        .{ "media_play", .media_play },
+        .{ "media_pause", .media_pause },
+        .{ "media_play_pause", .media_play_pause },
+        .{ "play_pause", .media_play_pause },
+        .{ "mediaplaypause", .media_play_pause },
+        .{ "media_stop", .media_stop },
+        .{ "media_rewind", .media_rewind },
+        .{ "rewind", .media_rewind },
+        .{ "media_fast_forward", .media_fast_forward },
+        .{ "fast_forward", .media_fast_forward },
+        .{ "media_ff", .media_fast_forward },
+        .{ "media_next_track", .media_next_track },
+        .{ "media_next", .media_next_track },
+        .{ "media_prev_track", .media_prev_track },
+        .{ "media_previous_track", .media_prev_track },
+        .{ "media_prev", .media_prev_track },
+        .{ "browser_back", .browser_back },
+        .{ "back", .browser_back },
+    });
+
     pub fn fromName(raw: []const u8) Key {
         const name = std.mem.trim(u8, raw, " \t");
         if (name.len == 0) return if (std.mem.eql(u8, raw, " ")) .space else .unknown;
-        if (std.ascii.eqlIgnoreCase(name, "escape") or std.ascii.eqlIgnoreCase(name, "esc")) return .escape;
-        if (std.ascii.eqlIgnoreCase(name, "enter") or std.ascii.eqlIgnoreCase(name, "return")) return .enter;
-        if (std.ascii.eqlIgnoreCase(name, "space")) return .space;
-        if (std.ascii.eqlIgnoreCase(name, "tab")) return .tab;
-        if (std.ascii.eqlIgnoreCase(name, "backspace")) return .backspace;
-        if (std.ascii.eqlIgnoreCase(name, "delete") or std.ascii.eqlIgnoreCase(name, "del")) return .delete;
-        if (std.ascii.eqlIgnoreCase(name, "left") or std.ascii.eqlIgnoreCase(name, "arrowleft")) return .left;
-        if (std.ascii.eqlIgnoreCase(name, "right") or std.ascii.eqlIgnoreCase(name, "arrowright")) return .right;
-        if (std.ascii.eqlIgnoreCase(name, "up") or std.ascii.eqlIgnoreCase(name, "arrowup")) return .up;
-        if (std.ascii.eqlIgnoreCase(name, "down") or std.ascii.eqlIgnoreCase(name, "arrowdown")) return .down;
-        if (std.ascii.eqlIgnoreCase(name, "home")) return .home;
-        if (std.ascii.eqlIgnoreCase(name, "end")) return .end;
-        if (std.ascii.eqlIgnoreCase(name, "page_up") or std.ascii.eqlIgnoreCase(name, "pageup") or std.ascii.eqlIgnoreCase(name, "pgup")) return .page_up;
-        if (std.ascii.eqlIgnoreCase(name, "page_down") or std.ascii.eqlIgnoreCase(name, "pagedown") or std.ascii.eqlIgnoreCase(name, "pgdn")) return .page_down;
-        if (std.ascii.eqlIgnoreCase(name, "minus") or std.ascii.eqlIgnoreCase(name, "dash")) return .minus;
-        if (std.ascii.eqlIgnoreCase(name, "equals") or std.ascii.eqlIgnoreCase(name, "equal") or std.ascii.eqlIgnoreCase(name, "plus")) return .equals;
-        if (std.ascii.eqlIgnoreCase(name, "left_bracket") or std.ascii.eqlIgnoreCase(name, "bracketleft")) return .left_bracket;
-        if (std.ascii.eqlIgnoreCase(name, "right_bracket") or std.ascii.eqlIgnoreCase(name, "bracketright")) return .right_bracket;
-        if (std.ascii.eqlIgnoreCase(name, "backslash")) return .backslash;
-        if (std.ascii.eqlIgnoreCase(name, "semicolon")) return .semicolon;
-        if (std.ascii.eqlIgnoreCase(name, "apostrophe") or std.ascii.eqlIgnoreCase(name, "quote")) return .apostrophe;
-        if (std.ascii.eqlIgnoreCase(name, "grave") or std.ascii.eqlIgnoreCase(name, "backtick")) return .grave;
-        if (std.ascii.eqlIgnoreCase(name, "comma")) return .comma;
-        if (std.ascii.eqlIgnoreCase(name, "period") or std.ascii.eqlIgnoreCase(name, "dot")) return .period;
-        if (std.ascii.eqlIgnoreCase(name, "slash")) return .slash;
-        if (std.ascii.eqlIgnoreCase(name, "media_play")) return .media_play;
-        if (std.ascii.eqlIgnoreCase(name, "media_pause")) return .media_pause;
-        if (std.ascii.eqlIgnoreCase(name, "media_play_pause") or std.ascii.eqlIgnoreCase(name, "play_pause") or std.ascii.eqlIgnoreCase(name, "mediaplaypause")) return .media_play_pause;
-        if (std.ascii.eqlIgnoreCase(name, "media_stop")) return .media_stop;
-        if (std.ascii.eqlIgnoreCase(name, "media_rewind") or std.ascii.eqlIgnoreCase(name, "rewind")) return .media_rewind;
-        if (std.ascii.eqlIgnoreCase(name, "media_fast_forward") or std.ascii.eqlIgnoreCase(name, "fast_forward") or std.ascii.eqlIgnoreCase(name, "media_ff")) return .media_fast_forward;
-        if (std.ascii.eqlIgnoreCase(name, "media_next_track") or std.ascii.eqlIgnoreCase(name, "media_next")) return .media_next_track;
-        if (std.ascii.eqlIgnoreCase(name, "media_prev_track") or std.ascii.eqlIgnoreCase(name, "media_previous_track") or std.ascii.eqlIgnoreCase(name, "media_prev")) return .media_prev_track;
-        if (std.ascii.eqlIgnoreCase(name, "browser_back") or std.ascii.eqlIgnoreCase(name, "back")) return .browser_back;
-
-        if ((name[0] == 'f' or name[0] == 'F') and name.len >= 2 and name.len <= 3) {
-            const num = std.fmt.parseUnsigned(u8, name[1..], 10) catch 0;
+        var lower_buf: [24]u8 = undefined;
+        const lower = asciiLowerBuf(name, &lower_buf) orelse return .unknown;
+        if (NAMED_KEYS.get(lower)) |k| return k;
+        if (lower.len == 1) return fromSingleAscii(lower[0]);
+        if (lower[0] == 'f' and lower.len <= 3) {
+            const num = std.fmt.parseUnsigned(u8, lower[1..], 10) catch 0;
             if (num >= 1 and num <= 12) return @fromBackingInt(@backingInt(Key.f1) + (num - 1));
         }
-
-        if (name.len == 1) {
-            const ch = std.ascii.toLower(name[0]);
-            if (ch >= 'a' and ch <= 'z') return @fromBackingInt(@backingInt(Key.a) + (ch - 'a'));
-            if (ch >= '0' and ch <= '9') return @fromBackingInt(@backingInt(Key.num0) + (ch - '0'));
-            return switch (name[0]) {
-                '-' => .minus,
-                '=', '+' => .equals,
-                '[' => .left_bracket,
-                ']' => .right_bracket,
-                '\\' => .backslash,
-                ';' => .semicolon,
-                '\'' => .apostrophe,
-                '`' => .grave,
-                ',' => .comma,
-                '.' => .period,
-                '/' => .slash,
-                else => .unknown,
-            };
-        }
         return .unknown;
+    }
+
+    fn fromSingleAscii(ch: u8) Key {
+        return switch (ch) {
+            'a'...'z' => @fromBackingInt(@backingInt(Key.a) + (ch - 'a')),
+            '0'...'9' => @fromBackingInt(@backingInt(Key.num0) + (ch - '0')),
+            '-' => .minus,
+            '=', '+' => .equals,
+            '[' => .left_bracket,
+            ']' => .right_bracket,
+            '\\' => .backslash,
+            ';' => .semicolon,
+            '\'' => .apostrophe,
+            '`' => .grave,
+            ',' => .comma,
+            '.' => .period,
+            '/' => .slash,
+            else => .unknown,
+        };
     }
 };
 
@@ -228,39 +305,17 @@ pub const KeyShortcut = struct {
             const tail = rest[plus_idx + 1 ..];
             if (tail.len == 0) {
                 // Trailing `+` means the literal `+` key (e.g. `"ctrl++"`).
-                if (applyModifier(&out.mods, tok)) {
+                if (out.mods.applyName(tok)) {
                     out.key = .equals;
                     return out;
                 }
                 break;
             }
-            if (!applyModifier(&out.mods, tok)) {
-                return .{ .key = Key.fromName(trimmed) };
-            }
+            if (!out.mods.applyName(tok)) return .{ .key = Key.fromName(trimmed) };
             rest = tail;
         }
         out.key = Key.fromName(rest);
         return out;
-    }
-
-    fn applyModifier(mods: *Modifiers, tok: []const u8) bool {
-        if (std.ascii.eqlIgnoreCase(tok, "ctrl") or std.ascii.eqlIgnoreCase(tok, "control")) {
-            mods.ctrl = true;
-            return true;
-        }
-        if (std.ascii.eqlIgnoreCase(tok, "shift")) {
-            mods.shift = true;
-            return true;
-        }
-        if (std.ascii.eqlIgnoreCase(tok, "alt") or std.ascii.eqlIgnoreCase(tok, "option") or std.ascii.eqlIgnoreCase(tok, "opt")) {
-            mods.alt = true;
-            return true;
-        }
-        if (std.ascii.eqlIgnoreCase(tok, "super") or std.ascii.eqlIgnoreCase(tok, "cmd") or std.ascii.eqlIgnoreCase(tok, "command") or std.ascii.eqlIgnoreCase(tok, "meta") or std.ascii.eqlIgnoreCase(tok, "gui")) {
-            mods.super = true;
-            return true;
-        }
-        return false;
     }
 };
 

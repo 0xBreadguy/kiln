@@ -413,8 +413,13 @@ pub const Renderer = struct {
     /// Active viewport pointer-capture state for `routeViewportInputChecked()` so drags started
     /// inside a `GpuViewport` keep delivering clamped moves and the matching `pointer_up` even
     /// after the pointer leaves the viewport or its scissor clip.
-    captured_viewport_id: ?u32 = null,
-    captured_buttons: std.StaticBitSet(256) = .empty,
+    viewport_capture: ViewportCapture = .idle,
+
+    const ButtonSet = std.StaticBitSet(256);
+    const ViewportCapture = union(enum) {
+        idle,
+        active: struct { id: u32, buttons: ButtonSet },
+    };
 
     pub fn init(allocator: std.mem.Allocator, cfg: RendererConfig, atlas_blob: ?[]const u8) !*Renderer {
         const caps = gl_mod.GlCaps.probe();
@@ -576,8 +581,20 @@ pub const Renderer = struct {
 
     /// Clears any active viewport drag capture held by `routeViewportInputChecked()`.
     pub fn releaseViewportCapture(self: *Renderer) void {
-        self.captured_viewport_id = null;
-        self.captured_buttons = .empty;
+        self.viewport_capture = .idle;
+    }
+
+    fn deliverViewportInput(
+        vp: PreparedViewport,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        uv: [2]f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+        source: host_mod.InputSource,
+    ) bool {
+        const handler = vp.hooks.on_input orelse return false;
+        return handler(vp.hooks.ctx, .{ .kind = kind, .uv = uv, .delta = delta, .button = button, .modifiers = modifiers, .source = source });
     }
 
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
@@ -593,19 +610,6 @@ pub const Renderer = struct {
         modifiers: u8,
     ) bool {
         return self.routeViewportInputWithSource(kind, logical_x, logical_y, delta, button, modifiers, .user);
-    }
-
-    fn callViewportInput(
-        vp: PreparedViewport,
-        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
-        uv: [2]f32,
-        delta: [2]f32,
-        button: u8,
-        modifiers: u8,
-        source: host_mod.InputSource,
-    ) bool {
-        const handler = vp.hooks.on_input orelse return false;
-        return handler(vp.hooks.ctx, .{ .kind = kind, .uv = uv, .delta = delta, .button = button, .modifiers = modifiers, .source = source });
     }
 
     /// Routes a logical canvas pointer/scroll event to the topmost matching `GpuViewport`
@@ -626,17 +630,14 @@ pub const Renderer = struct {
             const vp = self.prepared_viewports.items[i];
             if (vp.hooks.on_input == null or !clipContains(vp.logical_clip, logical_x, logical_y)) continue;
             const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
-            if (callViewportInput(vp, kind, uv, delta, button, modifiers, source)) return true;
+            if (deliverViewportInput(vp, kind, uv, delta, button, modifiers, source)) return true;
         }
         return false;
     }
 
     /// Occlusion-aware, drag-capturing viewport input router for both `HeadlessDriver` and live
-    /// desktop hosts. Gates uncaptured events against Clay's z-ordered floating pointer-capture
-    /// hit test and `SemanticTree` modal/overlay occlusion, and holds drag capture across moves
-    /// and `pointer_up` (with clamped `[0..1]` UVs) even when the pointer exits the viewport box.
-    /// Defaults `ViewportInput.source` to `.user`; use `routeViewportInputCheckedWithSource` to
-    /// propagate `.agent` or `.programmatic` provenance.
+    /// desktop hosts. Defaults `ViewportInput.source` to `.user`; use
+    /// `routeViewportInputCheckedWithSource` to propagate `.agent` or `.programmatic` provenance.
     pub fn routeViewportInputChecked(
         self: *Renderer,
         layout: *clay_mod.LayoutContext,
@@ -652,8 +653,7 @@ pub const Renderer = struct {
     }
 
     /// Same as `routeViewportInputChecked`, propagating an explicit `InputSource` into
-    /// `ViewportInput.source` across both initial hits and captured drag updates (each delivered
-    /// event carries the `source` of that call).
+    /// `ViewportInput.source` across both initial hits and captured drag updates.
     pub fn routeViewportInputCheckedWithSource(
         self: *Renderer,
         layout: *clay_mod.LayoutContext,
@@ -666,30 +666,9 @@ pub const Renderer = struct {
         modifiers: u8,
         source: host_mod.InputSource,
     ) bool {
-        if (kind != .wheel) {
-            if (self.captured_viewport_id) |cap_id| {
-                const maybe_vp = self.findPreparedViewport(cap_id);
-                switch (kind) {
-                    .pointer_down => self.captured_buttons.set(button),
-                    .pointer_up => {
-                        self.captured_buttons.unset(button);
-                        if (self.captured_buttons.count() == 0) self.captured_viewport_id = null;
-                    },
-                    .pointer_move => {},
-                    .wheel => unreachable,
-                }
-                const vp = maybe_vp orelse {
-                    // Captured viewport vanished mid-drag: keep the tombstone latched until all
-                    // held buttons release so orphan moves/releases neither transfer to another
-                    // viewport nor leak to `app.on_event`.
-                    return true;
-                };
-                const uv = viewport_mod.mapPointerToViewportClamped(vp.ctx.logical, logical_x, logical_y) orelse .{ 0.0, 0.0 };
-                _ = callViewportInput(vp, kind, uv, delta, button, modifiers, source);
-                return true;
-            }
+        if (kind != .wheel and self.viewport_capture == .active) {
+            return self.routeCapturedViewportInput(kind, logical_x, logical_y, delta, button, modifiers, source);
         }
-
         var i = self.prepared_viewports.items.len;
         while (i > 0) {
             i -= 1;
@@ -697,16 +676,44 @@ pub const Renderer = struct {
             if (vp.hooks.on_input == null or !clipContains(vp.logical_clip, logical_x, logical_y)) continue;
             const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
             if (!sem.canRouteToViewportElement(layout, vp.elem_id, logical_x, logical_y)) continue;
-            if (callViewportInput(vp, kind, uv, delta, button, modifiers, source)) {
+            if (deliverViewportInput(vp, kind, uv, delta, button, modifiers, source)) {
                 if (kind == .pointer_down) {
-                    self.captured_viewport_id = vp.id;
-                    self.captured_buttons = .empty;
-                    self.captured_buttons.set(button);
+                    var btns: ButtonSet = .empty;
+                    btns.set(button);
+                    self.viewport_capture = .{ .active = .{ .id = vp.id, .buttons = btns } };
                 }
                 return true;
             }
         }
         return false;
+    }
+
+    fn routeCapturedViewportInput(
+        self: *Renderer,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        logical_x: f32,
+        logical_y: f32,
+        delta: [2]f32,
+        button: u8,
+        modifiers: u8,
+        source: host_mod.InputSource,
+    ) bool {
+        const cap = &self.viewport_capture.active;
+        const maybe_vp = self.findPreparedViewport(cap.id);
+        switch (kind) {
+            .pointer_down => cap.buttons.set(button),
+            .pointer_up => {
+                cap.buttons.unset(button);
+                if (cap.buttons.count() == 0) self.viewport_capture = .idle;
+            },
+            .pointer_move => {},
+            .wheel => unreachable,
+        }
+        // Keep tombstone latched if captured viewport vanished mid-drag until buttons release.
+        const vp = maybe_vp orelse return true;
+        const uv = viewport_mod.mapPointerToViewportClamped(vp.ctx.logical, logical_x, logical_y) orelse .{ 0.0, 0.0 };
+        _ = deliverViewportInput(vp, kind, uv, delta, button, modifiers, source);
+        return true;
     }
 
     pub fn clear(self: *Renderer, clear_color: [4]f32, transparent_clear: bool) void {
@@ -739,11 +746,37 @@ pub const Renderer = struct {
         if (self.busy("render")) return;
         self.in_frame = true;
         defer self.in_frame = false;
+        self.resetFrameState(params);
+
+        const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
+        const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
+
+        // Phase 1: Execute custom GpuViewport offscreen passes before clearing main_fbo.
+        self.prepareViewports(list, params);
+
+        // Phase 2: Clear main_fbo and accumulate paint-order commands.
+        self.restoreBaselineGlState();
+        self.clear(params.clear_color, params.transparent_clear);
+        self.setBlend(true);
+
+        // Snapshot texture revision before the command walk so any in-emit replacement/eviction
+        // invalidates retained replay rather than risking a deleted GL texture name.
+        self.image_revision_snapshot = self.textures.revision_counter;
+        self.frame_open = true;
+        self.walkClayCommands(list);
+        self.flushBatches();
+        self.frame_open = false;
+        // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
+        if (self.emit_ran) self.restoreBaselineGlState();
+        self.submitFrame(true);
+        self.setScissor(false);
+    }
+
+    fn resetFrameState(self: *Renderer, params: RenderFrameParams) void {
         self.setDimensions(params.fb_w, params.fb_h, params.logical_w, params.logical_h);
         if (self.logical_w != self.uploaded_logical_w or self.logical_h != self.uploaded_logical_h) {
             self.uploadVirtualRes(self.logical_w, self.logical_h);
         }
-
         self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
         inline for (.{
             "text_instances",  "rect_instances",     "rect_elem_ids",
@@ -771,27 +804,11 @@ pub const Renderer = struct {
         self.frame_dpr = params.dpr;
         self.visible_bounds = .{ .x0 = 0, .y0 = 0, .x1 = self.logical_w, .y1 = self.logical_h };
         self.textures.nextFrame();
+    }
 
-        const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
-        const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
-
-        // Phase 1: Execute custom GpuViewport offscreen passes before clearing main_fbo.
-        self.prepareViewports(list, params);
-
-        // Phase 2: Clear main_fbo and accumulate paint-order commands.
-        self.restoreBaselineGlState();
-        self.clear(params.clear_color, params.transparent_clear);
-        self.setBlend(true);
-
+    inline fn walkClayCommands(self: *Renderer, list: []const clay.Clay_RenderCommand) void {
         var scissors = ScissorStack.init();
         var next_vp_idx: usize = 0;
-
-        // Snapshot texture revision before the command walk so any in-emit replacement/eviction
-        // invalidates retained replay rather than risking a deleted GL texture name.
-        self.image_revision_snapshot = self.textures.revision_counter;
-        // New command kinds are handled out of line (`queueClayImage`, `emitPass`) so this loop
-        // stays as tight for rect/text-only UIs as it was before images and passes existed.
-        self.frame_open = true;
         for (list) |*cmd| {
             const bb = cmd.boundingBox;
             switch (cmd.commandType) {
@@ -814,11 +831,10 @@ pub const Renderer = struct {
                     const td = cmd.renderData.text;
                     const slen: usize = if (td.stringContents.length > 0) @intCast(td.stringContents.length) else 0;
                     if (slen > 0 and td.stringContents.chars != null) {
-                        // When Clay has an explicit lineHeight > 0, Clay already offsets bb.y by
-                        // (lineHeight - naturalLineHeight)/2; pass naturalLineHeight to avoid double-centering.
-                        const effective_box_h: f32 = if (td.lineHeight > 0) blk: {
-                            break :blk if (self.text_atlas) |a| a.naturalLineHeight(td.fontId, td.fontSize) else bb.height;
-                        } else bb.height;
+                        const effective_box_h: f32 = if (td.lineHeight > 0)
+                            (if (self.text_atlas) |a| a.naturalLineHeight(td.fontId, td.fontSize) else bb.height)
+                        else
+                            bb.height;
                         self.drawText(td.stringContents.chars[0..slen], bb.x, bb.y, effective_box_h, td.fontId, td.fontSize, td.letterSpacing, clayColorU8(td.textColor));
                     }
                 },
@@ -836,12 +852,6 @@ pub const Renderer = struct {
                 else => {},
             }
         }
-        self.flushBatches();
-        self.frame_open = false;
-        // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
-        if (self.emit_ran) self.restoreBaselineGlState();
-        self.submitFrame(true);
-        self.setScissor(false);
     }
 
     /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload, preserving
@@ -1037,16 +1047,19 @@ pub const Renderer = struct {
         }
     }
 
+    fn editableRect(self: *Renderer, comptime what: []const u8, slot: usize) ?*SdfInstance {
+        if (self.busy(what)) return null;
+        if (!self.has_retained_frame) {
+            misuse(what ++ "() ignored: no valid retained frame; call render() first");
+            return null;
+        }
+        return if (slot < self.rect_instances.items.len) &self.rect_instances.items[slot] else null;
+    }
+
     /// Updates a retained SDF rect's fill color in-place for O(dirty) `replayPatched()` uploads.
     /// Ignored when no retained frame is active or while a frame is being built/replayed.
     pub fn patchRectColor(self: *Renderer, slot: usize, fill_top: [4]u8, fill_bottom: [4]u8) void {
-        if (self.busy("patchRectColor")) return;
-        if (!self.has_retained_frame) {
-            misuse("patchRectColor() ignored: no valid retained frame; call render() first");
-            return;
-        }
-        if (slot >= self.rect_instances.items.len) return;
-        const inst = &self.rect_instances.items[slot];
+        const inst = self.editableRect("patchRectColor", slot) orelse return;
         if (std.mem.eql(u8, &inst.color_top, &fill_top) and std.mem.eql(u8, &inst.color_bottom, &fill_bottom)) return;
         inst.color_top = fill_top;
         inst.color_bottom = fill_bottom;
@@ -1056,13 +1069,7 @@ pub const Renderer = struct {
     /// Updates a retained SDF rect's progress/meter fill fraction and accent color in-place.
     /// Ignored when no retained frame is active or while a frame is being built/replayed.
     pub fn patchRectFillFraction(self: *Renderer, slot: usize, fill_frac: f32, accent: [4]u8) void {
-        if (self.busy("patchRectFillFraction")) return;
-        if (!self.has_retained_frame) {
-            misuse("patchRectFillFraction() ignored: no valid retained frame; call render() first");
-            return;
-        }
-        if (slot >= self.rect_instances.items.len) return;
-        const inst = &self.rect_instances.items[slot];
+        const inst = self.editableRect("patchRectFillFraction", slot) orelse return;
         inst.params[1] = fill_frac;
         inst.fill_accent = accent;
         self.markRectDirty(slot);
@@ -1110,7 +1117,6 @@ pub const Renderer = struct {
 
     fn prepareViewports(self: *Renderer, list: []const clay.Clay_RenderCommand, params: RenderFrameParams) void {
         var scissors = ScissorStack.init();
-
         for (list) |*cmd| {
             const bb = cmd.boundingBox;
             switch (cmd.commandType) {
@@ -1119,107 +1125,117 @@ pub const Renderer = struct {
                 clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
                     const raw_ptr = cmd.renderData.custom.customData orelse continue;
                     const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
-                    if (elem.kind != .gpu_viewport) continue;
-
-                    const gv = elem.payload.gpu_viewport;
-                    if (gv.retention == .dynamic) self.has_dynamic_viewport = true;
-                    self.registerTeardown(gv.hooks);
-
-                    const box = boxRect(bb);
-                    const phys = self.logicalToPixelRect(box);
-                    const logical_clip: ?viewport_mod.LogicalRect = if (scissors.current()) |r| .{
-                        .x = r[0],
-                        .y = r[1],
-                        .w = @max(0.0, r[2] - r[0]),
-                        .h = @max(0.0, r[3] - r[1]),
-                    } else null;
-                    const clip_px: ?viewport_mod.PixelRect = if (scissors.current()) |r| self.scissorToPixelRect(r) else null;
-
-                    const vp_ctx = viewport_mod.ViewportContext{
-                        .logical = box,
-                        .physical = phys,
-                        .clip = clip_px,
-                        .fb_width = self.fb_w,
-                        .fb_height = self.fb_h,
-                        .dpr = params.dpr,
-                        .main_fbo = self.main_fbo,
-                        .time_secs = params.time_secs,
-                        .dt_secs = params.dt_secs,
-                        .frame_index = params.frame_index,
-                        .gl_generation = self.gl_generation,
-                        .headless = params.headless,
-                        .caps = self.caps,
-                        .program_cache = &self.program_cache,
-                    };
-
-                    const keyed: ?u64 = if (gv.retention == .keyed) gv.retention.keyed else null;
-                    const result: viewport_mod.CompositeResult = blk: {
-                        if (keyed) |key| {
-                            if (self.findCachedViewport(gv.id)) |idx| {
-                                const cached = self.cached_viewports.items[idx];
-                                if (cached.key == key and
-                                    cached.hooks_ctx == gv.hooks.ctx and
-                                    cached.gl_generation == self.gl_generation and
-                                    std.meta.eql(cached.physical, phys) and
-                                    std.meta.eql(cached.clip, clip_px) and
-                                    cached.result == .texture)
-                                {
-                                    break :blk cached.result;
-                                }
-                            }
-                        }
-                        const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
-                        self.restoreBaselineGlState();
-                        if (keyed) |key| {
-                            if (fresh == .texture) {
-                                const entry = CachedViewport{
-                                    .id = gv.id,
-                                    .key = key,
-                                    .hooks_ctx = gv.hooks.ctx,
-                                    .physical = phys,
-                                    .clip = clip_px,
-                                    .gl_generation = self.gl_generation,
-                                    .result = fresh,
-                                };
-                                if (self.findCachedViewport(gv.id)) |idx| {
-                                    self.cached_viewports.items[idx] = entry;
-                                } else {
-                                    self.cached_viewports.append(self.allocator, entry) catch {};
-                                }
-                                break :blk fresh;
-                            }
-                        }
-                        if (self.findCachedViewport(gv.id)) |idx| _ = self.cached_viewports.swapRemove(idx);
-                        break :blk fresh;
-                    };
-
-                    if (params.semantics) |sem| {
-                        if (gv.hooks.describe) |desc_fn| {
-                            var clip_bounds = semantics_mod.Bounds.intersect(
-                                .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
-                                .{ .x = 0, .y = 0, .w = self.logical_w, .h = self.logical_h },
-                            );
-                            if (logical_clip) |lc| {
-                                clip_bounds = semantics_mod.Bounds.intersect(clip_bounds, .{ .x = lc.x, .y = lc.y, .w = lc.w, .h = lc.h });
-                            }
-                            var writer = sem.viewportWriter(cmd.id, clip_bounds);
-                            defer writer.finish();
-                            desc_fn(gv.hooks.ctx, vp_ctx, &writer);
-                        }
-                    }
-
-                    self.prepared_viewports.append(self.allocator, .{
-                        .id = gv.id,
-                        .elem_id = cmd.id,
-                        .logical_clip = logical_clip,
-                        .hooks = gv.hooks,
-                        .ctx = vp_ctx,
-                        .result = result,
-                    }) catch {};
+                    if (elem.kind == .gpu_viewport) self.prepareOneViewport(cmd.id, bb, scissors.current(), elem.payload.gpu_viewport, params);
                 },
                 else => {},
             }
         }
+    }
+
+    fn prepareOneViewport(
+        self: *Renderer,
+        elem_id: u32,
+        bb: clay.Clay_BoundingBox,
+        scissor: ?[4]f32,
+        gv: viewport_mod.GpuViewport,
+        params: RenderFrameParams,
+    ) void {
+        if (gv.retention == .dynamic) self.has_dynamic_viewport = true;
+        self.registerTeardown(gv.hooks);
+
+        const box = boxRect(bb);
+        const logical_clip: ?viewport_mod.LogicalRect = if (scissor) |r| .{
+            .x = r[0],
+            .y = r[1],
+            .w = @max(0.0, r[2] - r[0]),
+            .h = @max(0.0, r[3] - r[1]),
+        } else null;
+        const vp_ctx = viewport_mod.ViewportContext{
+            .logical = box,
+            .physical = self.logicalToPixelRect(box),
+            .clip = if (scissor) |r| self.scissorToPixelRect(r) else null,
+            .fb_width = self.fb_w,
+            .fb_height = self.fb_h,
+            .dpr = params.dpr,
+            .main_fbo = self.main_fbo,
+            .time_secs = params.time_secs,
+            .dt_secs = params.dt_secs,
+            .frame_index = params.frame_index,
+            .gl_generation = self.gl_generation,
+            .headless = params.headless,
+            .caps = self.caps,
+            .program_cache = &self.program_cache,
+        };
+        const result = self.resolveViewportComposite(gv, vp_ctx);
+        if (params.semantics) |sem| self.describeViewport(sem, elem_id, gv, box, logical_clip, vp_ctx);
+        self.prepared_viewports.append(self.allocator, .{
+            .id = gv.id,
+            .elem_id = elem_id,
+            .logical_clip = logical_clip,
+            .hooks = gv.hooks,
+            .ctx = vp_ctx,
+            .result = result,
+        }) catch {};
+    }
+
+    fn resolveViewportComposite(self: *Renderer, gv: viewport_mod.GpuViewport, vp_ctx: viewport_mod.ViewportContext) viewport_mod.CompositeResult {
+        const keyed: ?u64 = switch (gv.retention) {
+            .keyed => |k| k,
+            .dynamic => null,
+        };
+        if (keyed) |key| {
+            if (self.findCachedViewport(gv.id)) |idx| {
+                const c = self.cached_viewports.items[idx];
+                if (c.key == key and c.hooks_ctx == gv.hooks.ctx and c.gl_generation == self.gl_generation and
+                    std.meta.eql(c.physical, vp_ctx.physical) and std.meta.eql(c.clip, vp_ctx.clip) and c.result == .texture)
+                {
+                    return c.result;
+                }
+            }
+        }
+        const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
+        self.restoreBaselineGlState();
+        if (keyed) |key| if (fresh == .texture) {
+            const entry = CachedViewport{
+                .id = gv.id,
+                .key = key,
+                .hooks_ctx = gv.hooks.ctx,
+                .physical = vp_ctx.physical,
+                .clip = vp_ctx.clip,
+                .gl_generation = self.gl_generation,
+                .result = fresh,
+            };
+            if (self.findCachedViewport(gv.id)) |idx| {
+                self.cached_viewports.items[idx] = entry;
+            } else {
+                self.cached_viewports.append(self.allocator, entry) catch {};
+            }
+            return fresh;
+        };
+        if (self.findCachedViewport(gv.id)) |idx| _ = self.cached_viewports.swapRemove(idx);
+        return fresh;
+    }
+
+    fn describeViewport(
+        self: *const Renderer,
+        sem: *semantics_mod.SemanticTree,
+        elem_id: u32,
+        gv: viewport_mod.GpuViewport,
+        box: viewport_mod.LogicalRect,
+        logical_clip: ?viewport_mod.LogicalRect,
+        vp_ctx: viewport_mod.ViewportContext,
+    ) void {
+        const desc_fn = gv.hooks.describe orelse return;
+        var clip_bounds = semantics_mod.Bounds.intersect(
+            .{ .x = box.x, .y = box.y, .w = box.w, .h = box.h },
+            .{ .x = 0, .y = 0, .w = self.logical_w, .h = self.logical_h },
+        );
+        if (logical_clip) |lc| {
+            clip_bounds = semantics_mod.Bounds.intersect(clip_bounds, .{ .x = lc.x, .y = lc.y, .w = lc.w, .h = lc.h });
+        }
+        var writer = sem.viewportWriter(elem_id, clip_bounds);
+        defer writer.finish();
+        desc_fn(gv.hooks.ctx, vp_ctx, &writer);
     }
 
     fn registerTeardown(self: *Renderer, hooks: viewport_mod.ViewportHooks) void {
@@ -1574,68 +1590,76 @@ pub const Renderer = struct {
         self.draws += 1;
     }
 
-    fn submitFrame(self: *Renderer, upload: bool) void {
+    const FrameVboLayout = struct {
+        vbo: gl.GLuint,
+        rect_base: usize,
+        image_base: usize,
+        pass_base: usize,
+        byte_count: usize,
+    };
+
+    fn uploadFrameVbo(self: *Renderer, upload: bool) FrameVboLayout {
         const slot = self.frame_ring_idx;
         const text_bytes = std.mem.sliceAsBytes(self.text_instances.items);
         const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
         const image_bytes = std.mem.sliceAsBytes(self.image_instances.items);
         const pass_bytes = self.pass_bytes.items;
-        // [glyphs][sdf rects][images][pass bytes]: `rect_base` must stay right after the glyphs
-        // because `replayPatched()` derives it from the glyph count alone.
+        // [glyphs][sdf rects][images][pass bytes]: `rect_base` stays right after glyphs for `replayPatched()`.
         const rect_base = text_bytes.len;
         const image_base = rect_base + rect_bytes.len;
         const pass_base = std.mem.alignForward(usize, image_base + image_bytes.len, 8);
         const byte_count = if (pass_bytes.len != 0) pass_base + pass_bytes.len else image_base + image_bytes.len;
+        const vbo = self.frame_vbos[slot];
+        const layout = FrameVboLayout{ .vbo = vbo, .rect_base = rect_base, .image_base = image_base, .pass_base = pass_base, .byte_count = byte_count };
+        if (byte_count == 0) return layout;
 
-        if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
-        if (upload and byte_count != 0) {
-            const cap = &self.frame_vbo_caps[slot];
-            if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
-            gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
-            const flags = gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT;
-            const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(byte_count), flags);
-            var uploaded = false;
-            if (mapped) |ptr| {
-                const dst: [*]u8 = @ptrCast(ptr);
-                if (text_bytes.len != 0) @memcpy(dst[0..rect_base], text_bytes);
-                if (rect_bytes.len != 0) @memcpy(dst[rect_base..image_base], rect_bytes);
-                if (image_bytes.len != 0) @memcpy(dst[image_base..][0..image_bytes.len], image_bytes);
-                if (pass_bytes.len != 0) @memcpy(dst[pass_base..][0..pass_bytes.len], pass_bytes);
-                uploaded = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER) == gl.GL_TRUE;
-            }
-            if (!uploaded) {
-                if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
-                if (text_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(text_bytes.len), text_bytes.ptr);
-                if (rect_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(rect_base), @intCast(rect_bytes.len), rect_bytes.ptr);
-                if (image_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(image_base), @intCast(image_bytes.len), image_bytes.ptr);
-                if (pass_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(pass_base), @intCast(pass_bytes.len), pass_bytes.ptr);
-            }
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
+        if (!upload) return layout;
+
+        const cap = &self.frame_vbo_caps[slot];
+        if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
+        const slices = .{ .{ 0, text_bytes }, .{ rect_base, rect_bytes }, .{ image_base, image_bytes }, .{ pass_base, pass_bytes } };
+        const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(byte_count), gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT);
+        var uploaded = false;
+        if (mapped) |ptr| {
+            const dst: [*]u8 = @ptrCast(ptr);
+            inline for (slices) |s| if (s[1].len != 0) @memcpy(dst[s[0]..][0..s[1].len], s[1]);
+            uploaded = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER) == gl.GL_TRUE;
         }
+        if (!uploaded) {
+            if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
+            inline for (slices) |s| if (s[1].len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(s[0]), @intCast(s[1].len), s[1].ptr);
+        }
+        return layout;
+    }
 
-        // A replay after the texture cache changed must not bind names recorded in the retained
-        // frame: they may have been deleted or recycled for a different texture.
+    fn submitFrame(self: *Renderer, upload: bool) void {
+        const lay = self.uploadFrameVbo(upload);
+        // A replay after the texture cache changed must not bind names recorded in the retained frame.
         const skip_images = !upload and self.imagesStale();
-
         var active_clip: ?[4]i32 = null;
-        for (self.draw_list.items) |op| switch (op) {
+        for (self.draw_list.items) |op| {
+            self.execDrawOp(op, lay, upload, skip_images, &active_clip);
+        }
+    }
+
+    inline fn execDrawOp(self: *Renderer, op: DrawOp, lay: FrameVboLayout, upload: bool, skip_images: bool, active_clip: *?[4]i32) void {
+        const rebind_vbo: gl.GLuint = if (lay.byte_count != 0) lay.vbo else 0;
+        switch (op) {
             .text => |s| self.submitText(s.first, s.end),
-            .rects => |s| self.drawInstanced(SdfInstance, self.prog_sdf_rect, self.rect_vao, rect_base + s.first * @sizeOf(SdfInstance), s.end - s.first),
-            .images => |gi| if (!skip_images) self.submitImages(image_base, self.image_groups.items[gi]),
+            .rects => |s| self.drawInstanced(SdfInstance, self.prog_sdf_rect, self.rect_vao, lay.rect_base + s.first * @sizeOf(SdfInstance), s.end - s.first),
+            .images => |gi| if (!skip_images) self.submitImages(lay.image_base, self.image_groups.items[gi]),
             .pass => |p| {
-                const draw_fn = p.pass.draw orelse continue;
-                // VAO 0 keeps consumer attribute setup from landing in one of Kiln's VAOs.
+                const draw_fn = p.pass.draw orelse return;
                 gl.glBindVertexArray(0);
-                const frame = self.passFrame(active_clip, !upload);
-                draw_fn(p.pass.ctx, .{
-                    .vbo = self.frame_vbos[slot],
-                    .byte_offset = pass_base + p.byte_first,
-                    .instance_count = p.count,
-                }, &frame);
-                self.restoreAfterCallback(active_clip, self.frame_vbos[slot]);
+                const frame = self.passFrame(active_clip.*, !upload);
+                draw_fn(p.pass.ctx, .{ .vbo = lay.vbo, .byte_offset = lay.pass_base + p.byte_first, .instance_count = p.count }, &frame);
+                self.restoreAfterCallback(active_clip.*, lay.vbo);
                 self.pass_draws += 1;
             },
             .clip => |r| {
-                active_clip = r;
+                active_clip.* = r;
                 self.setClip(r);
             },
             .scrim => |sc| {
@@ -1653,37 +1677,36 @@ pub const Renderer = struct {
                 self.drawQuad();
                 self.setBlend(true);
             },
-            .viewport_idx => |vp_i| {
-                const vp = self.prepared_viewports.items[vp_i];
-                switch (vp.result) {
-                    .skip => {},
-                    .texture => |tex| {
-                        if (tex.tex_id == 0) continue;
-                        if (tex.premultiplied) setPremulBlend(true);
-                        self.useProgram(self.prog_blit);
-                        self.bindTextureUnit(0, tex.tex_id);
-                        setLoc(self.loc_blit.uRect, [4]f32{ vp.ctx.logical.x, vp.ctx.logical.y, vp.ctx.logical.w, vp.ctx.logical.h });
-                        setLoc(self.loc_blit.uBoxSize, [2]f32{ vp.ctx.logical.w, vp.ctx.logical.h });
-                        setLoc(self.loc_blit.uRadii, tex.corner_radius);
-                        setLoc(self.loc_blit.uFlipY, @as(f32, if (tex.uv_flip_y) 1.0 else 0.0));
-                        setLoc(self.loc_blit.uOpacity, tex.opacity);
-                        self.drawQuad();
-                        if (tex.premultiplied) setPremulBlend(false);
-                    },
-                    .direct_draw => {
-                        if (vp.hooks.composite) |comp_fn| {
-                            comp_fn(vp.hooks.ctx, vp.ctx);
-                            self.restoreAfterCallback(active_clip, if (byte_count != 0) self.frame_vbos[slot] else 0);
-                        }
-                    },
-                }
-            },
+            .viewport_idx => |vp_i| self.submitViewport(self.prepared_viewports.items[vp_i], active_clip.*, rebind_vbo),
             .app_custom => |ac| {
                 gl.glBindVertexArray(0);
                 ac.cb.draw(ac.cb.ctx, ac.box);
-                self.restoreAfterCallback(active_clip, if (byte_count != 0) self.frame_vbos[slot] else 0);
+                self.restoreAfterCallback(active_clip.*, rebind_vbo);
             },
-        };
+        }
+    }
+
+    fn submitViewport(self: *Renderer, vp: PreparedViewport, active_clip: ?[4]i32, rebind_vbo: gl.GLuint) void {
+        switch (vp.result) {
+            .skip => {},
+            .texture => |tex| {
+                if (tex.tex_id == 0) return;
+                if (tex.premultiplied) setPremulBlend(true);
+                self.useProgram(self.prog_blit);
+                self.bindTextureUnit(0, tex.tex_id);
+                setLoc(self.loc_blit.uRect, [4]f32{ vp.ctx.logical.x, vp.ctx.logical.y, vp.ctx.logical.w, vp.ctx.logical.h });
+                setLoc(self.loc_blit.uBoxSize, [2]f32{ vp.ctx.logical.w, vp.ctx.logical.h });
+                setLoc(self.loc_blit.uRadii, tex.corner_radius);
+                setLoc(self.loc_blit.uFlipY, @as(f32, if (tex.uv_flip_y) 1.0 else 0.0));
+                setLoc(self.loc_blit.uOpacity, tex.opacity);
+                self.drawQuad();
+                if (tex.premultiplied) setPremulBlend(false);
+            },
+            .direct_draw => if (vp.hooks.composite) |comp_fn| {
+                comp_fn(vp.hooks.ctx, vp.ctx);
+                self.restoreAfterCallback(active_clip, rebind_vbo);
+            },
+        }
     }
 
     fn setPremulBlend(premul: bool) void {

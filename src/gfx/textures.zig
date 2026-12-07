@@ -308,7 +308,9 @@ pub const TextureCache = struct {
         const slot = try self.prepareUpload(key, expected);
         errdefer if (slot.owned_key) |k| self.allocator.free(k);
 
+        // One-shot driver capability verification on the first ETC2 upload (zero steady-state calls).
         if (!self.compressed_gl_verified) {
+            // kiln-lint: allow(no-gl-get-error-hot)
             while (gl.glGetError() != gl.GL_NO_ERROR) {}
         }
         const tid = try self.createBoundTexture(@intCast(levels), .{});
@@ -338,6 +340,7 @@ pub const TextureCache = struct {
         }
 
         if (!self.compressed_gl_verified) {
+            // kiln-lint: allow(no-gl-get-error-hot)
             if (gl.glGetError() != gl.GL_NO_ERROR) return error.GlCompressedUploadFailed;
             self.compressed_gl_verified = true;
         }

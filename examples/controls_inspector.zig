@@ -239,7 +239,7 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqual(frame_before + 1, drv.session.clock.frame_index);
     const box = drv.find("item.7").?.visible_bounds;
     try std.testing.expectEqual(box.x + 0.25 * box.w, drv.session.last_pointer_pos[0]);
-    try std.testing.expectEqual(@as(usize, 0), drv.session.pressed_buttons.count());
+    try std.testing.expect(drv.session.pointer_capture == .none);
     // Settle the spring deterministically
     _ = drv.settle(180);
     try std.testing.expectApproxEqAbs(@as(f32, 70.0), app.gain_smooth.value, 0.25);

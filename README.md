@@ -74,6 +74,9 @@ Requires **Zig `0.17.1`**. Headless builds use system `EGL` / `GLESv2` on Linux 
 # Pure-CPU unit tests (native + libc-free kiln-core) and KLA1 baked-atlas round-trip tests
 zig build test
 
+# Zero-dependency Zig AST linter (max fn lines/branches/nesting, discriminated unions, Android TLS & GL hot-loop guards)
+zig build lint -- --stats
+
 # Headless EGL/CGL GPU verification suite (multi-pass RGBA16F viewport, semantic
 # snapshot/act/seek, 4K export_frame, PBO readback, image/CustomPass checks; no SDL3 needed)
 zig build test-headless

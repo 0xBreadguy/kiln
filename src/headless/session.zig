@@ -177,15 +177,9 @@ const SemanticDiff = struct {
             if (n.privacy == .hidden) continue;
             const id_copy = try allocator.dupe(u8, n.id);
             errdefer allocator.free(id_copy);
-            const raw_val = if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
-            const val_copy = try allocator.dupe(u8, raw_val);
+            const val_copy = try allocator.dupe(u8, publicValue(n));
             errdefer allocator.free(val_copy);
-            try diff.before.append(allocator, .{
-                .id = id_copy,
-                .value = val_copy,
-                .focused = n.focused,
-                .visible = n.visible,
-            });
+            try diff.before.append(allocator, .{ .id = id_copy, .value = val_copy, .focused = n.focused, .visible = n.visible });
         }
         return diff;
     }
@@ -210,57 +204,66 @@ const SemanticDiff = struct {
         var first = true;
         for (after.nodes.items) |n| {
             if (n.privacy == .hidden) continue;
-            const cur_val = if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
+            const cur_val = publicValue(n);
             if (self.findBefore(n.id)) |prev| {
-                const val_changed = !std.mem.eql(u8, prev.value, cur_val);
-                const foc_changed = prev.focused != n.focused;
-                const vis_changed = prev.visible != n.visible;
-                if (!val_changed and !foc_changed and !vis_changed) continue;
-                if (!first) try writer.writeByte(',');
-                first = false;
-                try writer.writeAll("{\"id\":");
-                try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
-                if (val_changed) {
-                    try writer.writeAll(",\"value\":");
-                    try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
-                }
-                if (foc_changed) try writer.print(",\"focused\":{}", .{n.focused});
-                if (vis_changed) try writer.print(",\"visible\":{}", .{n.visible});
-                try writer.writeByte('}');
+                try writeModifiedChange(writer, &first, n, prev, cur_val);
             } else {
-                if (!first) try writer.writeByte(',');
-                first = false;
-                try writer.writeAll("{\"id\":");
-                try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+                try writeChangePrefix(writer, &first, n.id);
                 try writer.writeAll(",\"added\":true,\"value\":");
                 try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
                 try writer.print(",\"focused\":{},\"visible\":{}}}", .{ n.focused, n.visible });
             }
         }
         for (self.before.items) |prev| {
-            var still_present = false;
-            for (after.nodes.items) |n| {
-                if (n.privacy != .hidden and std.mem.eql(u8, n.id, prev.id)) {
-                    still_present = true;
-                    break;
-                }
-            }
-            if (!still_present) {
-                if (!first) try writer.writeByte(',');
-                first = false;
-                try writer.writeAll("{\"id\":");
-                try std.json.Stringify.encodeJsonString(prev.id, .{}, writer);
-                try writer.writeAll(",\"removed\":true}");
-            }
+            if (hasPublicNode(after, prev.id)) continue;
+            try writeChangePrefix(writer, &first, prev.id);
+            try writer.writeAll(",\"removed\":true}");
         }
         try writer.writeByte(']');
     }
 };
 
-pub fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
-    if (width <= 0 or height <= 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) {
-        return error.InvalidDimensions;
+fn publicValue(n: semantics_mod.ResolvedNode) []const u8 {
+    return if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
+}
+
+fn hasPublicNode(sem: *const semantics_mod.SemanticTree, id: []const u8) bool {
+    for (sem.nodes.items) |n| {
+        if (n.privacy != .hidden and std.mem.eql(u8, n.id, id)) return true;
     }
+    return false;
+}
+
+fn writeChangePrefix(writer: *std.Io.Writer, first: *bool, id: []const u8) !void {
+    if (!first.*) try writer.writeByte(',');
+    first.* = false;
+    try writer.writeAll("{\"id\":");
+    try std.json.Stringify.encodeJsonString(id, .{}, writer);
+}
+
+fn writeModifiedChange(
+    writer: *std.Io.Writer,
+    first: *bool,
+    n: semantics_mod.ResolvedNode,
+    prev: NodeSnap,
+    cur_val: []const u8,
+) !void {
+    const val_changed = !std.mem.eql(u8, prev.value, cur_val);
+    const foc_changed = prev.focused != n.focused;
+    const vis_changed = prev.visible != n.visible;
+    if (!val_changed and !foc_changed and !vis_changed) return;
+    try writeChangePrefix(writer, first, n.id);
+    if (val_changed) {
+        try writer.writeAll(",\"value\":");
+        try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
+    }
+    if (foc_changed) try writer.print(",\"focused\":{}", .{n.focused});
+    if (vis_changed) try writer.print(",\"visible\":{}", .{n.visible});
+    try writer.writeByte('}');
+}
+
+pub fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
+    if (width <= 0 or height <= 0 or width > MAX_VIEWPORT_DIM or height > MAX_VIEWPORT_DIM) return error.InvalidDimensions;
     const pixels = @as(u64, @intCast(width)) * @as(u64, @intCast(height));
     if (pixels > MAX_VIEWPORT_PIXELS) return error.InvalidDimensions;
     if (!std.math.isFinite(dpr) or dpr < MIN_VIEWPORT_DPR or dpr > MAX_VIEWPORT_DPR) return error.InvalidDimensions;
@@ -268,17 +271,13 @@ pub fn validateViewport(width: i32, height: i32, dpr: f32) !f32 {
 }
 
 fn colorToRgba8(c: [4]f32) [4]u8 {
-    return .{
-        @intFromFloat(@round(std.math.clamp(c[0], 0.0, 1.0) * 255.0)),
-        @intFromFloat(@round(std.math.clamp(c[1], 0.0, 1.0) * 255.0)),
-        @intFromFloat(@round(std.math.clamp(c[2], 0.0, 1.0) * 255.0)),
-        @intFromFloat(@round(std.math.clamp(c[3], 0.0, 1.0) * 255.0)),
-    };
+    var out: [4]u8 = undefined;
+    inline for (0..4) |i| out[i] = @intFromFloat(@round(std.math.clamp(c[i], 0.0, 1.0) * 255.0));
+    return out;
 }
 
 fn secretHatchPixel(px: usize, py: usize) [4]u8 {
-    const hi = ((px ^ py) & 4) != 0;
-    return if (hi) .{ 0x26, 0x26, 0x2e, 0xff } else .{ 0x18, 0x18, 0x1c, 0xff };
+    return if (((px ^ py) & 4) != 0) .{ 0x26, 0x26, 0x2e, 0xff } else .{ 0x18, 0x18, 0x1c, 0xff };
 }
 
 /// Physical top-left-origin pixel rect `{x0, y0, x1, y1}` (exclusive max) covering `n.visible_bounds`
@@ -286,18 +285,32 @@ fn secretHatchPixel(px: usize, py: usize) [4]u8 {
 pub fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr: f32) ?[4]usize {
     if (!n.visible or width <= 0 or height <= 0) return null;
     const scale = @max(dpr, 0.001);
-    const x0_f = @floor(n.visible_bounds.x * scale);
-    const y0_f = @floor(n.visible_bounds.y * scale);
-    const x1_f = @ceil((n.visible_bounds.x + n.visible_bounds.w) * scale);
-    const y1_f = @ceil((n.visible_bounds.y + n.visible_bounds.h) * scale);
     const fw: f32 = @floatFromInt(width);
     const fh: f32 = @floatFromInt(height);
-    const x0: usize = @intFromFloat(std.math.clamp(x0_f, 0.0, fw));
-    const y0: usize = @intFromFloat(std.math.clamp(y0_f, 0.0, fh));
-    const x1: usize = @intFromFloat(std.math.clamp(x1_f, 0.0, fw));
-    const y1: usize = @intFromFloat(std.math.clamp(y1_f, 0.0, fh));
-    if (x1 <= x0 or y1 <= y0) return null;
-    return .{ x0, y0, x1, y1 };
+    const x0: usize = @intFromFloat(std.math.clamp(@floor(n.visible_bounds.x * scale), 0.0, fw));
+    const y0: usize = @intFromFloat(std.math.clamp(@floor(n.visible_bounds.y * scale), 0.0, fh));
+    const x1: usize = @intFromFloat(std.math.clamp(@ceil((n.visible_bounds.x + n.visible_bounds.w) * scale), 0.0, fw));
+    const y1: usize = @intFromFloat(std.math.clamp(@ceil((n.visible_bounds.y + n.visible_bounds.h) * scale), 0.0, fh));
+    return if (x1 > x0 and y1 > y0) .{ x0, y0, x1, y1 } else null;
+}
+
+fn rgbaBufferDims(buf: []const u8, width: i32, height: i32) ?[2]usize {
+    if (width <= 0 or height <= 0) return null;
+    const uw: usize = @intCast(width);
+    const uh: usize = @intCast(height);
+    const px = std.math.mul(usize, uw, uh) catch return null;
+    const bytes = std.math.mul(usize, px, 4) catch return null;
+    return if (buf.len >= bytes) .{ uw, uh } else null;
+}
+
+fn fillMaskRect(rgba: []u8, stride_px: usize, rect: [4]usize, solid: ?[4]u8) void {
+    for (rect[1]..rect[3]) |py| {
+        const row_off = py * stride_px * 4;
+        for (rect[0]..rect[2]) |px| {
+            const col = solid orelse secretHatchPixel(px, py);
+            @memcpy(rgba[row_off + px * 4 ..][0..4], &col);
+        }
+    }
 }
 
 /// Applies deterministic readback-time privacy masking over `.secret` (hatched redaction)
@@ -312,54 +325,19 @@ pub fn maskPrivatePixels(
     sem: *const semantics_mod.SemanticTree,
     clear_color: [4]f32,
 ) void {
+    const dims = rgbaBufferDims(rgba_top_down, width, height) orelse {
+        if (sem.truncated) @memset(rgba_top_down, 0);
+        return;
+    };
     if (sem.truncated) {
-        if (width <= 0 or height <= 0) {
-            @memset(rgba_top_down, 0);
-            return;
-        }
-        const uw: usize = @intCast(width);
-        const uh: usize = @intCast(height);
-        const px_count = std.math.mul(usize, uw, uh) catch {
-            @memset(rgba_top_down, 0);
-            return;
-        };
-        const byte_count = std.math.mul(usize, px_count, 4) catch {
-            @memset(rgba_top_down, 0);
-            return;
-        };
-        if (rgba_top_down.len < byte_count) {
-            @memset(rgba_top_down, 0);
-            return;
-        }
-        for (0..uh) |py| {
-            const row_off = py * uw * 4;
-            for (0..uw) |px| {
-                const col = secretHatchPixel(px, py);
-                @memcpy(rgba_top_down[row_off + px * 4 ..][0..4], &col);
-            }
-        }
+        fillMaskRect(rgba_top_down, dims[0], .{ 0, 0, dims[0], dims[1] }, null);
         return;
     }
-
-    if (width <= 0 or height <= 0) return;
-    const uw: usize = @intCast(width);
-    const uh: usize = @intCast(height);
-    const px_count = std.math.mul(usize, uw, uh) catch return;
-    const byte_count = std.math.mul(usize, px_count, 4) catch return;
-    if (rgba_top_down.len < byte_count) return;
-
     const bg = colorToRgba8(clear_color);
-
     for (sem.nodes.items) |n| {
         if (n.privacy == .public) continue;
         const rect = nodePhysicalRect(n, width, height, dpr) orelse continue;
-        for (rect[1]..rect[3]) |py| {
-            const row_off = py * uw * 4;
-            for (rect[0]..rect[2]) |px| {
-                const col = if (n.privacy == .hidden) bg else secretHatchPixel(px, py);
-                @memcpy(rgba_top_down[row_off + px * 4 ..][0..4], &col);
-            }
-        }
+        fillMaskRect(rgba_top_down, dims[0], rect, if (n.privacy == .hidden) bg else null);
     }
 }
 
@@ -393,7 +371,85 @@ pub fn maskedPixelAt(
     return null;
 }
 
-const PointerCapture = enum(u8) { none, viewport, app };
+const ButtonSet = std.StaticBitSet(256);
+
+const PointerCapture = union(enum) {
+    none,
+    viewport: ButtonSet,
+    app: ButtonSet,
+
+    fn heldButtons(self: PointerCapture) ButtonSet {
+        return switch (self) {
+            .none => .empty,
+            .viewport, .app => |set| set,
+        };
+    }
+
+    fn anyHeld(self: PointerCapture) bool {
+        return self != .none;
+    }
+
+    fn setButton(self: *PointerCapture, button: u8) void {
+        switch (self.*) {
+            .none => unreachable,
+            .viewport, .app => |*set| set.set(button),
+        }
+    }
+
+    fn unsetButton(self: *PointerCapture, button: u8) void {
+        switch (self.*) {
+            .none => {},
+            .viewport, .app => |*set| {
+                set.unset(button);
+                if (set.count() == 0) self.* = .none;
+            },
+        }
+    }
+};
+
+const StepOutcome = union(enum) {
+    ok: ?[2]f32,
+    err: []const u8,
+};
+
+const RequiredAction = enum { none, click, drag, focus, adjust, text };
+
+const TargetCheck = union(enum) {
+    node: *const semantics_mod.ResolvedNode,
+    err: []const u8,
+};
+
+const BuiltinAction = enum { click, drag, wheel, key, text, focus, adjust };
+/// Pointer steps; `hover` is the action-less `move_to` form, so every custom action name stays app-owned.
+const PointerAction = enum { click, drag, wheel, hover };
+const Op = enum { snapshot, seek, resize, export_frame, act };
+
+const CommandReq = struct {
+    op_buf: [32]u8 = undefined,
+    op: []const u8 = "",
+    png_path: ?[]u8 = null,
+    include_hidden: bool = false,
+    include_snapshot: bool = false,
+    probes: std.ArrayList([2]i32) = .empty,
+    single: StepSpec = .{},
+    batch: std.ArrayList(StepSpec) = .empty,
+    has_batch: bool = false,
+    frames: ?u64 = null,
+    time_ms: ?f64 = null,
+    do_settle: bool = false,
+    max_frames: u64 = 180,
+    width: ?i32 = null,
+    height: ?i32 = null,
+    dpr: f32,
+
+    fn deinit(r: *CommandReq, a: std.mem.Allocator) void {
+        if (r.png_path) |p| a.free(p);
+        r.probes.deinit(a);
+        r.single.deinit(a);
+        for (r.batch.items) |*s| s.deinit(a);
+        r.batch.deinit(a);
+    }
+};
 
 pub const AgentSession = struct {
     allocator: std.mem.Allocator,
@@ -411,8 +467,8 @@ pub const AgentSession = struct {
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
     pointer_capture: PointerCapture = .none,
+    /// Source of the press that owns `pointer_capture`; other sources wait until every button is up.
     press_source: host_mod.InputSource = .agent,
-    pressed_buttons: std.StaticBitSet(256) = .empty,
     last_pointer_pos: [2]f32 = .{ 0, 0 },
 
     pub fn init(
@@ -453,22 +509,15 @@ pub const AgentSession = struct {
     /// Monotonically advances the session clock floor to at least `live_time_secs` without
     /// rewinding time or mutating `clock.frame_index`. Non-finite or negative values are ignored;
     /// values above `MAX_LIVE_TIME_SECS` clamp to `MAX_LIVE_TIME_SECS`.
-    /// After polling agent commands that may step multiple frames, live hosts should pass
-    /// `@max(elapsed_secs, session.timeSecs())` to their own `update()` loop so host frames never
-    /// step backwards behind multi-tick agent commands.
     pub fn syncClock(self: *AgentSession, live_time_secs: f64) void {
         if (!std.math.isFinite(live_time_secs) or live_time_secs < 0.0) return;
         const clamped = @min(live_time_secs, MAX_LIVE_TIME_SECS);
-        const cur = self.timeSecs();
-        if (clamped <= cur) return;
-        const base = self.clock.timeSecs();
-        self.time_offset_secs = @max(0.0, clamped - base);
+        if (clamped <= self.timeSecs()) return;
+        self.time_offset_secs = @max(0.0, clamped - self.clock.timeSecs());
     }
 
     fn syncFromLiveClock(self: *AgentSession) void {
-        if (self.app.now_secs) |now_fn| {
-            self.syncClock(now_fn(self.app.ctx));
-        }
+        if (self.app.now_secs) |now_fn| self.syncClock(now_fn(self.app.ctx));
     }
 
     pub fn stepOne(self: *AgentSession, backend: BackendHooks) void {
@@ -477,8 +526,7 @@ pub const AgentSession = struct {
     }
 
     fn stepOneUnsynced(self: *AgentSession, backend: BackendHooks) void {
-        const dt = self.clock.dtSecs();
-        const moving = self.app.update(self.app.ctx, dt, self.timeSecs(), self.clock.frame_index);
+        const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), self.clock.frame_index);
         self.settled = !moving;
         self.renderCurrent(backend);
         if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
@@ -558,11 +606,7 @@ pub const AgentSession = struct {
         var arr = cursor_mod.Array{};
         var buf: [16]u8 = undefined;
         while (try cur.nextElement(&arr)) {
-            const tok = try (try cur.text()).view(&buf);
-            if (std.ascii.eqlIgnoreCase(tok, "ctrl") or std.ascii.eqlIgnoreCase(tok, "control")) mods.ctrl = true;
-            if (std.ascii.eqlIgnoreCase(tok, "shift")) mods.shift = true;
-            if (std.ascii.eqlIgnoreCase(tok, "alt") or std.ascii.eqlIgnoreCase(tok, "option")) mods.alt = true;
-            if (std.ascii.eqlIgnoreCase(tok, "super") or std.ascii.eqlIgnoreCase(tok, "cmd") or std.ascii.eqlIgnoreCase(tok, "meta")) mods.super = true;
+            _ = mods.applyName(try (try cur.text()).view(&buf));
         }
         return mods;
     }
@@ -581,13 +625,12 @@ pub const AgentSession = struct {
 
     const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, move_to, args };
 
-    fn parseStepField(spec: *StepSpec, cur: *cursor_mod.Cursor, field: StepField) !void {
-        const allocator = cur.a;
-        switch (field) {
+    fn parseStepField(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor, spec: *StepSpec, f: StepField) !void {
+        switch (f) {
             .action => {
                 const name = try cur.text();
                 const view = try name.view(&spec.action_buf);
-                // Batch entries move when the list grows. Keep escaped names out of its inline buffer.
+                // Specs are copied after parsing, so escaped names cannot stay in the inline buffer.
                 if (name.raw.len != name.len) spec.decoded_action = try allocator.dupe(u8, view);
                 spec.action = spec.decoded_action orelse view;
             },
@@ -599,10 +642,10 @@ pub const AgentSession = struct {
             .key => spec.key_name = try cur.optString(),
             .text => spec.text = try cur.optString(),
             .value => spec.value = try cur.optString(),
-            .delta => spec.delta = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
+            .delta => spec.delta = try readClampedDelta(cur),
             .mods => spec.mods = try parseModsArray(cur),
-            .dx => spec.dx = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
-            .dy => spec.dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
+            .dx => spec.dx = try readClampedDelta(cur),
+            .dy => spec.dy = try readClampedDelta(cur),
             .steps => spec.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1),
             .move_to => spec.move_to = try readUv(cur),
             .from => if (try readPair(cur, f32, spec.from_uv)) |uv| {
@@ -610,6 +653,20 @@ pub const AgentSession = struct {
             },
             .args => try parseArgsArray(allocator, cur, &spec.args),
         }
+    }
+
+    fn readClampedDelta(cur: *cursor_mod.Cursor) !f32 {
+        const v = (try cur.real32()) orelse return error.InvalidActionParam;
+        return std.math.clamp(v, -MAX_ACTION_DELTA, MAX_ACTION_DELTA);
+    }
+
+    fn parseStepObject(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor) !StepSpec {
+        var spec: StepSpec = .{};
+        errdefer spec.deinit(allocator);
+        var obj = cursor_mod.Object{};
+        defer obj.deinit(allocator);
+        while (try cur.field(StepField, &obj)) |f| try parseStepField(allocator, cur, &spec, f);
+        return spec;
     }
 
     fn writeSnapshotObject(
@@ -631,26 +688,22 @@ pub const AgentSession = struct {
             try writer.writeAll(",\"png\":");
             try std.json.Stringify.encodeJsonString(p, .{}, writer);
         }
-        if (probes.len > 0) {
-            if (backend.probe_pixel) |probe_fn| {
-                try writer.writeAll(",\"probes\":[");
-                for (probes, 0..) |pt, pi| {
-                    if (pi > 0) try writer.writeByte(',');
-                    const px = probe_fn(backend.ctx, pt[0], pt[1], &self.semantics);
-                    try writer.print("[{d},{d},{d},{d}]", .{ px[0], px[1], px[2], px[3] });
-                }
-                try writer.writeByte(']');
-            }
-        }
+        if (probes.len > 0) try self.writeProbesJson(backend, probes, writer);
         try writer.writeAll(",\"nodes\":");
         try self.semantics.writeNodesJson(writer, include_hidden);
         try writer.writeByte('}');
     }
 
-    const StepOutcome = struct {
-        err_code: ?[]const u8 = null,
-        hit_pos: ?[2]f32 = null,
-    };
+    fn writeProbesJson(self: *AgentSession, backend: BackendHooks, probes: []const [2]i32, writer: *std.Io.Writer) !void {
+        const probe_fn = backend.probe_pixel orelse return;
+        try writer.writeAll(",\"probes\":[");
+        for (probes, 0..) |pt, pi| {
+            if (pi > 0) try writer.writeByte(',');
+            const px = probe_fn(backend.ctx, pt[0], pt[1], &self.semantics);
+            try writer.print("[{d},{d},{d},{d}]", .{ px[0], px[1], px[2], px[3] });
+        }
+        try writer.writeByte(']');
+    }
 
     fn checkPolicy(self: *const AgentSession, node: ?*const semantics_mod.ResolvedNode, step: *const StepSpec) bool {
         const gate = self.allow orelse return true;
@@ -665,151 +718,198 @@ pub const AgentSession = struct {
         });
     }
 
-    fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
-        if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
-        const Kind = enum { click, drag, wheel, key, text, focus, adjust, custom, move_to };
-        // Every previously valid custom action name, including "move_to", stays app-owned.
-        const kind: Kind = if (step.action.len == 0 and step.move_to != null)
-            .move_to
-        else if (std.mem.eql(u8, step.action, "move_to"))
-            .custom
-        else
-            std.meta.stringToEnum(Kind, step.action) orelse .custom;
-        switch (kind) {
-            .move_to, .click, .drag => if (self.pointer_capture != .none and
-                (kind == .move_to or self.press_source != .agent)) return .{ .err_code = "pointer_busy" },
-            else => {},
-        }
-        switch (kind) {
-            .key => if (step.key_name == null) return .{ .err_code = "missing_key" },
-            .text => if (step.text == null and step.value == null) return .{ .err_code = "missing_text" },
-            .custom => if (step.action.len == 0 or self.app.on_action == null) return .{ .err_code = "unknown_action" },
-            else => if (step.target == null) return .{ .err_code = "missing_target" },
-        }
-
-        var revealed_id: ?[]u8 = null;
-        defer if (revealed_id) |id| self.allocator.free(id);
-        const target: ?*const semantics_mod.ResolvedNode = if (step.target) |query| resolve: {
-            while (true) {
-                const node = switch (self.semantics.resolveTarget(query)) {
-                    .found => |n| n,
-                    .not_found => return .{ .err_code = "target_not_found" },
-                    .ambiguous => return .{ .err_code = "target_ambiguous" },
-                };
-                if (revealed_id) |id| if (!std.mem.eql(u8, id, node.id)) return .{ .err_code = "target_not_found" };
-                if (!node.visible and (revealed_id != null or self.app.scroll_into_view == null)) return .{ .err_code = "target_clipped" };
-                if (node.occluded) return .{ .err_code = "target_occluded" };
-                if (node.disabled) return .{ .err_code = "target_disabled" };
-                const supported = switch (kind) {
-                    .click => node.actions.click,
-                    .drag => node.actions.drag,
-                    .text => node.actions.text,
-                    .focus => node.actions.focus,
-                    .adjust => node.actions.adjust,
-                    else => true,
-                };
-                if (!supported) return .{ .err_code = "action_not_supported" };
-                if (node.visible) break :resolve node;
-                if (!self.checkPolicy(node, step)) return .{ .err_code = "action_refused" };
-                revealed_id = self.allocator.dupe(u8, node.id) catch return .{ .err_code = "out_of_memory" };
-                if (!self.app.scroll_into_view.?(self.app.ctx, node)) return .{ .err_code = "target_clipped" };
-                self.renderCurrent(backend);
-                if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
-            }
-        } else null;
-        if (!self.checkPolicy(target, step)) return .{ .err_code = "action_refused" };
-
-        switch (kind) {
-            .click, .drag, .wheel, .move_to => {
-                const node = target.?;
-                const hit_box = node.visible_bounds;
-                const uv = if (kind == .move_to) step.move_to.? else step.from_uv;
-                const start_x = hit_box.x + hit_box.w * uv[0];
-                const start_y = hit_box.y + hit_box.h * uv[1];
-                var allow_viewport = false;
-                if (node.role.isViewport()) {
-                    const node_clay_id = self.semantics.clayIdForNode(node);
-                    const allowed = if (node_clay_id != 0)
-                        self.semantics.canRouteToViewportTarget(self.layout_ctx, node_clay_id, start_x, start_y)
-                    else
-                        self.semantics.canRouteToViewport(start_x, start_y);
-                    if (!allowed) return .{ .err_code = "target_occluded" };
-                    allow_viewport = true;
-                }
-
-                if (kind == .wheel or kind == .move_to) {
-                    const delta = if (kind == .wheel) [2]f32{ step.dx, step.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
-                    self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, step.mods, allow_viewport);
-                    self.stepOne(backend);
-                    return .{ .hit_pos = .{ start_x, start_y } };
-                }
-
-                self.releaseActivePointer(.{ .backend = backend });
-                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
-                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_down, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
-                if (kind == .drag) {
-                    const fsteps: f32 = @floatFromInt(step.steps);
-                    for (1..step.steps + 1) |si| {
-                        const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 0, step.mods, allow_viewport);
-                        self.stepOne(backend);
-                    }
-                } else {
-                    // Hold pointer_down across one layout/update tick so Clay hover/pressed states match live clicks.
-                    self.stepOne(backend);
-                }
-                const end_x = if (kind == .drag) start_x + step.dx else start_x;
-                const end_y = if (kind == .drag) start_y + step.dy else start_y;
-                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_up, end_x, end_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
-                self.stepOne(backend);
-                return .{ .hit_pos = .{ start_x, start_y } };
-            },
-            .key => {
-                const chord = host_mod.KeyShortcut.parse(step.key_name.?);
-                const mods = host_mod.Modifiers{
-                    .shift = chord.mods.shift or step.mods.shift,
-                    .ctrl = chord.mods.ctrl or step.mods.ctrl,
-                    .alt = chord.mods.alt or step.mods.alt,
-                    .super = chord.mods.super or step.mods.super,
-                };
-                if (self.app.on_event) |cb| {
-                    cb(self.app.ctx, .{ .key_down = .{ .key = chord.key, .repeat = false, .mods = mods, .source = .agent } });
-                    cb(self.app.ctx, .{ .key_up = .{ .key = chord.key, .mods = mods, .source = .agent } });
-                }
-                self.stepOne(backend);
-                return .{};
-            },
-            .text => {
-                const txt = step.text orelse step.value.?;
-                if (target != null and self.app.on_action != null) {
-                    return self.semanticAction(backend, step, target, txt, null);
-                }
-                if (self.app.on_event) |cb| {
-                    cb(self.app.ctx, .{ .text_input = .{ .text = txt, .source = .agent } });
-                }
-                self.stepOne(backend);
-                return .{};
-            },
-            .focus, .adjust => return self.semanticAction(backend, step, target, step.value, step.delta),
-            .custom => return self.semanticAction(backend, step, target, step.value orelse step.text, step.delta),
-        }
+    fn validateTarget(self: *const AgentSession, tid: []const u8, req: RequiredAction, allow_clipped: bool) TargetCheck {
+        const node = switch (self.semantics.resolveTarget(tid)) {
+            .found => |n| n,
+            .not_found => return .{ .err = "target_not_found" },
+            .ambiguous => return .{ .err = "target_ambiguous" },
+        };
+        if (!node.visible and !allow_clipped) return .{ .err = "target_clipped" };
+        if (node.occluded) return .{ .err = "target_occluded" };
+        if (node.disabled) return .{ .err = "target_disabled" };
+        const supported = switch (req) {
+            .none => true,
+            .click => node.actions.click,
+            .drag => node.actions.drag,
+            .focus => node.actions.focus,
+            .adjust => node.actions.adjust,
+            .text => node.actions.text,
+        };
+        return if (supported) .{ .node = node } else .{ .err = "action_not_supported" };
     }
 
-    fn semanticAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, target: ?*const semantics_mod.ResolvedNode, value: ?[]const u8, delta: ?f32) StepOutcome {
-        const cb = self.app.on_action orelse return .{ .err_code = "action_not_handled" };
-        switch (cb(self.app.ctx, .{
-            .target = if (target) |n| n.id else "",
-            .action = step.action,
-            .value = value,
-            .delta = delta,
-            .args = step.args.items,
-        })) {
+    /// Validates a step target. A fully clipped one is offered once to `scroll_into_view`: the policy
+    /// sees it before anything scrolls, and after re-layout the query must still name a visible node
+    /// with the same id. Callers check the policy again on the returned node.
+    fn stepTarget(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, tid: []const u8, req: RequiredAction) TargetCheck {
+        const reveal = self.app.scroll_into_view;
+        const node = switch (self.validateTarget(tid, req, reveal != null)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (node.visible) return .{ .node = node };
+        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+        const id = self.allocator.dupe(u8, node.id) catch return .{ .err = "out_of_memory" };
+        defer self.allocator.free(id);
+        if (!reveal.?(self.app.ctx, node)) return .{ .err = "target_clipped" };
+        self.renderCurrent(backend);
+        if (self.semantics.truncated) return .{ .err = "semantic_tree_truncated" };
+        const again = switch (self.validateTarget(tid, req, true)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (!std.mem.eql(u8, again.id, id)) return .{ .err = "target_not_found" };
+        return if (again.visible) .{ .node = again } else .{ .err = "target_clipped" };
+    }
+
+    fn invokeSemanticAction(self: *AgentSession, backend: BackendHooks, cb: @typeInfo(@FieldType(AppCallbacks, "on_action")).optional.child, act: SemanticAction) StepOutcome {
+        return switch (cb(self.app.ctx, act)) {
             .ok => {
                 self.stepOne(backend);
-                return .{};
+                return .{ .ok = null };
             },
-            .err => |msg| return .{ .err_code = msg },
+            .err => |msg| .{ .err = msg },
+        };
+    }
+
+    fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+        if (self.semantics.truncated) return .{ .err = "semantic_tree_truncated" };
+        if (step.action.len == 0 and step.move_to != null) return self.execPointerAction(backend, .hover, step);
+        const kind = std.meta.stringToEnum(BuiltinAction, step.action) orelse return self.execCustomAction(backend, step);
+        return switch (kind) {
+            inline .click, .drag, .wheel => |k| self.execPointerAction(backend, @field(PointerAction, @tagName(k)), step),
+            .key => self.execKeyAction(backend, step),
+            .text => self.execTextAction(backend, step),
+            .focus, .adjust => self.execRequiredSemanticAction(backend, kind, step),
+        };
+    }
+
+    fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: PointerAction, step: *const StepSpec) StepOutcome {
+        // Hover never interrupts a press; clicks and drags only replace an earlier agent press.
+        if (kind != .wheel and self.pointer_capture != .none and (kind == .hover or self.press_source != .agent)) return .{ .err = "pointer_busy" };
+        const tid = step.target orelse return .{ .err = "missing_target" };
+        const req: RequiredAction = switch (kind) {
+            .click => .click,
+            .drag => .drag,
+            else => .none,
+        };
+        const node = switch (self.stepTarget(backend, step, tid, req)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+
+        const hit_box = node.visible_bounds;
+        const uv = if (kind == .hover) step.move_to.? else step.from_uv;
+        const start_x = hit_box.x + hit_box.w * uv[0];
+        const start_y = hit_box.y + hit_box.h * uv[1];
+        const allow_viewport = node.role.isViewport();
+        if (allow_viewport) {
+            const cid = self.semantics.clayIdForNode(node);
+            const ok = if (cid != 0) self.semantics.canRouteToViewportTarget(self.layout_ctx, cid, start_x, start_y) else self.semantics.canRouteToViewport(start_x, start_y);
+            if (!ok) return .{ .err = "target_occluded" };
         }
+        if (kind == .wheel or kind == .hover) {
+            const delta = if (kind == .wheel) [2]f32{ step.dx, step.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
+            self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, step.mods, allow_viewport);
+            self.stepOne(backend);
+            return .{ .ok = .{ start_x, start_y } };
+        }
+        self.runClickOrDrag(backend, kind == .drag, start_x, start_y, step, allow_viewport);
+        return .{ .ok = .{ start_x, start_y } };
+    }
+
+    fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, is_drag: bool, x: f32, y: f32, step: *const StepSpec, allow_vp: bool) void {
+        const route: InputRoute = .{ .backend = backend };
+        self.releaseActivePointer(route);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_down, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
+        if (is_drag) {
+            const fsteps: f32 = @floatFromInt(step.steps);
+            for (1..step.steps + 1) |si| {
+                const frac = @as(f32, @floatFromInt(si)) / fsteps;
+                self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x + step.dx * frac, y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 0, step.mods, allow_vp);
+                self.stepOne(backend);
+            }
+        } else {
+            self.stepOne(backend);
+        }
+        const ex = if (is_drag) x + step.dx else x;
+        const ey = if (is_drag) y + step.dy else y;
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_up, ex, ey, .{ 0, 0 }, 0, step.mods, allow_vp);
+        self.stepOne(backend);
+    }
+
+    fn execKeyAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+        const kname = step.key_name orelse return .{ .err = "missing_key" };
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        } else null;
+        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
+
+        const chord = host_mod.KeyShortcut.parse(kname);
+        const mods = host_mod.Modifiers.merge(chord.mods, step.mods);
+        if (self.app.on_event) |cb| {
+            cb(self.app.ctx, .{ .key_down = .{ .key = chord.key, .repeat = false, .mods = mods, .source = .agent } });
+            cb(self.app.ctx, .{ .key_up = .{ .key = chord.key, .mods = mods, .source = .agent } });
+        }
+        self.stepOne(backend);
+        return .{ .ok = null };
+    }
+
+    fn execTextAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+        const txt = step.text orelse step.value orelse return .{ .err = "missing_text" };
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .text)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        } else null;
+        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
+
+        if (target_node) |tn| {
+            if (self.app.on_action) |cb| {
+                return self.invokeSemanticAction(backend, cb, .{ .target = tn.id, .action = "text", .value = txt, .args = step.args.items, .source = .agent });
+            }
+        }
+        if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = txt, .source = .agent } });
+        self.stepOne(backend);
+        return .{ .ok = null };
+    }
+
+    fn execRequiredSemanticAction(self: *AgentSession, backend: BackendHooks, kind: BuiltinAction, step: *const StepSpec) StepOutcome {
+        const tid = step.target orelse return .{ .err = "missing_target" };
+        const node = switch (self.stepTarget(backend, step, tid, if (kind == .focus) .focus else .adjust)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        };
+        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+        const cb = self.app.on_action orelse return .{ .err = "action_not_handled" };
+        return self.invokeSemanticAction(backend, cb, .{
+            .target = node.id,
+            .action = step.action,
+            .value = step.value,
+            .delta = step.delta,
+            .args = step.args.items,
+            .source = .agent,
+        });
+    }
+
+    fn execCustomAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+        if (step.action.len == 0) return .{ .err = "unknown_action" };
+        const cb = self.app.on_action orelse return .{ .err = "unknown_action" };
+        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
+            .node => |n| n,
+            .err => |e| return .{ .err = e },
+        } else null;
+        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
+        return self.invokeSemanticAction(backend, cb, .{
+            .target = if (target_node) |n| n.id else "",
+            .action = step.action,
+            .value = step.value orelse step.text,
+            .delta = step.delta,
+            .args = step.args.items,
+            .source = .agent,
+        });
     }
 
     /// Dispatches a raw-coordinate pointer or wheel event, routing to `backend.route_viewport_input`
@@ -829,27 +929,12 @@ pub const AgentSession = struct {
     }
 
     fn releaseActivePointer(self: *AgentSession, route: InputRoute) void {
-        if (self.pressed_buttons.count() == 0) {
-            self.pointer_capture = .none;
-            return;
-        }
-        const held = self.pressed_buttons;
+        const held = self.pointer_capture.heldButtons();
         var it = held.iterator(.{});
         while (it.next()) |btn_idx| {
-            self.dispatchPointerWithPolicy(
-                route,
-                self.press_source,
-                .pointer_up,
-                self.last_pointer_pos[0],
-                self.last_pointer_pos[1],
-                .{ 0, 0 },
-                @intCast(btn_idx),
-                .{},
-                null,
-            );
+            self.dispatchPointerWithPolicy(route, self.press_source, .pointer_up, self.last_pointer_pos[0], self.last_pointer_pos[1], .{ 0, 0 }, @intCast(btn_idx), .{}, null);
         }
         self.pointer_capture = .none;
-        self.pressed_buttons = .empty;
     }
 
     /// Inject a trusted logical-coordinate host event without advancing simulation. Source comes
@@ -866,6 +951,51 @@ pub const AgentSession = struct {
         }
     }
 
+    const ViewportRouteDecision = struct { try_viewport: bool, owned_by_viewport: bool, started_capture: bool };
+
+    fn updateCapture(
+        self: *AgentSession,
+        kind: @FieldType(viewport_mod.ViewportInput, "kind"),
+        button: u8,
+        default_allow: bool,
+    ) ViewportRouteDecision {
+        switch (kind) {
+            .wheel => return .{ .try_viewport = default_allow, .owned_by_viewport = false, .started_capture = false },
+            .pointer_move => return switch (self.pointer_capture) {
+                .viewport => .{ .try_viewport = true, .owned_by_viewport = true, .started_capture = false },
+                .app => .{ .try_viewport = false, .owned_by_viewport = false, .started_capture = false },
+                .none => .{ .try_viewport = default_allow, .owned_by_viewport = false, .started_capture = false },
+            },
+            .pointer_down => {
+                if (self.pointer_capture != .none) {
+                    self.pointer_capture.setButton(button);
+                    const vp_owned = self.pointer_capture == .viewport;
+                    return .{ .try_viewport = vp_owned, .owned_by_viewport = vp_owned, .started_capture = false };
+                }
+                var set: ButtonSet = .empty;
+                set.set(button);
+                self.pointer_capture = if (default_allow) .{ .viewport = set } else .{ .app = set };
+                return .{ .try_viewport = default_allow, .owned_by_viewport = false, .started_capture = true };
+            },
+            .pointer_up => {
+                const prev_tag = std.meta.activeTag(self.pointer_capture);
+                self.pointer_capture.unsetButton(button);
+                return switch (prev_tag) {
+                    .viewport => .{ .try_viewport = true, .owned_by_viewport = true, .started_capture = false },
+                    .app => .{ .try_viewport = false, .owned_by_viewport = false, .started_capture = false },
+                    .none => .{ .try_viewport = default_allow, .owned_by_viewport = false, .started_capture = false },
+                };
+            },
+        }
+    }
+
+    fn routeToViewport(self: *AgentSession, route: InputRoute, source: host_mod.InputSource, kind: @FieldType(viewport_mod.ViewportInput, "kind"), x: f32, y: f32, delta: [2]f32, button: u8, mods: host_mod.Modifiers) bool {
+        return switch (route) {
+            .renderer => |r| r.routeViewportInputCheckedWithSource(self.layout_ctx, &self.semantics, kind, x, y, delta, button, @backingInt(mods), source),
+            .backend => |b| if (b.route_viewport_input) |cb| cb(b.ctx, kind, x, y, delta, button, @backingInt(mods), source) else false,
+        };
+    }
+
     fn dispatchPointerWithPolicy(
         self: *AgentSession,
         route: InputRoute,
@@ -878,47 +1008,36 @@ pub const AgentSession = struct {
         mods: host_mod.Modifiers,
         allow_viewport_override: ?bool,
     ) void {
+        // A press belongs to the source that started it until every button is up.
         if (kind != .wheel and self.pointer_capture != .none and self.press_source != source) return;
-        if (kind != .wheel) {
-            self.last_pointer_pos = .{ x, y };
-        }
-        const previous = if (kind == .wheel) .none else self.pointer_capture;
-        const first_press = kind == .pointer_down and previous == .none;
-        switch (kind) {
-            .pointer_down => {
-                self.pressed_buttons.set(button);
-                if (first_press) self.press_source = source;
-            },
-            .pointer_up => {
-                self.pressed_buttons.unset(button);
-                if (self.pressed_buttons.count() == 0) self.pointer_capture = .none;
-            },
-            else => {},
-        }
-        if (kind != .wheel) self.layout_ctx.setPointerState(x, y, self.pressed_buttons.count() != 0 or (kind == .pointer_move and button != 0));
+        if (kind != .wheel) self.last_pointer_pos = .{ x, y };
+        if (kind == .pointer_down and self.pointer_capture == .none) self.press_source = source;
+        const default_allow = allow_viewport_override orelse (!self.semantics.truncated and switch (route) {
+            .renderer => true, // `routeViewportInputChecked` gates occlusion per viewport
+            .backend => |b| b.viewport_input_gated or self.semantics.canRouteToViewport(x, y),
+        });
+        const decision = self.updateCapture(kind, button, default_allow);
 
-        const try_viewport = switch (previous) {
-            .viewport => true,
-            .app => false,
-            .none => allow_viewport_override orelse (!self.semantics.truncated and switch (route) {
-                .renderer => true,
-                .backend => |b| b.viewport_input_gated or self.semantics.canRouteToViewport(x, y),
-            }),
-        };
-        const consumed = try_viewport and switch (route) {
-            .renderer => |renderer| renderer.routeViewportInputCheckedWithSource(self.layout_ctx, &self.semantics, kind, x, y, delta, button, @backingInt(mods), source),
-            .backend => |b| if (b.route_viewport_input) |cb| cb(b.ctx, kind, x, y, delta, button, @backingInt(mods), source) else false,
-        };
-        if (first_press) self.pointer_capture = if (consumed) .viewport else .app;
-        if (consumed or previous == .viewport) return;
+        if (kind != .wheel) {
+            const down = kind == .pointer_down or self.pointer_capture.anyHeld() or (kind == .pointer_move and button != 0);
+            self.layout_ctx.setPointerState(x, y, down);
+        }
+        if (decision.try_viewport) {
+            if (self.routeToViewport(route, source, kind, x, y, delta, button, mods)) return;
+            if (decision.owned_by_viewport) return;
+            if (decision.started_capture) switch (self.pointer_capture) {
+                .viewport => |set| self.pointer_capture = .{ .app = set },
+                else => {},
+            };
+        }
         const cb = self.app.on_event orelse return;
         const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
-        switch (kind) {
-            .pointer_move => cb(self.app.ctx, .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } }),
-            .pointer_down => cb(self.app.ctx, .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } }),
-            .pointer_up => cb(self.app.ctx, .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } }),
-            .wheel => cb(self.app.ctx, .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = source } }),
-        }
+        cb(self.app.ctx, switch (kind) {
+            .pointer_move => .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } },
+            .pointer_down => .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
+            .pointer_up => .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
+            .wheel => .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = source } },
+        });
     }
 
     fn restoreExportState(self: *AgentSession, backend: BackendHooks, prev: ViewportInfo, prev_frame: u64, prev_offset: f64, sought_time: bool) !void {
@@ -930,9 +1049,7 @@ pub const AgentSession = struct {
         if (resized_back or sought_time) self.renderCurrent(backend);
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
-    /// and writes the single-line JSON response to `writer`.
-    pub fn handleCommandJson(self: *AgentSession, backend: BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
+    fn parseCommandReq(self: *AgentSession, cur: *cursor_mod.Cursor, default_dpr: f32) !CommandReq {
         const ReqField = enum {
             op,
             png,
@@ -961,55 +1078,17 @@ pub const AgentSession = struct {
             from,
             move_to,
         };
-        const Req = struct {
-            op_buf: [32]u8 = undefined,
-            op: []const u8 = "",
-            png_path: ?[]u8 = null,
-            include_hidden: bool = false,
-            include_snapshot: bool = false,
-            probes: std.ArrayList([2]i32) = .empty,
-            single: StepSpec = .{},
-            batch: std.ArrayList(StepSpec) = .empty,
-            has_batch: bool = false,
-            frames: ?u64 = null,
-            time_ms: ?f64 = null,
-            do_settle: bool = false,
-            max_frames: u64 = 180,
-            width: ?i32 = null,
-            height: ?i32 = null,
-            dpr: f32,
-
-            fn deinit(r: *@This(), a: std.mem.Allocator) void {
-                if (r.png_path) |p| a.free(p);
-                r.probes.deinit(a);
-                r.single.deinit(a);
-                for (r.batch.items) |*s| s.deinit(a);
-                r.batch.deinit(a);
-            }
-        };
-
-        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
-        cur.space();
-        if (!try cur.begin('{')) return writeErr(writer, "invalid_json");
+        var req = CommandReq{ .dpr = default_dpr };
+        errdefer req.deinit(self.allocator);
         var obj = cursor_mod.Object{};
         defer obj.deinit(self.allocator);
-        const vp_before = backend.viewport_info(backend.ctx);
-        var req = Req{ .dpr = vp_before.dpr };
-        defer req.deinit(self.allocator);
 
         while (try cur.field(ReqField, &obj)) |f| switch (f) {
             .op => req.op = try (try cur.text()).view(&req.op_buf),
             .png => req.png_path = try cur.optString(),
             .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
             .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
-            .probe => if (try cur.begin('[')) {
-                var arr = cursor_mod.Array{};
-                while (try cur.nextElement(&arr)) {
-                    const pt = (try readPair(&cur, i32, .{ 0, 0 })) orelse continue;
-                    if (req.probes.items.len >= MAX_PROBES_PER_SNAPSHOT) return error.TooManyProbes;
-                    try req.probes.append(self.allocator, pt);
-                }
-            },
+            .probe => try self.parseProbesArray(cur, &req.probes),
             .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
             .time_ms => req.time_ms = try cur.real(),
             .settle => req.do_settle = (try cur.boolean()) orelse false,
@@ -1017,162 +1096,210 @@ pub const AgentSession = struct {
             .width => req.width = try cur.signed(i32),
             .height => req.height = try cur.signed(i32),
             .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
-            .steps => {
-                // `"steps"` is overloaded cleanly: integer for drag steps, array for multi-step batched `act`.
-                if (cur.rest.len > 0 and cur.rest[0] == '[') {
-                    _ = try cur.begin('[');
-                    req.has_batch = true;
-                    var arr = cursor_mod.Array{};
-                    while (try cur.nextElement(&arr)) {
-                        if (req.batch.items.len >= MAX_BATCH_STEPS) return error.TooManySteps;
-                        if (!try cur.begin('{')) return error.InvalidActionParam;
-                        const step = try req.batch.addOne(self.allocator);
-                        step.* = .{};
-                        var fields = cursor_mod.Object{};
-                        defer fields.deinit(self.allocator);
-                        while (try cur.field(StepField, &fields)) |field| try parseStepField(step, &cur, field);
-                    }
-                } else {
-                    try parseStepField(&req.single, &cur, .steps);
-                }
+            .steps => try self.parseStepsField(cur, &req),
+            inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
+                try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
             },
-            inline else => |field| try parseStepField(&req.single, &cur, @field(StepField, @tagName(field))),
         };
+        return req;
+    }
 
-        switch (std.meta.stringToEnum(enum { snapshot, seek, resize, export_frame, act }, req.op) orelse return writeErr(writer, "unknown_op")) {
-            .snapshot => {
-                if (self.clock.frame_index == 0) self.stepOne(backend);
-                if (self.semantics.truncated and (req.png_path != null or req.probes.items.len > 0)) {
-                    return writeErr(writer, "semantic_tree_truncated");
-                }
-                if (req.png_path) |p| {
-                    const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
-                    try cap(backend.ctx, p, &self.semantics);
-                }
-                try self.writeSnapshotObject(backend, req.png_path, req.include_hidden, req.probes.items, writer);
-                try writer.writeByte('\n');
-            },
-            .seek => {
-                var steps_taken: u64 = 0;
-                if (req.time_ms) |ms| {
-                    self.seekTimeMs(backend, ms);
-                    steps_taken = 1;
-                    if (req.do_settle) steps_taken += self.settleInternal(backend, req.max_frames, false);
-                } else {
-                    if (req.frames) |n| {
-                        self.seekFrames(backend, n);
-                        steps_taken = n;
-                    }
-                    if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
-                }
-                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
-                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
-                try writer.writeAll("}\n");
-            },
-            .resize => {
-                const nw = req.width orelse return writeErr(writer, "missing_dimensions");
-                const nh = req.height orelse return writeErr(writer, "missing_dimensions");
-                try backend.resize(backend.ctx, nw, nh, req.dpr);
-                self.stepOne(backend);
-                const vp = backend.viewport_info(backend.ctx);
-                try writer.print("{{\"ok\":true,\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}}", .{ vp.width, vp.height, vp.dpr });
-                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
-                try writer.writeAll("}\n");
-            },
-            .export_frame => {
-                const p = req.png_path orelse return writeErr(writer, "missing_png_path");
-                const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
-                if ((req.width != null) != (req.height != null)) return writeErr(writer, "missing_dimensions");
-                if (req.time_ms == null) self.syncFromLiveClock();
-                const prev_vp = backend.viewport_info(backend.ctx);
-                const prev_frame = self.clock.frame_index;
-                const prev_offset = self.time_offset_secs;
-                const start_ns = tmp_name.monotonicNs();
-
-                var restored = false;
-                errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null) catch {};
-                self.exporting = true;
-                defer self.exporting = false;
-                if (req.width != null or req.dpr != prev_vp.dpr) {
-                    try backend.resize(backend.ctx, req.width orelse prev_vp.width, req.height orelse prev_vp.height, req.dpr);
-                }
-                if (req.time_ms) |ms| {
-                    self.seekTimeMs(backend, ms);
-                } else {
-                    self.stepOne(backend);
-                }
-                const exported_frame = self.clock.frame_index;
-                if (self.semantics.truncated) {
-                    restored = true;
-                    try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
-                    return writeErr(writer, "semantic_tree_truncated");
-                }
-                try cap(backend.ctx, p, &self.semantics);
-                const end_ns = tmp_name.monotonicNs();
-                const render_ms = loop_mod.FrameTelemetry.nsToMs(end_ns -| start_ns);
-
-                restored = true;
-                try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
-                try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{exported_frame});
-                try std.json.Stringify.encodeJsonString(p, .{}, writer);
-                try writer.print(",\"render_ms\":{d:.2}}}\n", .{render_ms});
-            },
-            .act => {
-                if (self.clock.frame_index == 0) self.stepOne(backend);
-                var diff = try SemanticDiff.capture(self.allocator, &self.semantics);
-                defer diff.deinit();
-
-                var failed_code: ?[]const u8 = null;
-                var failed_step_idx: ?usize = null;
-                var last_hit: ?[2]f32 = null;
-                var steps_executed: usize = 0;
-
-                const steps: []const StepSpec = if (req.has_batch) req.batch.items else (&req.single)[0..1];
-                {
-                    const batch = req.has_batch and steps.len != 0;
-                    if (batch) if (self.app.on_batch_begin) |begin| begin(self.app.ctx, .{ .step_count = steps.len });
-                    defer if (batch) {
-                        if (self.app.on_batch_end) |end| end(self.app.ctx, .{
-                            .step_count = steps.len,
-                            .steps_executed = steps_executed,
-                            .ok = failed_code == null,
-                            .failed_step = failed_step_idx,
-                            .error_code = failed_code,
-                        });
-                    };
-                    for (steps, 0..) |*step, i| {
-                        const outcome = self.executeStep(backend, step);
-                        if (outcome.hit_pos) |pos| last_hit = pos;
-                        if (outcome.err_code) |code| {
-                            failed_code = code;
-                            if (batch) failed_step_idx = i;
-                            break;
-                        }
-                        steps_executed += 1;
-                    }
-                }
-
-                if (failed_code) |ec| {
-                    try writer.writeAll("{\"ok\":false,\"error\":");
-                    try std.json.Stringify.encodeJsonString(ec, .{}, writer);
-                    if (failed_step_idx) |idx| try writer.print(",\"failed_step\":{d}", .{idx});
-                    try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{ steps_executed, self.clock.frame_index, self.settled });
-                } else {
-                    try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
-                    if (last_hit) |hp| try writer.print(",\"hit_pos\":[{d:.1},{d:.1}]", .{ hp[0], hp[1] });
-                    if (req.has_batch) try writer.print(",\"steps_executed\":{d}", .{steps_executed});
-                    try writer.print(",\"settled\":{}", .{self.settled});
-                }
-                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
-                try writer.writeAll(",\"changes\":");
-                try diff.writeChangesJson(&self.semantics, writer);
-                if (req.include_snapshot) {
-                    try writer.writeAll(",\"snapshot\":");
-                    try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
-                }
-                try writer.writeAll("}\n");
-            },
+    fn parseProbesArray(self: *AgentSession, cur: *cursor_mod.Cursor, out: *std.ArrayList([2]i32)) !void {
+        if (!try cur.begin('[')) return;
+        var arr = cursor_mod.Array{};
+        while (try cur.nextElement(&arr)) {
+            const pt = (try readPair(cur, i32, .{ 0, 0 })) orelse continue;
+            if (out.items.len >= MAX_PROBES_PER_SNAPSHOT) return error.TooManyProbes;
+            try out.append(self.allocator, pt);
         }
+    }
+
+    fn parseStepsField(self: *AgentSession, cur: *cursor_mod.Cursor, req: *CommandReq) !void {
+        // `"steps"` is overloaded: integer for drag steps, array for multi-step batched `act`.
+        if (cur.rest.len > 0 and cur.rest[0] == '[') {
+            _ = try cur.begin('[');
+            req.has_batch = true;
+            var arr = cursor_mod.Array{};
+            while (try cur.nextElement(&arr)) {
+                if (req.batch.items.len >= MAX_BATCH_STEPS) return error.TooManySteps;
+                if (!try cur.begin('{')) return error.InvalidActionParam;
+                var spec = try parseStepObject(self.allocator, cur);
+                errdefer spec.deinit(self.allocator);
+                try req.batch.append(self.allocator, spec);
+            }
+        } else {
+            req.single.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1);
+        }
+    }
+
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
+    /// and writes the single-line JSON response to `writer`.
+    pub fn handleCommandJson(self: *AgentSession, backend: BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
+        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
+        cur.space();
+        if (!try cur.begin('{')) return writeErr(writer, "invalid_json");
+        var req = try self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr);
+        defer req.deinit(self.allocator);
+
+        const op = std.meta.stringToEnum(Op, req.op) orelse return writeErr(writer, "unknown_op");
+        switch (op) {
+            .snapshot => try self.execSnapshot(backend, &req, writer),
+            .seek => try self.execSeek(backend, &req, writer),
+            .resize => try self.execResize(backend, &req, writer),
+            .export_frame => try self.execExportFrame(backend, &req, writer),
+            .act => try self.execAct(backend, &req, writer),
+        }
+    }
+
+    fn execSnapshot(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        if (self.clock.frame_index == 0) self.stepOne(backend);
+        if (self.semantics.truncated and (req.png_path != null or req.probes.items.len > 0)) {
+            return writeErr(writer, "semantic_tree_truncated");
+        }
+        if (req.png_path) |p| {
+            const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
+            try cap(backend.ctx, p, &self.semantics);
+        }
+        try self.writeSnapshotObject(backend, req.png_path, req.include_hidden, req.probes.items, writer);
+        try writer.writeByte('\n');
+    }
+
+    fn execSeek(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        var steps_taken: u64 = 0;
+        if (req.time_ms) |ms| {
+            self.seekTimeMs(backend, ms);
+            steps_taken = 1;
+            if (req.do_settle) steps_taken += self.settleInternal(backend, req.max_frames, false);
+        } else {
+            if (req.frames) |n| {
+                self.seekFrames(backend, n);
+                steps_taken = n;
+            }
+            if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
+        }
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
+    }
+
+    fn execResize(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const nw = req.width orelse return writeErr(writer, "missing_dimensions");
+        const nh = req.height orelse return writeErr(writer, "missing_dimensions");
+        try backend.resize(backend.ctx, nw, nh, req.dpr);
+        self.stepOne(backend);
+        const vp = backend.viewport_info(backend.ctx);
+        try writer.print("{{\"ok\":true,\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}}", .{ vp.width, vp.height, vp.dpr });
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
+    }
+
+    fn execExportFrame(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const p = req.png_path orelse return writeErr(writer, "missing_png_path");
+        const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
+        if ((req.width != null) != (req.height != null)) return writeErr(writer, "missing_dimensions");
+        if (req.time_ms == null) self.syncFromLiveClock();
+
+        const prev_vp = backend.viewport_info(backend.ctx);
+        const prev_frame = self.clock.frame_index;
+        const prev_offset = self.time_offset_secs;
+        const start_ns = tmp_name.monotonicNs();
+        var restored = false;
+        errdefer if (!restored) self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null) catch {};
+        self.exporting = true;
+        defer self.exporting = false;
+
+        if (req.width != null or req.dpr != prev_vp.dpr) {
+            try backend.resize(backend.ctx, req.width orelse prev_vp.width, req.height orelse prev_vp.height, req.dpr);
+        }
+        if (req.time_ms) |ms| self.seekTimeMs(backend, ms) else self.stepOne(backend);
+
+        const exported_frame = self.clock.frame_index;
+        if (self.semantics.truncated) {
+            restored = true;
+            try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
+            return writeErr(writer, "semantic_tree_truncated");
+        }
+        try cap(backend.ctx, p, &self.semantics);
+        const render_ms = loop_mod.FrameTelemetry.nsToMs(tmp_name.monotonicNs() -| start_ns);
+        restored = true;
+        try self.restoreExportState(backend, prev_vp, prev_frame, prev_offset, req.time_ms != null);
+
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"png\":", .{exported_frame});
+        try std.json.Stringify.encodeJsonString(p, .{}, writer);
+        try writer.print(",\"render_ms\":{d:.2}}}\n", .{render_ms});
+    }
+
+    const ActSummary = struct {
+        failed_code: ?[]const u8 = null,
+        failed_step: ?usize = null,
+        last_hit: ?[2]f32 = null,
+        steps_executed: usize = 0,
+    };
+
+    fn execAct(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        if (self.clock.frame_index == 0) self.stepOne(backend);
+        var diff = try SemanticDiff.capture(self.allocator, &self.semantics);
+        defer diff.deinit();
+
+        const summary = if (req.has_batch) self.runBatchAct(backend, req.batch.items) else self.runSingleAct(backend, &req.single);
+        try self.writeActResponse(backend, req, &diff, summary, writer);
+    }
+
+    fn runBatchAct(self: *AgentSession, backend: BackendHooks, steps: []const StepSpec) ActSummary {
+        var res = ActSummary{};
+        if (steps.len == 0) return res;
+        if (self.app.on_batch_begin) |begin_fn| begin_fn(self.app.ctx, .{ .step_count = steps.len, .source = .agent });
+        defer if (self.app.on_batch_end) |end_fn| end_fn(self.app.ctx, .{
+            .step_count = steps.len,
+            .steps_executed = res.steps_executed,
+            .ok = res.failed_code == null,
+            .failed_step = res.failed_step,
+            .error_code = res.failed_code,
+            .source = .agent,
+        });
+        for (steps, 0..) |*st, idx| {
+            switch (self.executeStep(backend, st)) {
+                .ok => |hp| {
+                    if (hp) |p| res.last_hit = p;
+                    res.steps_executed += 1;
+                },
+                .err => |ec| {
+                    res.failed_code = ec;
+                    res.failed_step = idx;
+                    break;
+                },
+            }
+        }
+        return res;
+    }
+
+    fn runSingleAct(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) ActSummary {
+        return switch (self.executeStep(backend, step)) {
+            .ok => |hp| .{ .last_hit = hp, .steps_executed = 1 },
+            .err => |ec| .{ .failed_code = ec },
+        };
+    }
+
+    fn writeActResponse(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, diff: *const SemanticDiff, s: ActSummary, writer: *std.Io.Writer) !void {
+        if (s.failed_code) |ec| {
+            try writer.writeAll("{\"ok\":false,\"error\":");
+            try std.json.Stringify.encodeJsonString(ec, .{}, writer);
+            if (s.failed_step) |idx| try writer.print(",\"failed_step\":{d}", .{idx});
+            try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{ s.steps_executed, self.clock.frame_index, self.settled });
+        } else {
+            try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
+            if (s.last_hit) |hp| try writer.print(",\"hit_pos\":[{d:.1},{d:.1}]", .{ hp[0], hp[1] });
+            if (req.has_batch) try writer.print(",\"steps_executed\":{d}", .{s.steps_executed});
+            try writer.print(",\"settled\":{}", .{self.settled});
+        }
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll(",\"changes\":");
+        try diff.writeChangesJson(&self.semantics, writer);
+        if (req.include_snapshot) {
+            try writer.writeAll(",\"snapshot\":");
+            try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
+        }
+        try writer.writeAll("}\n");
     }
 };
 
@@ -1746,7 +1873,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"btn.go\",\"move_to\":[0.25,0.5]}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"hit_pos\":[30.0,20.0]") != null);
-    try std.testing.expectEqual(@as(usize, 0), sess.pressed_buttons.count());
+    try std.testing.expect(sess.pointer_capture == .none);
 }
 
 test "AgentSession parses overloaded top-level act steps as drag count or batch array" {
@@ -2143,7 +2270,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     try std.testing.expect(std.mem.find(u8, out.written(), "pointer_busy") != null);
     sess.injectEvent(route, .{ .window_focus = .{ .focused = false } });
     try std.testing.expectEqual(host_mod.InputSource.programmatic, backend.last_source);
-    try std.testing.expectEqual(@as(usize, 0), sess.pressed_buttons.count());
+    try std.testing.expect(sess.pointer_capture == .none);
     sess.dispatchPointer(backend.hooks(), .wheel, 300, 200, .{ 0, 60 }, 0, .{});
     try std.testing.expectEqual(@as(u32, 1), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 1), backend.vp_ups);
@@ -2175,7 +2302,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     sess.dispatchPointer(backend.hooks(), .pointer_down, 700, 200, .{ 0, 0 }, 9, .{}); // out of bounds secondary button
     sess.dispatchPointer(backend.hooks(), .pointer_move, 700, 200, .{ 400, 0 }, 8, .{}); // out of bounds move
     sess.dispatchPointer(backend.hooks(), .pointer_up, 700, 200, .{ 0, 0 }, 8, .{}); // button 9 still held!
-    try std.testing.expectEqual(PointerCapture.viewport, sess.pointer_capture);
+    try std.testing.expectEqual(std.meta.Tag(PointerCapture).viewport, std.meta.activeTag(sess.pointer_capture));
     try std.testing.expectEqual(@as(u32, 0), app.app_downs);
     try std.testing.expectEqual(@as(u32, 0), app.app_moves);
     try std.testing.expectEqual(@as(u32, 0), app.app_ups);
@@ -2184,7 +2311,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
-    try std.testing.expectEqual(PointerCapture.none, sess.pointer_capture);
+    try std.testing.expectEqual(std.meta.Tag(PointerCapture).none, std.meta.activeTag(sess.pointer_capture));
     try std.testing.expectEqual(@as(u32, 2), backend.vp_ups); // 1 released raw drag + 1 from act click
     try std.testing.expectEqual(@as(u32, 0), app.app_ups);
     try std.testing.expectEqual(host_mod.InputSource.agent, backend.last_source);
@@ -2687,4 +2814,70 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
         sess.stepOne(backend.hooks());
         try std.testing.expectApproxEqAbs(@as(f64, 65.0), app.last_update_time, 1e-6);
     }
+}
+
+test "AgentSession reveal keeps the target identity and a press stays with its source" {
+    const SwapApp = struct {
+        offset: f32 = 0,
+        swapped: bool = false,
+        downs: u32 = 0,
+        moves: u32 = 0,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn row(sem: *semantics_mod.SemanticTree, name: []const u8, label: []const u8) void {
+            const cid = clay_mod.id(name);
+            clay_mod.openElement(.{ .id = cid, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(cid, .{ .id = name, .role = .button, .label = label, .actions = .{ .click = true } });
+            clay_mod.closeElement();
+        }
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .layoutDirection = clay_mod.c.CLAY_TOP_TO_BOTTOM } });
+            clay_mod.openElement(.{ .id = clay_mod.id("panel"), .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(200), .height = clay_mod.sizingFixed(40) }, .layoutDirection = clay_mod.c.CLAY_TOP_TO_BOTTOM }, .clip = .{ .vertical = true, .childOffset = .{ .x = 0, .y = -self.offset } } });
+            row(sem, "row.filler", "Filler");
+            row(sem, "row.target", if (self.swapped) "Row" else "Target");
+            clay_mod.closeElement();
+            row(sem, "decoy", if (self.swapped) "Target" else "Decoy"); // always visible
+            clay_mod.closeElement();
+        }
+        fn reveal(raw: *anyopaque, _: *const semantics_mod.ResolvedNode) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.offset = 40;
+            self.swapped = true; // the label now names a different, visible node
+            return true;
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev == .pointer_down) self.downs += 1;
+            if (ev == .pointer_move) self.moves += 1;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 320, .height = 240, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = SwapApp{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{ .ctx = &app, .update = SwapApp.update, .layout = SwapApp.layout, .on_event = SwapApp.onEvent, .scroll_into_view = SwapApp.reveal });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = SwapApp.render, .viewport_info = SwapApp.vp, .resize = SwapApp.resize };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"Target\"}", &out.writer);
+    try std.testing.expect(app.swapped);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"target_not_found\"") != null);
+    try std.testing.expectEqual(@as(u32, 0), app.downs);
+
+    const route = InputRoute{ .backend = backend };
+    sess.injectEvent(route, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .left, .mods = .{}, .source = .user } });
+    sess.injectEvent(route, .{ .pointer_move = .{ .x = 20, .y = 10, .dx = 10, .dy = 0, .source = .programmatic } });
+    try std.testing.expectEqual(@as(u32, 0), app.moves); // another source cannot steer a held press
+    sess.injectEvent(route, .{ .pointer_move = .{ .x = 30, .y = 10, .dx = 10, .dy = 0, .source = .user } });
+    sess.injectEvent(route, .{ .pointer_up = .{ .x = 30, .y = 10, .button = .left, .mods = .{}, .source = .user } });
+    try std.testing.expectEqual(@as(u32, 1), app.moves);
+    try std.testing.expect(sess.pointer_capture == .none);
 }
