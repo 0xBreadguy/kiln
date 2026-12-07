@@ -101,7 +101,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_snapshot",
         .op = "snapshot",
-        .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture.",
+        .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture (capture_unsupported when the host has no GPU capture backend).",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes in the snapshot.\"}," ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
@@ -111,7 +111,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_act",
         .op = "act",
-        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes.",
+        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. Targets must be visible: clipped or off-screen controls fail with target_clipped. Batches stop at the first failure without undoing earlier steps.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             ACT_STEP_COMMON_PROPERTIES ++
             ",\"steps\":{\"description\":\"Integer drag interpolation steps (1..120) for a single drag, or an ordered batch array of step objects (1..64; ignores top-level action/target fields).\"," ++
@@ -147,7 +147,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_export_frame",
         .op = "export_frame",
-        .description = "Export a rendered frame as a PNG relative to the trusted capture directory, with optional temporary width/height (each side 1..8192; width*height <= 35,389,440), dpr, and time_ms overrides restored after capture.",
+        .description = "Export a rendered frame as a PNG relative to the trusted capture directory, with optional temporary width/height (each side 1..8192; width*height <= 35,389,440), dpr, and time_ms overrides restored after capture. Returns capture_unsupported when the host has no GPU capture backend.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
             "\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8192,\"description\":\"Optional temporary framebuffer width in physical pixels (1..8192; width*height <= 35,389,440; requires height).\"}," ++
