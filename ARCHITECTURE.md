@@ -62,6 +62,7 @@ kiln/
 │       ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
 │       ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
 │       ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
+│       ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
 │       └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)

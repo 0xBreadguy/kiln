@@ -41,6 +41,7 @@ pub const headless = struct {
     pub const readback = @import("headless/readback.zig");
     pub const png = @import("headless/png.zig");
     pub const session = @import("headless/session.zig");
+    pub const cpu_driver = @import("headless/cpu_driver.zig");
     pub const driver = @import("headless/driver.zig");
 };
 
@@ -66,6 +67,7 @@ test {
     _ = headless.png;
     _ = headless.readback;
     _ = headless.session;
+    _ = headless.cpu_driver;
     _ = headless.driver;
     _ = host.types;
     _ = host.sdl3;

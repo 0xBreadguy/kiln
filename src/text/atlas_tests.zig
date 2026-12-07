@@ -184,3 +184,55 @@ test "KLA1 subsets save rows, preserve font IDs, and alias excluded slots to fal
         try std.testing.expect(ink > 0);
     }
 }
+
+test "CpuDriver runs Clay layout with real KLA1 baked font metrics and zero EGL" {
+    const clay = kiln.layout.clay;
+    const semantics = kiln.layout.semantics;
+    const CpuDriver = kiln.headless.cpu_driver.CpuDriver;
+
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay.LayoutContext, sem: *semantics.SemanticTree) void {
+            const card_id = clay.id("card.text");
+            clay.openElement(.{
+                .id = clay.id("root"),
+                .layout = .{
+                    .sizing = .{ .width = clay.sizingGrow(), .height = clay.sizingGrow() },
+                    .padding = clay.paddingAll(16),
+                },
+            });
+            clay.openElement(.{
+                .id = card_id,
+                .layout = .{
+                    .sizing = .{ .width = clay.sizingFit(), .height = clay.sizingFit() },
+                    .padding = clay.paddingAll(8),
+                },
+            });
+            clay.text("Kiln pure-CPU metrics", .{ .fontId = 0, .fontSize = 18, .textColor = .{ .r = 255, .g = 255, .b = 255, .a = 255 } });
+            sem.annotate(card_id, .{ .id = "card.text", .role = .text, .label = "Kiln pure-CPU metrics" });
+            clay.closeElement();
+            clay.closeElement();
+        }
+    };
+
+    var app = App{};
+    var drv = try CpuDriver.init(std.testing.allocator, .{ .width = 640, .height = 480 }, DEMO_ATLAS, .{
+        .ctx = &app,
+        .update = App.update,
+        .layout = App.layout,
+    });
+    defer drv.deinit();
+
+    drv.stepOne();
+    const node = drv.find("card.text").?;
+    const measured = drv.atlas.?.measureText("Kiln pure-CPU metrics", 0, 18, 0);
+    // Card width = measured text width + 16px horizontal padding (within rounding tolerance)
+    try std.testing.expectApproxEqAbs(measured.width + 16.0, node.bounds.w, 2.0);
+    try std.testing.expect(node.bounds.h >= 30.0);
+
+    const snap = try drv.snapshotAlloc(std.testing.allocator, false);
+    defer std.testing.allocator.free(snap);
+    try std.testing.expect(std.mem.find(u8, snap, "\"id\":\"card.text\"") != null);
+}
