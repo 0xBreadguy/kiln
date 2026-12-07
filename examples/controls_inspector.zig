@@ -221,6 +221,11 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
     defer allocator.free(clicked);
     try std.testing.expect(std.mem.find(u8, clicked, "\"ok\":true") != null);
     try std.testing.expect(drv.find("item.7").?.visible);
+    const pointed = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"target\":\"Layer 7\",\"move_to\":[0.25,0.5]}");
+    defer allocator.free(pointed);
+    const box = drv.find("item.7").?.visible_bounds;
+    try std.testing.expectEqual(box.x + 0.25 * box.w, drv.session.last_pointer_pos[0]);
+    try std.testing.expectEqual(@as(usize, 0), drv.session.pressed_buttons.count());
     // Settle the spring deterministically
     _ = drv.settle(180);
     try std.testing.expectApproxEqAbs(@as(f32, 70.0), app.gain_smooth.value, 0.25);

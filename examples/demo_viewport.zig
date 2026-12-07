@@ -1041,17 +1041,15 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
     );
     defer layout.deinit();
 
-    var sem = semantics_mod.SemanticTree.init(allocator);
-    defer sem.deinit();
+    var session = kiln.headless.session.AgentSession.init(allocator, layout, kiln.headless.clock.VirtualClock.init(60, 1, 0), app.callbacks());
+    defer session.deinit();
+    const sem = &session.semantics;
     var pacer = kiln.loop.FramePacer{};
 
     var running = true;
     var last_ts = std.Io.Clock.awake.now(io);
     var elapsed: f64 = 0.0;
     var frame_idx: u64 = 0;
-    var pressed_buttons: std.StaticBitSet(256) = .empty;
-    var app_captured_pointer = false;
-
     while (running) {
         const wait_ms = pacer.status.waitTimeoutMs();
         if (win.nextEvent(wait_ms)) |first_ev| {
@@ -1061,48 +1059,10 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
                 switch (cur) {
                     .quit => running = false,
                     .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
-                    .pointer_move => |p| {
-                        layout.setPointerState(p.x, p.y, pressed_buttons.count() > 0);
-                        if (app_captured_pointer or frame_idx == 0 or
-                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, 0))
-                        {
-                            DemoApp.onEventCb(&app, cur);
-                        }
-                    },
-                    .pointer_down => |p| {
-                        const first_press = pressed_buttons.count() == 0;
-                        const btn = @backingInt(p.button);
-                        pressed_buttons.set(btn);
-                        layout.setPointerState(p.x, p.y, true);
-                        if (app_captured_pointer or frame_idx == 0 or
-                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_down, p.x, p.y, .{ 0, 0 }, btn, @backingInt(p.mods)))
-                        {
-                            if (first_press) app_captured_pointer = true;
-                            DemoApp.onEventCb(&app, cur);
-                        }
-                    },
-                    .pointer_up => |p| {
-                        const btn = @backingInt(p.button);
-                        pressed_buttons.unset(btn);
-                        const still_down = pressed_buttons.count() > 0;
-                        layout.setPointerState(p.x, p.y, still_down);
-                        const was_app = app_captured_pointer;
-                        if (!still_down) app_captured_pointer = false;
-                        if (was_app or frame_idx == 0 or
-                            !renderer.routeViewportInputChecked(layout, &sem, .pointer_up, p.x, p.y, .{ 0, 0 }, btn, @backingInt(p.mods)))
-                        {
-                            DemoApp.onEventCb(&app, cur);
-                        }
-                    },
-                    .wheel => |w| if (frame_idx == 0 or
-                        !renderer.routeViewportInputChecked(layout, &sem, .wheel, w.x, w.y, .{ w.dx, w.dy }, 0, @backingInt(w.mods)))
-                    {
-                        DemoApp.onEventCb(&app, cur);
-                    },
                     .key_down => |k| if (k.key == .escape) {
                         running = false;
-                    } else DemoApp.onEventCb(&app, cur),
-                    .key_up, .window_focus, .text_input, .paste, .file_drop => {},
+                    } else session.injectEvent(.{ .renderer = renderer }, cur),
+                    else => session.injectEvent(.{ .renderer = renderer }, cur),
                 }
             }
         }
@@ -1118,7 +1078,7 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
         const moving = app.stage.update(dt);
         layout.beginLayout();
         sem.reset();
-        DemoApp.layoutCb(&app, layout, &sem);
+        DemoApp.layoutCb(&app, layout, sem);
         const cmds = layout.endLayout();
         sem.resolve(layout);
 
@@ -1132,7 +1092,7 @@ fn runInteractive(allocator: std.mem.Allocator, io: std.Io) !void {
             .dt_secs = dt,
             .frame_index = frame_idx,
             .headless = false,
-            .semantics = &sem,
+            .semantics = sem,
         });
         win.swapBuffers();
         frame_idx += 1;

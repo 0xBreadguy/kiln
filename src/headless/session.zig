@@ -123,6 +123,12 @@ pub const BackendHooks = struct {
     probe_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 = null,
 };
 
+/// Route trusted host events against the session's current layout and semantics.
+pub const InputRoute = union(enum) {
+    renderer: *@import("../gfx/renderer.zig").Renderer,
+    backend: BackendHooks,
+};
+
 pub const StepSpec = struct {
     action_buf: [32]u8 = undefined,
     action: []const u8 = "",
@@ -135,6 +141,7 @@ pub const StepSpec = struct {
     dx: f32 = 0,
     dy: f32 = 0,
     steps: u32 = 1,
+    move_to: ?[2]f32 = null,
     from_uv: [2]f32 = .{ 0.5, 0.5 },
     args: std.ArrayList([]u8) = .empty,
 
@@ -393,6 +400,7 @@ pub const AgentSession = struct {
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
     pointer_capture: PointerCapture = .none,
+    press_source: host_mod.InputSource = .agent,
     pressed_buttons: std.StaticBitSet(256) = .empty,
     last_pointer_pos: [2]f32 = .{ 0, 0 },
 
@@ -542,7 +550,7 @@ pub const AgentSession = struct {
     }
 
     fn parseStepObject(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor) !StepSpec {
-        const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, args };
+        const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, move_to, args };
         var spec: StepSpec = .{};
         errdefer spec.deinit(allocator);
         var obj = cursor_mod.Object{};
@@ -561,6 +569,7 @@ pub const AgentSession = struct {
             .dx => spec.dx = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .dy => spec.dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .steps => spec.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1),
+            .move_to => spec.move_to = try readPair(cur, f32, .{ 0.5, 0.5 }),
             .from => if (try readPair(cur, f32, spec.from_uv)) |uv| {
                 spec.from_uv = uv;
             },
@@ -616,7 +625,7 @@ pub const AgentSession = struct {
             .target_id = if (target_node) |n| n.id else "",
             .role = if (target_node) |n| n.role else null,
             .label = if (target_node) |n| n.label else "",
-            .action = step.action,
+            .action = if (step.action.len == 0 and step.move_to != null) "pointer_move" else step.action,
             .value = step.value orelse step.text orelse step.key_name,
             .delta = step.delta,
         });
@@ -624,8 +633,19 @@ pub const AgentSession = struct {
 
     fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
-        const Kind = enum { click, drag, wheel, key, text, focus, adjust, custom };
-        const kind = std.meta.stringToEnum(Kind, step.action) orelse .custom;
+        const Kind = enum { click, drag, wheel, key, text, focus, adjust, custom, move_to };
+        // Every previously valid custom action name, including "move_to", stays app-owned.
+        const kind: Kind = if (step.action.len == 0 and step.move_to != null)
+            .move_to
+        else if (std.mem.eql(u8, step.action, "move_to"))
+            .custom
+        else
+            std.meta.stringToEnum(Kind, step.action) orelse .custom;
+        switch (kind) {
+            .move_to, .click, .drag => if (self.pointer_capture != .none and
+                (kind == .move_to or self.press_source != .agent)) return .{ .err_code = "pointer_busy" },
+            else => {},
+        }
         switch (kind) {
             .key => if (step.key_name == null) return .{ .err_code = "missing_key" },
             .text => if (step.text == null and step.value == null) return .{ .err_code = "missing_text" },
@@ -666,11 +686,12 @@ pub const AgentSession = struct {
         if (!self.checkPolicy(target, step)) return .{ .err_code = "action_refused" };
 
         switch (kind) {
-            .click, .drag, .wheel => {
+            .click, .drag, .wheel, .move_to => {
                 const node = target.?;
                 const hit_box = node.visible_bounds;
-                const start_x = hit_box.x + hit_box.w * step.from_uv[0];
-                const start_y = hit_box.y + hit_box.h * step.from_uv[1];
+                const uv = if (kind == .move_to) step.move_to.? else step.from_uv;
+                const start_x = hit_box.x + hit_box.w * uv[0];
+                const start_y = hit_box.y + hit_box.h * uv[1];
                 var allow_viewport = false;
                 if (node.role.isViewport()) {
                     const node_clay_id = self.semantics.clayIdForNode(node);
@@ -682,20 +703,21 @@ pub const AgentSession = struct {
                     allow_viewport = true;
                 }
 
-                if (kind == .wheel) {
-                    self.dispatchPointerWithPolicy(backend, .wheel, start_x, start_y, .{ step.dx, step.dy }, 0, step.mods, allow_viewport);
+                if (kind == .wheel or kind == .move_to) {
+                    const delta = if (kind == .wheel) [2]f32{ step.dx, step.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
+                    self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, step.mods, allow_viewport);
                     self.stepOne(backend);
                     return .{ .hit_pos = .{ start_x, start_y } };
                 }
 
                 self.releaseActivePointer(backend);
-                self.dispatchPointerWithPolicy(backend, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
-                self.dispatchPointerWithPolicy(backend, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
                 if (kind == .drag) {
                     const fsteps: f32 = @floatFromInt(step.steps);
                     for (1..step.steps + 1) |si| {
                         const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                        self.dispatchPointerWithPolicy(backend, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods, allow_viewport);
+                        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x + step.dx * frac, start_y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 1, step.mods, allow_viewport);
                         self.stepOne(backend);
                     }
                 } else {
@@ -704,7 +726,7 @@ pub const AgentSession = struct {
                 }
                 const end_x = if (kind == .drag) start_x + step.dx else start_x;
                 const end_y = if (kind == .drag) start_y + step.dy else start_y;
-                self.dispatchPointerWithPolicy(backend, .pointer_up, end_x, end_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
+                self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_up, end_x, end_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
                 self.stepOne(backend);
                 return .{ .hit_pos = .{ start_x, start_y } };
             },
@@ -769,7 +791,7 @@ pub const AgentSession = struct {
         button: u8,
         mods: host_mod.Modifiers,
     ) void {
-        self.dispatchPointerWithPolicy(backend, kind, x, y, delta, button, mods, null);
+        self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, kind, x, y, delta, button, mods, null);
     }
 
     fn releaseActivePointer(self: *AgentSession, backend: BackendHooks) void {
@@ -781,7 +803,8 @@ pub const AgentSession = struct {
         var it = held.iterator(.{});
         while (it.next()) |btn_idx| {
             self.dispatchPointerWithPolicy(
-                backend,
+                .{ .backend = backend },
+                .agent,
                 .pointer_up,
                 self.last_pointer_pos[0],
                 self.last_pointer_pos[1],
@@ -795,9 +818,21 @@ pub const AgentSession = struct {
         self.pressed_buttons = .empty;
     }
 
+    /// Inject a trusted logical-coordinate host event without advancing simulation. Source comes
+    /// from the event. Viewport capture lasts until all buttons are up. Other events reach on_event.
+    pub fn injectEvent(self: *AgentSession, route: InputRoute, event: host_mod.Event) void {
+        switch (event) {
+            inline .pointer_down, .pointer_up => |p| self.dispatchPointerWithPolicy(route, p.source, if (event == .pointer_down) .pointer_down else .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), p.mods, null),
+            .pointer_move => |p| self.dispatchPointerWithPolicy(route, p.source, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, .{}, null),
+            .wheel => |p| self.dispatchPointerWithPolicy(route, p.source, .wheel, p.x, p.y, .{ p.dx, p.dy }, 0, p.mods, null),
+            else => if (self.app.on_event) |cb| cb(self.app.ctx, event),
+        }
+    }
+
     fn dispatchPointerWithPolicy(
         self: *AgentSession,
-        backend: BackendHooks,
+        route: InputRoute,
+        source: host_mod.InputSource,
         kind: @FieldType(viewport_mod.ViewportInput, "kind"),
         x: f32,
         y: f32,
@@ -806,81 +841,46 @@ pub const AgentSession = struct {
         mods: host_mod.Modifiers,
         allow_viewport_override: ?bool,
     ) void {
+        if (kind != .wheel and self.pointer_capture != .none and self.press_source != source) return;
         if (kind != .wheel) {
             self.last_pointer_pos = .{ x, y };
         }
-        const had_pressed = self.pressed_buttons.count() > 0;
-        const was_first_press = (kind == .pointer_down) and (!had_pressed or self.pointer_capture == .none);
-        const raw_allow = if (self.semantics.truncated)
-            false
-        else if (backend.viewport_input_gated)
-            true
-        else
-            self.semantics.canRouteToViewport(x, y);
-
-        var owned_by_viewport = false;
-        const try_viewport: bool = switch (kind) {
-            .wheel => allow_viewport_override orelse raw_allow,
-            .pointer_move => switch (self.pointer_capture) {
-                .viewport => blk: {
-                    owned_by_viewport = true;
-                    break :blk true;
-                },
-                .app => false,
-                .none => allow_viewport_override orelse raw_allow,
-            },
-            .pointer_down => blk: {
-                if (!was_first_press) {
-                    self.pressed_buttons.set(button);
-                    owned_by_viewport = self.pointer_capture == .viewport;
-                    break :blk owned_by_viewport;
-                }
-                const allow = allow_viewport_override orelse raw_allow;
+        const previous = if (kind == .wheel) .none else self.pointer_capture;
+        const first_press = kind == .pointer_down and previous == .none;
+        switch (kind) {
+            .pointer_down => {
                 self.pressed_buttons.set(button);
-                self.pointer_capture = if (allow) .viewport else .app;
-                break :blk allow;
+                if (first_press) self.press_source = source;
             },
-            .pointer_up => blk: {
-                const active = self.pointer_capture;
+            .pointer_up => {
                 self.pressed_buttons.unset(button);
                 if (self.pressed_buttons.count() == 0) self.pointer_capture = .none;
-                break :blk switch (active) {
-                    .viewport => inner: {
-                        owned_by_viewport = true;
-                        break :inner true;
-                    },
-                    .app => false,
-                    .none => allow_viewport_override orelse raw_allow,
-                };
             },
+            else => {},
+        }
+        if (kind != .wheel) self.layout_ctx.setPointerState(x, y, self.pressed_buttons.count() != 0 or (kind == .pointer_move and button != 0));
+
+        const try_viewport = switch (previous) {
+            .viewport => true,
+            .app => false,
+            .none => allow_viewport_override orelse (!self.semantics.truncated and switch (route) {
+                .renderer => true,
+                .backend => |b| b.viewport_input_gated or self.semantics.canRouteToViewport(x, y),
+            }),
         };
-
-        if (kind != .wheel) {
-            const pointer_down = kind == .pointer_down or
-                (kind == .pointer_move and (button != 0 or self.pressed_buttons.count() > 0)) or
-                (kind == .pointer_up and self.pressed_buttons.count() > 0);
-            self.layout_ctx.setPointerState(x, y, pointer_down);
-        }
-
-        if (try_viewport) {
-            if (backend.route_viewport_input) |route_fn| {
-                if (route_fn(backend.ctx, kind, x, y, delta, button, @backingInt(mods), .agent)) return;
-            }
-            // While an active press/drag is captured by a viewport, never leak stray move,
-            // secondary-button down, or pointer_up events to `app.on_event`.
-            if (owned_by_viewport) return;
-            // Initial press was not consumed by any viewport: hand off capture to `app.on_event`.
-            if (was_first_press and self.pointer_capture == .viewport) {
-                self.pointer_capture = .app;
-            }
-        }
+        const consumed = try_viewport and switch (route) {
+            .renderer => |renderer| renderer.routeViewportInputCheckedWithSource(self.layout_ctx, &self.semantics, kind, x, y, delta, button, @backingInt(mods), source),
+            .backend => |b| if (b.route_viewport_input) |cb| cb(b.ctx, kind, x, y, delta, button, @backingInt(mods), source) else false,
+        };
+        if (first_press) self.pointer_capture = if (consumed) .viewport else .app;
+        if (consumed or previous == .viewport) return;
         const cb = self.app.on_event orelse return;
         const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
         switch (kind) {
-            .pointer_move => cb(self.app.ctx, .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = .agent } }),
-            .pointer_down => cb(self.app.ctx, .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = .agent } }),
-            .pointer_up => cb(self.app.ctx, .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = .agent } }),
-            .wheel => cb(self.app.ctx, .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = .agent } }),
+            .pointer_move => cb(self.app.ctx, .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } }),
+            .pointer_down => cb(self.app.ctx, .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } }),
+            .pointer_up => cb(self.app.ctx, .{ .pointer_up = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } }),
+            .wheel => cb(self.app.ctx, .{ .wheel = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .mods = mods, .source = source } }),
         }
     }
 
@@ -922,6 +922,7 @@ pub const AgentSession = struct {
             dy,
             steps,
             from,
+            move_to,
         };
         const Req = struct {
             op_buf: [32]u8 = undefined,
@@ -1008,6 +1009,7 @@ pub const AgentSession = struct {
                     req.single.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1);
                 }
             },
+            .move_to => req.single.move_to = try readPair(&cur, f32, .{ 0.5, 0.5 }),
             .from => if (try readPair(&cur, f32, req.single.from_uv)) |uv| {
                 req.single.from_uv = uv;
             },
@@ -2118,8 +2120,13 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     sess.stepOne(backend.hooks());
     app.resetCounts();
     backend.resetCounts();
-    sess.dispatchPointer(backend.hooks(), .pointer_down, 300, 200, .{ 0, 0 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_up, 300, 200, .{ 0, 0 }, 1, .{});
+    const route = InputRoute{ .backend = backend.hooks() };
+    sess.injectEvent(route, .{ .pointer_down = .{ .x = 300, .y = 200, .button = .left, .mods = .{}, .source = .programmatic } });
+    try std.testing.expectEqual(host_mod.InputSource.programmatic, backend.last_source);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"stage.viewport\",\"move_to\":[0.2,0.7]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "pointer_busy") != null);
+    sess.injectEvent(route, .{ .pointer_up = .{ .x = 300, .y = 200, .button = .left, .mods = .{}, .source = .programmatic } });
     sess.dispatchPointer(backend.hooks(), .wheel, 300, 200, .{ 0, 60 }, 0, .{});
     try std.testing.expectEqual(@as(u32, 1), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 1), backend.vp_ups);

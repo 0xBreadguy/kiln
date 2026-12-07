@@ -80,6 +80,7 @@ const BuiltinTool = struct {
 // is advertised here so MCP clients emit unambiguous requests.
 const ACT_STEP_COMMON_PROPERTIES: []const u8 =
     "\"action\":{\"type\":\"string\",\"description\":\"Action name: click, drag, wheel, key, text, focus, adjust, or a custom consumer semantic action.\"}," ++
+    "\"move_to\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Hover at [u,v] inside target visible bounds. Omit action.\"}," ++
     "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label.\"}," ++
     "\"key\":{\"type\":\"string\",\"description\":\"Key name or chord (e.g. ctrl+shift+k) for the key action.\"}," ++
     "\"text\":{\"type\":\"string\",\"description\":\"UTF-8 text payload for the text action (also fallback value for custom actions).\"}," ++
@@ -95,7 +96,7 @@ const ACT_STEP_ITEM_SCHEMA: []const u8 =
     "{\"type\":\"object\",\"properties\":{" ++
     ACT_STEP_COMMON_PROPERTIES ++
     ",\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120,\"description\":\"Number of interpolation frames for a drag action (1..120; clamped at runtime).\"}" ++
-    "},\"required\":[\"action\"]}";
+    "},\"anyOf\":[{\"required\":[\"action\"]},{\"required\":[\"move_to\",\"target\"]}]}";
 
 const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
@@ -111,7 +112,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_act",
         .op = "act",
-        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. The host can reveal clipped controls. A target still outside the visible area fails with target_clipped. Batches stop at the first failure without undoing earlier steps.",
+        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. To hover, supply target and move_to [u,v] with no action. The host can reveal clipped controls. A target still outside the visible area fails with target_clipped. Batches stop at the first failure without undoing earlier steps.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             ACT_STEP_COMMON_PROPERTIES ++
             ",\"steps\":{\"description\":\"Integer drag interpolation steps (1..120) for a single drag, or an ordered batch array of step objects (1..64; ignores top-level action/target fields).\"," ++
@@ -828,13 +829,13 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
         try std.testing.expectEqual(@as(i64, 0), tuple.get("items").?.object.get("minimum").?.integer);
     }
 
-    // 2. kiln_act: describes `wheel` (not `scroll`/`hover`), exposes all step fields & overloaded `steps`
+    // 2. kiln_act: describes wheel and targeted hover, exposes all step fields & overloaded `steps`
     {
         const tool = findTool(tools, "kiln_act");
         const desc = tool.get("description").?.string;
         try std.testing.expect(std.mem.find(u8, desc, "wheel") != null);
         try std.testing.expect(std.mem.find(u8, desc, "scroll") == null);
-        try std.testing.expect(std.mem.find(u8, desc, "hover") == null);
+        try std.testing.expect(std.mem.find(u8, desc, "hover") != null);
 
         const props = tool.get("inputSchema").?.object.get("properties").?.object;
         inline for (.{ "action", "target", "key", "text", "value" }) |f| {
@@ -871,9 +872,10 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
         try std.testing.expectEqual(@as(i64, @intCast(session.MAX_BATCH_STEPS)), batch_schema.get("maxItems").?.integer);
         const step_item = batch_schema.get("items").?.object;
         try std.testing.expectEqualStrings("object", step_item.get("type").?.string);
-        const req = step_item.get("required").?.array.items;
-        try std.testing.expectEqual(@as(usize, 1), req.len);
-        try std.testing.expectEqualStrings("action", req[0].string);
+        const choices = step_item.get("anyOf").?.array.items;
+        try std.testing.expectEqualStrings("action", choices[0].object.get("required").?.array.items[0].string);
+        try std.testing.expectEqualStrings("move_to", choices[1].object.get("required").?.array.items[0].string);
+        try std.testing.expect(props.get("move_to") != null);
         try std.testing.expectEqualStrings("integer", step_item.get("properties").?.object.get("steps").?.object.get("type").?.string);
     }
 
