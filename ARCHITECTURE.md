@@ -1,4 +1,4 @@
-# Kiln Architecture (`v0.5.0`)
+# Kiln Architecture (`v1.0.0-rc.1`)
 
 Reference for Kiln's package structure, module split, layout and renderer contracts, `KLA1` font pipeline, and headless verification protocol.
 
