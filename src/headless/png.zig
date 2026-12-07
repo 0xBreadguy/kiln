@@ -1,6 +1,6 @@
 //! Framebuffer RGBA readback, pixel probing, and ultra-fast pure-Zig parallel PNG encoding
 //! (adaptive Sub/Up zero-count row filter, distance-1 run-length + per-chunk dynamic Huffman
-//! RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32, shared worker pool).
+//! RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32, sRGB tagging, shared worker pool).
 const std = @import("std");
 const gl = @import("../gfx/gl.zig").c;
 const pool = @import("../pool.zig");
@@ -569,8 +569,47 @@ fn combineChunkAdlers(chunks: []const Chunk) u32 {
     return combined;
 }
 
-fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Chunk, arena: ?[]const u8, cache: ?[]const PngStreamEncoder.CachedChunk, tail_idat: ?[]const u8) ![]u8 {
-    var total_bytes: usize = 8 + 25 + 12 + if (tail_idat) |t| 12 + t.len else 0;
+/// Rendering intent byte carried by the PNG `sRGB` chunk (ISO/IEC 15948 / W3C PNG 2nd Ed. §11.3.3.5).
+pub const SrgbIntent = enum(u8) {
+    perceptual = 0,
+    relative_colorimetric = 1,
+    saturation = 2,
+    absolute_colorimetric = 3,
+};
+
+/// Optional encoding controls for `encodePngWithOptions`, `encodePngBottomUpWithOptions`,
+/// and `PngStreamEncoder.initWithOptions`.
+pub const EncodeOptions = struct {
+    /// When non-null (default `.perceptual`), emits a 13-byte `sRGB` chunk immediately after
+    /// `IHDR` so color-managed viewers interpret RGBA8 pixels as standard IEC 61966-2-1 sRGB.
+    /// Set to `null` to omit the `sRGB` chunk (untagged RGBA8).
+    srgb: ?SrgbIntent = .perceptual,
+};
+
+const SRGB_CHUNKS: [4][13]u8 = blk: {
+    var chunks: [4][13]u8 = undefined;
+    for (0..4) |intent| {
+        const payload = [1]u8{@intCast(intent)};
+        const crc = crc32Slice8(crc32Slice8(0, "sRGB"), &payload);
+        var chunk: [13]u8 = undefined;
+        std.mem.writeInt(u32, chunk[0..4], 1, .big);
+        @memcpy(chunk[4..8], "sRGB");
+        chunk[8] = @intCast(intent);
+        std.mem.writeInt(u32, chunk[9..13], crc, .big);
+        chunks[intent] = chunk;
+    }
+    break :blk chunks;
+};
+
+comptime {
+    // Perceptual intent (0): length=1, type="sRGB", intent=0, IEEE CRC-32=0xAECE1CE9.
+    if (!std.mem.eql(u8, &SRGB_CHUNKS[0], "\x00\x00\x00\x01sRGB\x00\xae\xce\x1c\xe9")) {
+        @compileError("unexpected sRGB perceptual chunk bytes");
+    }
+}
+
+fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Chunk, arena: ?[]const u8, cache: ?[]const PngStreamEncoder.CachedChunk, tail_idat: ?[]const u8, srgb: ?SrgbIntent) ![]u8 {
+    var total_bytes: usize = 8 + 25 + (if (srgb != null) @as(usize, 13) else 0) + 12 + if (tail_idat) |t| 12 + t.len else 0;
     for (chunks) |ch| total_bytes += 12 + ch.len;
 
     var out: std.ArrayList(u8) = try .initCapacity(allocator, total_bytes);
@@ -579,6 +618,9 @@ fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Ch
     std.mem.writeInt(u32, ihdr[0..4], @intCast(layout.width), .big);
     std.mem.writeInt(u32, ihdr[4..8], @intCast(layout.height), .big);
     appendPngChunk(&out, "IHDR", &ihdr, null);
+    if (srgb) |intent| {
+        out.appendSliceAssumeCapacity(&SRGB_CHUNKS[@backingInt(intent)]);
+    }
     for (chunks, 0..) |ch, c| {
         const payload = if (arena) |a| a[c * layout.stride ..][0..ch.len] else cache.?[c].bytes[0..cache.?[c].meta.len];
         appendPngChunk(&out, "IDAT", payload, ch.crc);
@@ -589,7 +631,7 @@ fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Ch
     return out.toOwnedSliceAssert();
 }
 
-fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
+fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool, opts: EncodeOptions) ![]u8 {
     const layout = try PngLayout.init(width, height, rgba.len);
     const io = std.Io.Threaded.global_single_threaded.io();
     g_arena_mu.lockUncancelable(io);
@@ -608,17 +650,28 @@ fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba
     last.len += 4;
     last.crc = crc32Slice8(crc32Slice8(0, "IDAT"), last_buf[0..last.len]);
 
-    return finishPng(allocator, layout, chunks, arena, null, null);
+    return finishPng(allocator, layout, chunks, arena, null, null, opts.srgb);
 }
 
-/// Encodes top-down RGBA8 pixels into a standard PNG byte slice.
+/// Encodes top-down sRGB RGBA8 pixels into a standard PNG byte slice (tagged with `sRGB` perceptual intent).
 pub fn encodePng(allocator: std.mem.Allocator, width: i32, height: i32, rgba_top_down: []const u8) ![]u8 {
-    return encodePngInternal(allocator, width, height, rgba_top_down, false);
+    return encodePngInternal(allocator, width, height, rgba_top_down, false, .{});
 }
 
-/// Encodes bottom-up (OpenGL `glReadPixels`) RGBA8 pixels directly into a top-down PNG with zero flip copy.
+/// Encodes top-down RGBA8 pixels into a standard PNG byte slice with explicit `EncodeOptions`.
+pub fn encodePngWithOptions(allocator: std.mem.Allocator, width: i32, height: i32, rgba_top_down: []const u8, opts: EncodeOptions) ![]u8 {
+    return encodePngInternal(allocator, width, height, rgba_top_down, false, opts);
+}
+
+/// Encodes bottom-up (OpenGL `glReadPixels`) sRGB RGBA8 pixels directly into a top-down PNG with zero flip copy
+/// (tagged with `sRGB` perceptual intent).
 pub fn encodePngBottomUp(allocator: std.mem.Allocator, width: i32, height: i32, rgba_bottom_up: []const u8) ![]u8 {
-    return encodePngInternal(allocator, width, height, rgba_bottom_up, true);
+    return encodePngInternal(allocator, width, height, rgba_bottom_up, true, .{});
+}
+
+/// Encodes bottom-up (OpenGL `glReadPixels`) RGBA8 pixels directly into a top-down PNG with explicit `EncodeOptions`.
+pub fn encodePngBottomUpWithOptions(allocator: std.mem.Allocator, width: i32, height: i32, rgba_bottom_up: []const u8, opts: EncodeOptions) ![]u8 {
+    return encodePngInternal(allocator, width, height, rgba_bottom_up, true, opts);
 }
 
 /// Stateful sequential PNG encoder that caches per-16-row deflate chunks, Adler-32s, and CRCs
@@ -631,6 +684,7 @@ pub const PngStreamEncoder = struct {
     };
 
     allocator: std.mem.Allocator,
+    srgb: ?SrgbIntent = .perceptual,
     width: usize = 0,
     height: usize = 0,
     rpc: usize = 16,
@@ -642,6 +696,10 @@ pub const PngStreamEncoder = struct {
 
     pub fn init(allocator: std.mem.Allocator) PngStreamEncoder {
         return .{ .allocator = allocator };
+    }
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, opts: EncodeOptions) PngStreamEncoder {
+        return .{ .allocator = allocator, .srgb = opts.srgb };
     }
 
     pub fn deinit(self: *PngStreamEncoder) void {
@@ -771,7 +829,7 @@ pub const PngStreamEncoder = struct {
         // Closing 9-byte IDAT: empty final stored deflate block (BFINAL=1, BTYPE=00) + 4-byte Adler-32.
         var tail_idat: [9]u8 = .{ 0x01, 0x00, 0x00, 0xFF, 0xFF, 0, 0, 0, 0 };
         std.mem.writeInt(u32, tail_idat[5..9], combineChunkAdlers(chunks), .big);
-        return finishPng(allocator, layout, chunks, null, self.cache, &tail_idat);
+        return finishPng(allocator, layout, chunks, null, self.cache, &tail_idat, self.srgb);
     }
 };
 
@@ -889,12 +947,226 @@ pub fn captureFramebufferPngInDir(allocator: std.mem.Allocator, fbo: gl.GLuint, 
     try writeBytesAtomicInDir(base_dir, rel_path, png_bytes);
 }
 
+fn verifyTestPngChunksAndPixels(
+    allocator: std.mem.Allocator,
+    png_bytes: []const u8,
+    width: usize,
+    height: usize,
+    expected_top_down_rgba: []const u8,
+    expected_srgb: ?SrgbIntent,
+) !void {
+    try std.testing.expect(png_bytes.len >= 8);
+    try std.testing.expectEqualStrings("\x89PNG\r\n\x1a\n", png_bytes[0..8]);
+
+    var idat: std.ArrayList(u8) = .empty;
+    defer idat.deinit(allocator);
+
+    var pos: usize = 8;
+    var chunk_idx: usize = 0;
+    var saw_srgb = false;
+    var saw_idat = false;
+    var saw_iend = false;
+
+    while (pos < png_bytes.len) : (chunk_idx += 1) {
+        try std.testing.expect(!saw_iend);
+        try std.testing.expect(pos + 12 <= png_bytes.len);
+        const clen = std.mem.readInt(u32, png_bytes[pos..][0..4], .big);
+        const ctype = png_bytes[pos + 4 ..][0..4];
+        try std.testing.expect(pos + 12 + clen <= png_bytes.len);
+        const payload = png_bytes[pos + 8 ..][0..clen];
+        const crc_stored = std.mem.readInt(u32, png_bytes[pos + 8 + clen ..][0..4], .big);
+        const crc_std = std.hash.Crc32.hash(png_bytes[pos + 4 .. pos + 8 + clen]);
+        try std.testing.expectEqual(crc_std, crc_stored);
+        try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), crc_stored);
+
+        if (chunk_idx == 0) {
+            try std.testing.expectEqualStrings("IHDR", ctype);
+            try std.testing.expectEqual(@as(u32, 13), clen);
+            try std.testing.expectEqual(@as(u32, @intCast(width)), std.mem.readInt(u32, payload[0..4], .big));
+            try std.testing.expectEqual(@as(u32, @intCast(height)), std.mem.readInt(u32, payload[4..8], .big));
+            try std.testing.expectEqualSlices(u8, &.{ 8, 6, 0, 0, 0 }, payload[8..13]);
+        } else if (std.mem.eql(u8, ctype, "sRGB")) {
+            const want_intent = expected_srgb orelse return error.UnexpectedSrgbChunk;
+            try std.testing.expectEqual(@as(usize, 1), chunk_idx);
+            try std.testing.expect(!saw_idat);
+            try std.testing.expect(!saw_srgb);
+            try std.testing.expectEqual(@as(u32, 1), clen);
+            try std.testing.expectEqual(@backingInt(want_intent), payload[0]);
+            if (want_intent == .perceptual) {
+                try std.testing.expectEqual(@as(u32, 0xAECE1CE9), crc_stored);
+                try std.testing.expectEqualStrings("\x00\x00\x00\x01sRGB\x00\xae\xce\x1c\xe9", png_bytes[pos..][0..13]);
+            }
+            saw_srgb = true;
+        } else if (std.mem.eql(u8, ctype, "IDAT")) {
+            if (expected_srgb != null) {
+                try std.testing.expect(saw_srgb);
+            } else if (!saw_idat) {
+                try std.testing.expectEqual(@as(usize, 1), chunk_idx);
+            }
+            saw_idat = true;
+            try idat.appendSlice(allocator, payload);
+        } else if (std.mem.eql(u8, ctype, "IEND")) {
+            try std.testing.expectEqual(@as(u32, 0), clen);
+            try std.testing.expect(saw_idat);
+            saw_iend = true;
+        } else {
+            return error.UnexpectedPngChunk;
+        }
+        pos += 12 + clen;
+    }
+    try std.testing.expectEqual(png_bytes.len, pos);
+    try std.testing.expectEqual(expected_srgb != null, saw_srgb);
+    try std.testing.expect(saw_idat);
+    try std.testing.expect(saw_iend);
+
+    const row_bytes = width * 4;
+    var in_r: std.Io.Reader = .fixed(idat.items);
+    var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
+    var inflated: std.Io.Writer.Allocating = .init(allocator);
+    defer inflated.deinit();
+    _ = try decomp.reader.streamRemaining(&inflated.writer);
+    const raw_filtered = inflated.written();
+    try std.testing.expectEqual(height * (row_bytes + 1), raw_filtered.len);
+
+    const prev = try allocator.alloc(u8, row_bytes);
+    defer allocator.free(prev);
+    const cur = try allocator.alloc(u8, row_bytes);
+    defer allocator.free(cur);
+    @memset(prev, 0);
+
+    for (0..height) |y| {
+        const src = raw_filtered[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
+        const filter = src[0];
+        const filt = src[1..];
+        switch (filter) {
+            0 => @memcpy(cur, filt),
+            1 => for (0..row_bytes) |i| {
+                const left: u8 = if (i >= 4) cur[i - 4] else 0;
+                cur[i] = filt[i] +% left;
+            },
+            2 => for (0..row_bytes) |i| {
+                cur[i] = filt[i] +% prev[i];
+            },
+            else => return error.UnsupportedFilterInTest,
+        }
+        try std.testing.expectEqualSlices(u8, expected_top_down_rgba[y * row_bytes ..][0..row_bytes], cur);
+        @memcpy(prev, cur);
+    }
+}
+
+test "encodePng and PngStreamEncoder emit sRGB perceptual chunk by default and decode pixel-identically" {
+    const allocator = std.testing.allocator;
+    const w: usize = 37;
+    const h: usize = 29;
+    const row_bytes = w * 4;
+    const top_down = try allocator.alloc(u8, h * row_bytes);
+    defer allocator.free(top_down);
+    const bottom_up = try allocator.alloc(u8, h * row_bytes);
+    defer allocator.free(bottom_up);
+
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const i = (y * w + x) * 4;
+            top_down[i..][0..4].* = .{
+                @intCast((x * 7 + y * 3) & 0xFF),
+                @intCast((y * 11 + 19) & 0xFF),
+                @intCast(((x ^ y) * 5) & 0xFF),
+                @intCast(200 + ((x + y) % 56)),
+            };
+        }
+        @memcpy(bottom_up[(h - 1 - y) * row_bytes ..][0..row_bytes], top_down[y * row_bytes ..][0..row_bytes]);
+    }
+
+    const oneshot_td = try encodePng(allocator, w, h, top_down);
+    defer allocator.free(oneshot_td);
+    try verifyTestPngChunksAndPixels(allocator, oneshot_td, w, h, top_down, .perceptual);
+
+    const oneshot_bu = try encodePngBottomUp(allocator, w, h, bottom_up);
+    defer allocator.free(oneshot_bu);
+    try verifyTestPngChunksAndPixels(allocator, oneshot_bu, w, h, top_down, .perceptual);
+
+    var stream = PngStreamEncoder.init(allocator);
+    defer stream.deinit();
+
+    const stream_td = try stream.encode(allocator, w, h, top_down);
+    defer allocator.free(stream_td);
+    try verifyTestPngChunksAndPixels(allocator, stream_td, w, h, top_down, .perceptual);
+
+    const stream_bu = try stream.encodeBottomUp(allocator, w, h, bottom_up);
+    defer allocator.free(stream_bu);
+    try verifyTestPngChunksAndPixels(allocator, stream_bu, w, h, top_down, .perceptual);
+}
+
+test "EncodeOptions supports all sRGB intents, untagged output, and PngStreamEncoder persistence" {
+    const allocator = std.testing.allocator;
+    const w: usize = 24;
+    const h: usize = 16;
+    const row_bytes = w * 4;
+    const top_down = try allocator.alloc(u8, h * row_bytes);
+    defer allocator.free(top_down);
+    const bottom_up = try allocator.alloc(u8, h * row_bytes);
+    defer allocator.free(bottom_up);
+
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const i = (y * w + x) * 4;
+            top_down[i..][0..4].* = .{ @intCast(x * 10), @intCast(y * 15), @intCast((x + y) * 6), 255 };
+        }
+        @memcpy(bottom_up[(h - 1 - y) * row_bytes ..][0..row_bytes], top_down[y * row_bytes ..][0..row_bytes]);
+    }
+
+    const tagged_default = try encodePng(allocator, w, h, top_down);
+    defer allocator.free(tagged_default);
+    const untagged = try encodePngWithOptions(allocator, w, h, top_down, .{ .srgb = null });
+    defer allocator.free(untagged);
+    try verifyTestPngChunksAndPixels(allocator, untagged, w, h, top_down, null);
+    try std.testing.expectEqual(tagged_default.len - 13, untagged.len);
+
+    const untagged_bu = try encodePngBottomUpWithOptions(allocator, w, h, bottom_up, .{ .srgb = null });
+    defer allocator.free(untagged_bu);
+    try verifyTestPngChunksAndPixels(allocator, untagged_bu, w, h, top_down, null);
+
+    for ([_]SrgbIntent{ .perceptual, .relative_colorimetric, .saturation, .absolute_colorimetric }) |intent| {
+        const png_td = try encodePngWithOptions(allocator, w, h, top_down, .{ .srgb = intent });
+        defer allocator.free(png_td);
+        try verifyTestPngChunksAndPixels(allocator, png_td, w, h, top_down, intent);
+
+        const png_bu = try encodePngBottomUpWithOptions(allocator, w, h, bottom_up, .{ .srgb = intent });
+        defer allocator.free(png_bu);
+        try verifyTestPngChunksAndPixels(allocator, png_bu, w, h, top_down, intent);
+    }
+
+    var stream = PngStreamEncoder.initWithOptions(allocator, .{ .srgb = .relative_colorimetric });
+    defer stream.deinit();
+    const s0 = try stream.encode(allocator, w, h, top_down);
+    defer allocator.free(s0);
+    try verifyTestPngChunksAndPixels(allocator, s0, w, h, top_down, .relative_colorimetric);
+
+    // Dimension change triggers clearCache(); configured sRGB option must persist.
+    const small = try allocator.alloc(u8, 8 * 8 * 4);
+    defer allocator.free(small);
+    @memset(small, 0x7F);
+    const s1 = try stream.encode(allocator, 8, 8, small);
+    defer allocator.free(s1);
+    try verifyTestPngChunksAndPixels(allocator, s1, 8, 8, small, .relative_colorimetric);
+
+    // Switching stream.srgb to null omits the sRGB chunk without needing cache invalidation.
+    stream.srgb = null;
+    const s2 = try stream.encode(allocator, 8, 8, small);
+    defer allocator.free(s2);
+    try verifyTestPngChunksAndPixels(allocator, s2, 8, 8, small, null);
+    try std.testing.expectEqual(s1.len - 13, s2.len);
+}
+
 test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row damage" {
     const allocator = std.testing.allocator;
     const w: usize = 512;
     const h: usize = 256; // triggers 16-row chunking (512*256 = 131,072)
-    const rgba = try allocator.alloc(u8, w * h * 4);
+    const row_bytes = w * 4;
+    const rgba = try allocator.alloc(u8, h * row_bytes);
     defer allocator.free(rgba);
+    const flipped = try allocator.alloc(u8, h * row_bytes);
+    defer allocator.free(flipped);
     for (0..h) |y| for (0..w) |x| {
         const i = (y * w + x) * 4;
         rgba[i..][0..4].* = .{ @intCast((x * 3 + y) & 0xFF), @intCast((y * 5) & 0xFF), @intCast((x ^ y) & 0xFF), 255 };
@@ -907,29 +1179,22 @@ test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row d
         const f0 = try (if (bottom_up) stream.encodeBottomUp(allocator, w, h, rgba) else stream.encode(allocator, w, h, rgba));
         defer allocator.free(f0);
         // Flip boundary row right before chunk 1 (top-down row 15) and before last chunk (bottom-up row 15 = h-16).
-        rgba[15 * w * 4 + 12] ^= 0xFF;
-        rgba[(h - 16) * w * 4 + 12] ^= 0xFF;
+        rgba[15 * row_bytes + 12] ^= 0xFF;
+        rgba[(h - 16) * row_bytes + 12] ^= 0xFF;
         const f1 = try (if (bottom_up) stream.encodeBottomUp(allocator, w, h, rgba) else stream.encode(allocator, w, h, rgba));
         defer allocator.free(f1);
+        const oneshot = try (if (bottom_up) encodePngBottomUp(allocator, w, h, rgba) else encodePng(allocator, w, h, rgba));
+        defer allocator.free(oneshot);
 
-        var idat: std.ArrayList(u8) = .empty;
-        defer idat.deinit(allocator);
-        var pos: usize = 8;
-        while (pos + 12 <= f1.len) {
-            const clen = std.mem.readInt(u32, f1[pos..][0..4], .big);
-            const ctype = f1[pos + 4 ..][0..4];
-            const payload = f1[pos + 8 ..][0..clen];
-            const expected_crc = std.mem.readInt(u32, f1[pos + 8 + clen ..][0..4], .big);
-            try std.testing.expectEqual(crc32Slice8(crc32Slice8(0, ctype), payload), expected_crc);
-            if (std.mem.eql(u8, ctype, "IDAT")) try idat.appendSlice(allocator, payload);
-            pos += 12 + clen;
-        }
-        var in_r: std.Io.Reader = .fixed(idat.items);
-        var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &.{});
-        var inflated: std.Io.Writer.Allocating = .init(allocator);
-        defer inflated.deinit();
-        _ = try decomp.reader.streamRemaining(&inflated.writer);
-        try std.testing.expectEqual(h * (w * 4 + 1), inflated.written().len);
+        const expected_top_down: []const u8 = if (bottom_up) blk: {
+            for (0..h) |y| {
+                @memcpy(flipped[y * row_bytes ..][0..row_bytes], rgba[(h - 1 - y) * row_bytes ..][0..row_bytes]);
+            }
+            break :blk flipped;
+        } else rgba;
+
+        try verifyTestPngChunksAndPixels(allocator, f1, w, h, expected_top_down, .perceptual);
+        try verifyTestPngChunksAndPixels(allocator, oneshot, w, h, expected_top_down, .perceptual);
     }
 }
 
