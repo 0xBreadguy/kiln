@@ -72,14 +72,14 @@ test "issue #1: proportional word spaces never collapse at 12-14px and monospace
         "HDR Bloom: NORMAL",
     };
 
-    var insts = std.ArrayList(text.atlas.GlyphInstance).init(std.testing.allocator);
-    defer insts.deinit();
+    var insts: std.ArrayList(text.atlas.GlyphInstance) = .empty;
+    defer insts.deinit(std.testing.allocator);
 
     for ([_]u16{ 0, 1 }) |font_id| {
         for ([_]u16{ 12, 13, 14 }) |sz| {
             for (repro_strings) |s| {
                 insts.clearRetainingCapacity();
-                _ = atlas.appendGlyphInstancesBounded(&insts, s, 0.0, 0.0, 20.0, font_id, sz, 0, .{ 255, 255, 255, 255 });
+                _ = atlas.appendGlyphInstancesBounded(std.testing.allocator, &insts, s, 0.0, 0.0, 20.0, font_id, sz, 0, .{ 255, 255, 255, 255 });
 
                 // Map visible glyph index across each space boundary in `s`.
                 var gi_out: usize = 0;
@@ -125,7 +125,7 @@ test "issue #1: proportional word spaces never collapse at 12-14px and monospace
 
     // Non-baked scaled size (13px from 14px) has no ~0.9px vertical baseline jump across flat-bottom letters.
     insts.clearRetainingCapacity();
-    _ = atlas.appendGlyphInstancesBounded(&insts, "FHILMNRT", 0.0, 0.0, 20.0, 0, 13, 0, .{ 255, 255, 255, 255 });
+    _ = atlas.appendGlyphInstancesBounded(std.testing.allocator, &insts, "FHILMNRT", 0.0, 0.0, 20.0, 0, 13, 0, .{ 255, 255, 255, 255 });
     var min_bot: f32 = std.math.inf(f32);
     var max_bot: f32 = -std.math.inf(f32);
     for (insts.items) |g| {

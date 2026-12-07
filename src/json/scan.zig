@@ -11,7 +11,7 @@ pub const Scanner = struct {
     state: State = .root,
     depth: usize = 0,
     parents: [16]State = undefined,
-    deep_parents: std.ArrayListUnmanaged(State) = .{},
+    deep_parents: std.ArrayList(State) = .empty,
 
     pub const NextError = std.json.Scanner.NextError;
     pub const PeekError = std.json.Scanner.PeekError;
@@ -55,10 +55,9 @@ pub const Scanner = struct {
             const v: Vec = @as(*align(1) const Vec, @ptrCast(self.bytes.ptr + i)).*;
             const stop = @as(u16, @bitCast(v == @as(Vec, @splat('"')))) |
                 @as(u16, @bitCast(v == @as(Vec, @splat('\\')))) |
-                @as(u16, @bitCast(v < @as(Vec, @splat(32)))) |
-                @as(u16, @bitCast(v >= @as(Vec, @splat(128))));
+                @as(u16, @bitCast(@as(@Vector(16, i8), @bitCast(v)) < @as(@Vector(16, i8), @splat(32))));
             if (stop != 0) {
-                i += if (comptime @import("builtin").cpu.arch.endian() == .little) @ctz(stop) else @clz(stop);
+                i += if (comptime @import("builtin").target.cpu.arch.endian() == .little) @ctz(stop) else @clz(stop);
                 break;
             }
         }
@@ -218,4 +217,15 @@ test "json_scan tokenizes nested objects, SIMD ASCII strings, escapes, and numbe
     try std.testing.expectEqual(Token.array_end, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.object_end, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.end_of_document, try s.nextAllocMax(a, .alloc_if_needed, 1024));
+
+    const scanAll = struct {
+        fn run(src_in: []const u8, al: Allocator) !void {
+            var sc = Scanner{ .bytes = src_in };
+            defer sc.deinit(al);
+            while ((try sc.nextAllocMax(al, .alloc_if_needed, 64)) != .end_of_document) {}
+        }
+    }.run;
+    try scanAll("[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]", a);
+    inline for (.{ "[1,]", "{\"a\":1,}", "01" }) |bad| try std.testing.expectError(error.SyntaxError, scanAll(bad, a));
+    inline for (.{ "-", "1.", "1e+", "\"abc" }) |bad| try std.testing.expectError(error.UnexpectedEndOfInput, scanAll(bad, a));
 }

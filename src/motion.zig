@@ -69,7 +69,7 @@ pub const Spring = struct {
         var r10: f64 = 0.0;
         var r11: f64 = 1.0;
         var n = steps;
-        while (n > 0) : (n >>= 1) {
+        while (n > 0) {
             if ((n & 1) != 0) {
                 const n00 = r00 * a00 + r01 * a10;
                 const n01 = r00 * a01 + r01 * a11;
@@ -80,6 +80,8 @@ pub const Spring = struct {
                 r10 = n10;
                 r11 = n11;
             }
+            n >>= 1;
+            if (n == 0) break;
             const m00 = a00 * a00 + a01 * a10;
             const m01 = a00 * a01 + a01 * a11;
             const m10 = a10 * a00 + a11 * a10;

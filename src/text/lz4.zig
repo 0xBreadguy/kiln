@@ -1,19 +1,30 @@
 //! Raw LZ4 blocks for the baked font atlas. Runtime needs only the decoder.
 const std = @import("std");
 
-fn writeLength(out: *std.ArrayList(u8), len: usize) !void {
+fn writeLengthAssumeCapacity(out: *std.ArrayList(u8), len: usize) void {
     var remaining = len;
-    while (remaining >= 255) : (remaining -= 255) try out.append(255);
-    try out.append(@intCast(remaining));
+    while (remaining >= 255) : (remaining -= 255) out.appendAssumeCapacity(255);
+    out.appendAssumeCapacity(@intCast(remaining));
 }
 
-fn sequence(out: *std.ArrayList(u8), literals: []const u8, offset: u16, match_len: usize) !void {
-    try out.append(@intCast((@as(usize, @min(literals.len, 15)) << 4) | @min(match_len, 15)));
-    if (literals.len >= 15) try writeLength(out, literals.len - 15);
-    try out.appendSlice(literals);
+fn sequenceAssumeCapacity(out: *std.ArrayList(u8), literals: []const u8, offset: u16, match_len: usize) void {
+    out.appendAssumeCapacity(@intCast((@as(usize, @min(literals.len, 15)) << 4) | @min(match_len, 15)));
+    if (literals.len >= 15) writeLengthAssumeCapacity(out, literals.len - 15);
+    out.appendSliceAssumeCapacity(literals);
     if (offset == 0) return;
-    try out.appendSlice(&.{ @truncate(offset), @truncate(offset >> 8) });
-    if (match_len >= 15) try writeLength(out, match_len - 15);
+    out.appendSliceAssumeCapacity(&.{ @truncate(offset), @truncate(offset >> 8) });
+    if (match_len >= 15) writeLengthAssumeCapacity(out, match_len - 15);
+}
+
+fn sequence(out: *std.ArrayList(u8), allocator: std.mem.Allocator, literals: []const u8, offset: u16, match_len: usize) !void {
+    var need: usize = 1 + literals.len;
+    if (literals.len >= 15) need += (literals.len - 15) / 255 + 1;
+    if (offset != 0) {
+        need += 2;
+        if (match_len >= 15) need += (match_len - 15) / 255 + 1;
+    }
+    try out.ensureUnusedCapacity(allocator, need);
+    sequenceAssumeCapacity(out, literals, offset, match_len);
 }
 
 fn matchLength(a: [*]const u8, b: [*]const u8, limit: usize) usize {
@@ -36,8 +47,8 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(
     defer allocator.free(chain);
     @memset(heads, std.math.maxInt(u32));
 
-    var out = std.ArrayList(u8).init(allocator);
-    errdefer out.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
     var anchor: usize = 0;
     var pending_len: usize = 0;
     var pending_offset: u16 = 0;
@@ -71,7 +82,7 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(
             candidate = chain[candidate & 0xffff];
         }
         if (pending_len != 0 and (best_offset == 0 or best_len <= pending_len + 1)) {
-            try sequence(&out, input[anchor .. i - 1], pending_offset, pending_len - 4);
+            try sequence(&out, allocator, input[anchor .. i - 1], pending_offset, pending_len - 4);
             anchor = i - 1 + pending_len;
             pending_len = 0;
         } else {
@@ -81,10 +92,10 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(
         i += 1;
     }
     if (pending_len != 0) {
-        try sequence(&out, input[anchor .. i - 1], pending_offset, pending_len - 4);
+        try sequence(&out, allocator, input[anchor .. i - 1], pending_offset, pending_len - 4);
         anchor = i - 1 + pending_len;
     }
-    try sequence(&out, input[anchor..], 0, 0);
+    try sequence(&out, allocator, input[anchor..], 0, 0);
     return out;
 }
 
@@ -169,20 +180,20 @@ pub fn compressDense(allocator: std.mem.Allocator, input: []const u8) !std.Array
         }
     }
 
-    var path = std.ArrayList(usize).init(allocator);
-    defer path.deinit();
+    var path: std.ArrayList(usize) = .empty;
+    defer path.deinit(allocator);
     var end = final_anchor;
     while (end != 0) {
-        try path.append(end);
+        try path.append(allocator, end);
         end = nodes[end].anchor;
     }
-    var out = std.ArrayList(u8).init(allocator);
-    errdefer out.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
     while (path.pop()) |match_end| {
         const node = nodes[match_end];
-        try sequence(&out, input[node.anchor..node.match_start], node.offset, match_end - node.match_start - 4);
+        try sequence(&out, allocator, input[node.anchor..node.match_start], node.offset, match_end - node.match_start - 4);
     }
-    try sequence(&out, input[final_anchor..], 0, 0);
+    try sequence(&out, allocator, input[final_anchor..], 0, 0);
     return out;
 }
 
@@ -260,12 +271,12 @@ pub fn decompress(input: []const u8, output: []u8) !void {
         const match_len = len + 4;
         if (offset == 1) {
             @memset(output[dst..][0..match_len], output[start]);
-        } else if (offset >= 16 and match_len + 15 <= output.len - dst) {
+        } else if (offset >= 16 and output.len - dst - match_len >= 15) {
             var copied: usize = 0;
             while (copied < match_len) : (copied += 16)
                 copy16(output.ptr + dst + copied, output.ptr + start + copied);
         } else {
-            var copied = @min(match_len, offset);
+            var copied: usize = @min(match_len, offset);
             @memcpy(output[dst..][0..copied], output[start..][0..copied]);
             while (copied < match_len) {
                 const chunk = @min(match_len - copied, copied);
@@ -278,19 +289,9 @@ pub fn decompress(input: []const u8, output: []u8) !void {
     return error.BadTextAtlas;
 }
 
-/// Ultra-fast 1-probe greedy LZ4 block compressor (~300-800 MB/s, zero DP table).
-pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
-    if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
-    var out = std.ArrayList(u8).init(allocator);
-    errdefer out.deinit();
-    if (input.len < 13) {
-        try sequence(&out, input, 0, 0);
-        return out;
-    }
-    try out.ensureTotalCapacity(input.len + (input.len / 255) + 16);
-
-    var table: [1 << 14]u32 = undefined;
-    @memset(&table, std.math.maxInt(u32));
+fn compressFastImpl(comptime Entry: type, out: *std.ArrayList(u8), input: []const u8) void {
+    const empty_slot = std.math.maxInt(Entry);
+    var table: [1 << 14]Entry = @splat(empty_slot);
 
     const mflimit = input.len - 12;
     const matchlimit = input.len - 5;
@@ -308,7 +309,7 @@ pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayL
             const h = (word *% 2654435761) >> 18;
             const prev = table[h];
             table[h] = @intCast(i);
-            if (prev != std.math.maxInt(u32) and i > prev and i - prev <= 65535 and
+            if (prev != empty_slot and i > prev and i - prev <= 65535 and
                 std.mem.readInt(u32, input[prev..][0..4], .little) == word)
             {
                 candidate = prev;
@@ -329,7 +330,7 @@ pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayL
 
         const offset: u16 = @intCast(i - candidate);
         const mlen = matchLength(input.ptr + candidate, input.ptr + i, matchlimit - i);
-        try sequence(&out, input[anchor..i], offset, mlen - 4);
+        sequenceAssumeCapacity(out, input[anchor..i], offset, mlen - 4);
         i += mlen;
         anchor = i;
         if (i <= mflimit) {
@@ -338,13 +339,30 @@ pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayL
         }
     }
 
-    try sequence(&out, input[anchor..], 0, 0);
+    sequenceAssumeCapacity(out, input[anchor..], 0, 0);
+}
+
+/// Ultra-fast 1-probe greedy LZ4 block compressor (~300-800 MB/s, zero DP table).
+pub fn compressFast(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
+    if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    if (input.len < 13) {
+        try sequence(&out, allocator, input, 0, 0);
+        return out;
+    }
+    try out.ensureTotalCapacity(allocator, input.len + (input.len / 255) + 16);
+    if (input.len <= 65536) {
+        compressFastImpl(u16, &out, input);
+    } else {
+        compressFastImpl(u32, &out, input);
+    }
     return out;
 }
 
 test "lz4 round-trips empty, literal, overlapping RLE, and extended-length blocks" {
     const alloc = std.testing.allocator;
-    var rle = [_]u8{0x5A} ** 400;
+    const rle: [400]u8 = @splat(0x5A);
     var overlap: [320]u8 = undefined;
     for (&overlap, 0..) |*b, idx| b.* = @intCast((idx % 3) + 1);
     var mixed: [600]u8 = undefined;
@@ -354,15 +372,31 @@ test "lz4 round-trips empty, literal, overlapping RLE, and extended-length block
     const cases = [_][]const u8{ "", "short", "0123456789abcdef0123456789abcdef", &rle, &overlap, &mixed };
     for (cases) |src| {
         var compressed = try compressDense(alloc, src);
-        defer compressed.deinit();
+        defer compressed.deinit(alloc);
         const out = try alloc.alloc(u8, src.len);
         defer alloc.free(out);
         try decompress(compressed.items, out);
         try std.testing.expectEqualSlices(u8, src, out);
 
+        var c0 = try compress(alloc, src);
+        defer c0.deinit(alloc);
+        try decompress(c0.items, out);
+        try std.testing.expectEqualSlices(u8, src, out);
+
         var fast = try compressFast(alloc, src);
-        defer fast.deinit();
+        defer fast.deinit(alloc);
         try decompress(fast.items, out);
         try std.testing.expectEqualSlices(u8, src, out);
+    }
+    var big: [65_600]u8 = undefined;
+    for (&big, 0..) |*b, idx| b.* = @truncate((idx / 9) ^ (idx >> 8));
+    var big_fast = try compressFast(alloc, &big);
+    defer big_fast.deinit(alloc);
+    var big_out: [65_600]u8 = undefined;
+    try decompress(big_fast.items, &big_out);
+    try std.testing.expectEqualSlices(u8, &big, &big_out);
+    var small: [4]u8 = undefined;
+    inline for (.{ .{ "", &small }, .{ "\xf0", &small }, .{ "\x10a\x00\x00", &small }, .{ "\x10a\x05\x00", &small }, .{ "\x10a\x01\x00", &small }, .{ "\x10a", small[0..0] } }) |c| {
+        try std.testing.expectError(error.BadTextAtlas, decompress(c[0], c[1]));
     }
 }

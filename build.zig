@@ -34,27 +34,18 @@ pub fn addBakeAtlasStep(
 ) std.Build.LazyPath {
     const run = b.addRunArtifact(baker);
     run.addArg("--out");
-    const out_file = run.addOutputFileArg(opts.output_name);
-    run.addArg("--width");
-    run.addArg(b.fmt("{d}", .{opts.width}));
-    run.addArg("--max-height");
-    run.addArg(b.fmt("{d}", .{opts.max_height}));
-    run.addArg("--min-space-em");
-    run.addArg(b.fmt("{d:.4}", .{opts.min_space_em}));
+    const out_file = run.addOutputFileArg2(opts.output_name, .{});
+    run.addArgs(&.{
+        "--width",        b.fmt("{d}", .{opts.width}),
+        "--max-height",   b.fmt("{d}", .{opts.max_height}),
+        "--min-space-em", b.fmt("{d:.4}", .{opts.min_space_em}),
+    });
     for (opts.fonts) |font| {
         run.addArg("--font-file");
         run.addFileArg(font.path);
-        run.addArg("--sizes");
-        run.addArg(font.sizes);
-        if (font.subset) |chars| {
-            run.addArg("--subset");
-            run.addArg(chars);
-        }
-        for (font.subset_sizes) |sub| {
-            run.addArg("--subset-sizes");
-            run.addArg(sub.sizes);
-            run.addArg(sub.chars);
-        }
+        run.addArgs(&.{ "--sizes", font.sizes });
+        if (font.subset) |chars| run.addArgs(&.{ "--subset", chars });
+        for (font.subset_sizes) |sub| run.addArgs(&.{ "--subset-sizes", sub.sizes, sub.chars });
     }
     return out_file;
 }
@@ -74,65 +65,46 @@ pub fn build(b: *std.Build) void {
     const kiln_core_mod = b.addModule("kiln-core", .{
         .root_source_file = b.path("src/core.zig"),
     });
-    const core_import: std.Build.Module.Import = .{ .name = "kiln-core", .module = kiln_core_mod };
 
     // -------------------------------------------------------------------------
     // 1. Exported `kiln` Zig module (consumable via `build.zig.zon` path dep)
     // -------------------------------------------------------------------------
-    const kiln_mod = b.addModule("kiln", .{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{core_import},
-    });
-    kiln_mod.addIncludePath(b.path("deps"));
-    const clay_opt_flag: []const u8 = if (optimize == .ReleaseFast) "-O3" else "-O2";
-    addClayCSource(b, kiln_mod, target, clay_opt_flag, requested_android_api);
+    const kiln_mod = createKilnModule(b, "kiln", kiln_core_mod, target, optimize, requested_android_api, true);
 
     // -------------------------------------------------------------------------
     // 2. Host build-time font baker: `kiln-bake-atlas`
     // -------------------------------------------------------------------------
-    const kiln_host_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseFast,
-        .link_libc = true,
-        .imports = &.{core_import},
-    });
-    kiln_host_mod.addIncludePath(b.path("deps"));
+    const kiln_host_mod = createKilnModule(b, null, kiln_core_mod, b.graph.host, .fast, requested_android_api, false);
 
     const baker = b.addExecutable(.{
         .name = "kiln-bake-atlas",
-        .root_source_file = b.path("tools/bake_atlas.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseFast,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bake_atlas.zig"),
+            .target = b.graph.host,
+            .optimize = .fast,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = kiln_host_mod }},
+        }),
     });
-    baker.root_module.addImport("kiln", kiln_host_mod);
-    baker.addIncludePath(b.path("deps"));
-    baker.addCSourceFiles(.{
+    baker.root_module.addIncludePath(b.path("deps"));
+    baker.root_module.addCSourceFiles(.{
         .files = &.{"deps/stb_truetype_impl.c"},
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined" },
     });
-    baker.linkLibC();
     b.installArtifact(baker);
 
+    const regular_font = b.path("assets/fonts/PlusJakartaSans-Regular.ttf");
+    const mono_font = b.path("assets/fonts/JetBrainsMono-Medium.ttf");
+
     // Default demo atlas baked from Kiln's bundled OFL fonts
-    const run_demo_bake = b.addRunArtifact(baker);
-    run_demo_bake.addArg("--out");
-    const demo_atlas = run_demo_bake.addOutputFileArg("kiln_demo_atlas.bin");
-    run_demo_bake.addArg("--font-file");
-    run_demo_bake.addFileArg(b.path("assets/fonts/PlusJakartaSans-Regular.ttf"));
-    run_demo_bake.addArg("--sizes");
-    run_demo_bake.addArg("14,16,18,22,28");
-    run_demo_bake.addArg("--font-file");
-    run_demo_bake.addFileArg(b.path("assets/fonts/PlusJakartaSans-Bold.ttf"));
-    run_demo_bake.addArg("--sizes");
-    run_demo_bake.addArg("14,16,20,28,36");
-    run_demo_bake.addArg("--font-file");
-    run_demo_bake.addFileArg(b.path("assets/fonts/JetBrainsMono-Medium.ttf"));
-    run_demo_bake.addArg("--sizes");
-    run_demo_bake.addArg("14,16,18");
+    const demo_atlas = addBakeAtlasStep(b, baker, .{
+        .output_name = "kiln_demo_atlas.bin",
+        .fonts = &.{
+            .{ .path = regular_font, .sizes = "14,16,18,22,28" },
+            .{ .path = b.path("assets/fonts/PlusJakartaSans-Bold.ttf"), .sizes = "14,16,20,28,36" },
+            .{ .path = mono_font, .sizes = "14,16,18" },
+        },
+    });
 
     const bake_step = b.step("bake-atlas", "Bake Kiln's default demo KLA1 font atlas");
     bake_step.dependOn(&b.addInstallFile(demo_atlas, "kiln_demo_atlas.bin").step);
@@ -141,64 +113,59 @@ pub fn build(b: *std.Build) void {
     // 3. `zig build test` — Pure CPU unit tests + KLA1 baked-atlas tests
     // -------------------------------------------------------------------------
     const unit_tests = b.addTest(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+        .name = "kiln-unit-tests",
+        .root_module = createKilnModule(b, null, kiln_core_mod, b.graph.host, optimize, requested_android_api, true),
     });
-    unit_tests.root_module.addImport("kiln-core", kiln_core_mod);
-    unit_tests.addIncludePath(b.path("deps"));
-    addClayCSource(b, unit_tests.root_module, b.graph.host, clay_opt_flag, requested_android_api);
-    unit_tests.linkLibC();
-    unit_tests.linkSystemLibrary("m");
+    unit_tests.root_module.linkSystemLibrary("m", .{});
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
     // Every test moved into `kiln-core` runs from the core root, which is never
     // linked against libc here (proves the core tests need neither libc nor Clay).
     const core_tests = b.addTest(.{
-        .root_source_file = b.path("src/core.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+        .name = "kiln-core-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/core.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+        }),
     });
     const run_core_tests = b.addRunArtifact(core_tests);
 
-    const atlas_kiln_mod = if (target.query.isNative()) kiln_mod else blk: {
-        const m = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
+    const atlas_kiln_mod = if (target.query.isNative())
+        kiln_mod
+    else
+        createKilnModule(b, null, kiln_core_mod, b.graph.host, optimize, requested_android_api, true);
+
+    const atlas_tests = b.addTest(.{
+        .name = "kiln-atlas-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/text/atlas_tests.zig"),
             .target = b.graph.host,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{core_import},
-        });
-        m.addIncludePath(b.path("deps"));
-        addClayCSource(b, m, b.graph.host, clay_opt_flag, requested_android_api);
-        break :blk m;
-    };
-
-    const atlas_tests = b.addTest(.{
-        .root_source_file = b.path("src/text/atlas_tests.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
     });
-    atlas_tests.root_module.addImport("kiln", atlas_kiln_mod);
-    atlas_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
-    const brand = b.path("assets/fonts/PlusJakartaSans-Regular.ttf");
-    const mono = b.path("assets/fonts/JetBrainsMono-Medium.ttf");
-    const subset_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
-        .{ .path = brand, .sizes = "36", .subset = "kiln?" },
-        .{ .path = mono, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },
+    const subset_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_subset_atlas.bin", .width = 512, .fonts = &.{
+        .{ .path = regular_font, .sizes = "36", .subset = "kiln?" },
+        .{ .path = mono_font, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },
     } });
-    const full_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
-        .{ .path = brand, .sizes = "36" },
-        .{ .path = mono, .sizes = "16,64,32" },
+    const full_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_full_atlas.bin", .width = 512, .fonts = &.{
+        .{ .path = regular_font, .sizes = "36" },
+        .{ .path = mono_font, .sizes = "16,64,32" },
     } });
-    const mono16_atlas = addBakeAtlasStep(b, baker, .{ .width = 512, .fonts = &.{
-        .{ .path = mono, .sizes = "16" },
+    const mono16_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_mono16_atlas.bin", .width = 512, .fonts = &.{
+        .{ .path = mono_font, .sizes = "16" },
     } });
-    atlas_tests.root_module.addAnonymousImport("mono16_atlas", .{ .root_source_file = mono16_atlas });
-    atlas_tests.root_module.addAnonymousImport("subset_atlas", .{ .root_source_file = subset_atlas });
-    atlas_tests.root_module.addAnonymousImport("full_atlas", .{ .root_source_file = full_atlas });
-    atlas_tests.linkLibC();
-    atlas_tests.linkSystemLibrary("m");
+    inline for (.{
+        .{ "demo_atlas", demo_atlas },
+        .{ "mono16_atlas", mono16_atlas },
+        .{ "subset_atlas", subset_atlas },
+        .{ "full_atlas", full_atlas },
+    }) |imp| {
+        atlas_tests.root_module.addAnonymousImport(imp[0], .{ .root_source_file = imp[1] });
+    }
+    atlas_tests.root_module.linkSystemLibrary("m", .{});
     const run_atlas_tests = b.addRunArtifact(atlas_tests);
 
     const test_step = b.step("test", "Run Kiln unit tests and KLA1 baked-atlas round-trip tests");
@@ -209,19 +176,7 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
     // -------------------------------------------------------------------------
-    const headless_opts = b.addOptions();
-    headless_opts.addOption(bool, "enable_sdl3", false);
-
-    const headless_verify = b.addExecutable(.{
-        .name = "kiln-headless-verify",
-        .root_source_file = b.path("examples/demo_viewport.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    headless_verify.root_module.addImport("kiln", kiln_mod);
-    headless_verify.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
-    headless_verify.root_module.addOptions("build_options", headless_opts);
-    linkHeadless(headless_verify, target);
+    const headless_verify = addDemoExecutable(b, "kiln-headless-verify", kiln_mod, demo_atlas, target, optimize, false);
     b.installArtifact(headless_verify);
 
     const run_verify = b.addRunArtifact(headless_verify);
@@ -232,19 +187,7 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     // 5. `kiln-demo` — Interactive SDL3 + Headless Multi-Pass RGBA16F Viewport Demo
     // -------------------------------------------------------------------------
-    const desktop_opts = b.addOptions();
-    desktop_opts.addOption(bool, "enable_sdl3", true);
-
-    const demo = b.addExecutable(.{
-        .name = "kiln-demo",
-        .root_source_file = b.path("examples/demo_viewport.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    demo.root_module.addImport("kiln", kiln_mod);
-    demo.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
-    demo.root_module.addOptions("build_options", desktop_opts);
-    linkDesktop(demo, target);
+    const demo = addDemoExecutable(b, "kiln-demo", kiln_mod, demo_atlas, target, optimize, true);
 
     const install_demo = b.addInstallArtifact(demo, .{});
     const build_demo_step = b.step("build-demo", "Build interactive SDL3 kiln-demo binary");
@@ -252,38 +195,32 @@ pub fn build(b: *std.Build) void {
 
     const run_demo = b.addRunArtifact(demo);
     run_demo.step.dependOn(&install_demo.step);
-    if (b.args) |args| run_demo.addArgs(args);
+    run_demo.addPassthruArgs();
     const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --verify-headless, or --ndjson)");
     demo_step.dependOn(&run_demo.step);
 
     // -------------------------------------------------------------------------
     // 6. `zig build bench` — ReleaseFast Benchmark & Correctness Harness
     // -------------------------------------------------------------------------
-    const kiln_bench_mod = if (optimize == .ReleaseFast) kiln_mod else blk: {
-        const m = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = .ReleaseFast,
-            .link_libc = true,
-            .imports = &.{core_import},
-        });
-        m.addIncludePath(b.path("deps"));
-        addClayCSource(b, m, target, "-O3", requested_android_api);
-        break :blk m;
-    };
+    const kiln_bench_mod = if (optimize == .fast)
+        kiln_mod
+    else
+        createKilnModule(b, null, kiln_core_mod, target, .fast, requested_android_api, true);
 
     const bench_exe = b.addExecutable(.{
         .name = "kiln-bench",
-        .root_source_file = b.path("tools/bench.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench.zig"),
+            .target = target,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "kiln", .module = kiln_bench_mod }},
+        }),
     });
-    bench_exe.root_module.addImport("kiln", kiln_bench_mod);
     bench_exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
     linkHeadless(bench_exe, target);
 
     const run_bench = b.addRunArtifact(bench_exe);
-    if (b.args) |args| run_bench.addArgs(args);
+    run_bench.addPassthruArgs();
     const bench_step = b.step("bench", "Run ReleaseFast benchmark & correctness suite");
     bench_step.dependOn(&run_bench.step);
 
@@ -294,7 +231,7 @@ pub fn build(b: *std.Build) void {
     //    `generic+simd128` variants into `zig-out/wasm/`.
     // -------------------------------------------------------------------------
     const smoke_core_step = b.step("smoke-core", "Build kiln-core for wasm32-freestanding (mvp + simd128, link_libc=false)");
-    const smoke_optimize: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSmall else optimize;
+    const smoke_optimize: std.lang.Optimize = if (optimize == .debug) .small else optimize;
     if (target.result.cpu.arch.isWasm()) {
         addCoreWasmSmoke(b, smoke_core_step, kiln_core_mod, target, smoke_optimize, "kiln_core_smoke");
     } else {
@@ -314,31 +251,24 @@ pub fn build(b: *std.Build) void {
     //    Bionic headers come from `-Dandroid_ndk=<ndk root>` (generated libc file) or a
     //    caller-supplied `--libc <file>`.
     //
-    //    Zig 0.14.1 caveat: Zig-side `threadlocal`s (std's Debug-mode `Mutex` owner id,
+    //    Zig caveat: Zig-side `threadlocal`s (std's Debug-mode `Mutex` owner id,
     //    default panic/log handlers, `kiln.pool`) are emitted as native local-exec ELF TLS
     //    on Android (no emutls; Zig forces PIE there), which cannot link into `-shared`
     //    and which bionic < API 29 cannot load. The probe installs TLS-free panic/log
-    //    handlers, and `-Doptimize=Debug` (the default) maps to ReleaseSafe here so the
+    //    handlers, and `-Doptimize=debug` (the default) maps to `.safe` here so the
     //    std mutex uses its TLS-free release implementation while keeping safety checks.
     // -------------------------------------------------------------------------
-    const smoke_android_step = b.step("smoke-android", "Build the Android NDK smoke static library (requires an Android -Dtarget; Debug builds as ReleaseSafe)");
+    const smoke_android_step = b.step("smoke-android", "Build the Android NDK smoke static library (requires an Android -Dtarget; debug builds as safe)");
     if (!target.result.abi.isAndroid()) {
         smoke_android_step.dependOn(&b.addFail("smoke-android requires an Android -Dtarget (e.g. aarch64-linux-android.28 or arm-linux-androideabi.28 -Dcpu=baseline+v7a)").step);
     } else {
-        const android_smoke_opt: std.builtin.OptimizeMode = if (optimize == .Debug) .ReleaseSafe else optimize;
-        const android_kiln_mod = if (android_smoke_opt == optimize) kiln_mod else blk: {
-            const m = b.createModule(.{
-                .root_source_file = b.path("src/root.zig"),
-                .target = target,
-                .optimize = android_smoke_opt,
-                .link_libc = true,
-                .imports = &.{core_import},
-            });
-            m.addIncludePath(b.path("deps"));
-            addClayCSource(b, m, target, "-O2", requested_android_api);
-            break :blk m;
-        };
-        const android_smoke = b.addStaticLibrary(.{
+        const android_smoke_opt: std.lang.Optimize = if (optimize == .debug) .safe else optimize;
+        const android_kiln_mod = if (android_smoke_opt == optimize)
+            kiln_mod
+        else
+            createKilnModule(b, null, kiln_core_mod, target, android_smoke_opt, requested_android_api, true);
+        const android_smoke = b.addLibrary(.{
+            .linkage = .static,
             .name = "kiln_android_smoke",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("tools/android_smoke.zig"),
@@ -349,18 +279,68 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "kiln", .module = android_kiln_mod }},
             }),
         });
-        android_smoke.linkLibC();
+        var ndk_ok = true;
         if (android_ndk) |ndk| {
             if (androidLibcFile(b, ndk, target, effectiveAndroidApi(target, requested_android_api))) |libc_file| {
                 android_smoke.setLibCFile(libc_file);
-                smoke_android_step.dependOn(&b.addInstallArtifact(android_smoke, .{}).step);
             } else |err| {
+                ndk_ok = false;
                 smoke_android_step.dependOn(&b.addFail(b.fmt("-Dandroid_ndk={s}: {s} (expected <ndk>/toolchains/llvm/prebuilt/<host>/sysroot)", .{ ndk, @errorName(err) })).step);
             }
-        } else {
-            smoke_android_step.dependOn(&b.addInstallArtifact(android_smoke, .{}).step);
         }
+        if (ndk_ok) smoke_android_step.dependOn(&b.addInstallArtifact(android_smoke, .{}).step);
     }
+}
+
+fn addDemoExecutable(
+    b: *std.Build,
+    name: []const u8,
+    kiln_mod: *std.Build.Module,
+    demo_atlas: std.Build.LazyPath,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    enable_sdl3: bool,
+) *std.Build.Step.Compile {
+    const opts = b.addOptions();
+    opts.addOption(bool, "enable_sdl3", enable_sdl3);
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/demo_viewport.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+        }),
+    });
+    exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    exe.root_module.addOptions("build_options", opts);
+    if (enable_sdl3) linkDesktop(exe, target) else linkHeadless(exe, target);
+    return exe;
+}
+
+fn createKilnModule(
+    b: *std.Build,
+    public_name: ?[]const u8,
+    core_mod: *std.Build.Module,
+    mod_target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    requested_android_api: ?u32,
+    with_clay: bool,
+) *std.Build.Module {
+    const opts: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = mod_target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "kiln-core", .module = core_mod }},
+    };
+    const mod = if (public_name) |name| b.addModule(name, opts) else b.createModule(opts);
+    mod.addIncludePath(b.path("deps"));
+    if (with_clay) {
+        const clay_opt_flag: []const u8 = if (optimize == .fast) "-O3" else "-O2";
+        addClayCSource(b, mod, mod_target, clay_opt_flag, requested_android_api);
+    }
+    return mod;
 }
 
 /// Resolves the Android API level for `t`: `-Dandroid_api_level`, else the level in the
@@ -376,7 +356,7 @@ fn effectiveAndroidApi(t: std.Build.ResolvedTarget, requested: ?u32) u32 {
 }
 
 /// Pins Android targets to `effectiveAndroidApi` so Zig code, Clay, and the emitted triple
-/// all agree (Zig 0.14's own Android default is API 14). Non-Android targets pass through.
+/// all agree (Zig's own Android default is API 14). Non-Android targets pass through.
 fn withAndroidApiLevel(b: *std.Build, t: std.Build.ResolvedTarget, requested: ?u32) std.Build.ResolvedTarget {
     if (!t.result.abi.isAndroid()) return t;
     const api = effectiveAndroidApi(t, requested);
@@ -394,27 +374,28 @@ fn addClayCSource(
     opt_flag: []const u8,
     android_api: ?u32,
 ) void {
-    var flags = std.ArrayList([]const u8).init(b.allocator);
     // Mandatory Kiln guardrail: -DCLAY_DISABLE_SIMD avoids ARM64 NEON hash collisions.
     // C11 enables `_Thread_local` Clay__currentContext for cross-thread LayoutContext safety.
-    flags.appendSlice(&.{ "-std=c11", opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" }) catch @panic("OOM");
+    var flags: [8][]const u8 = undefined;
+    flags[0..4].* = .{ "-std=c11", opt_flag, "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" };
+    var n: usize = 4;
     if (mod_target.result.abi.isAndroid()) {
         const api = effectiveAndroidApi(mod_target, android_api);
-        flags.appendSlice(&.{
-            // Bionic only supports ELF TLS from API 29; emutls keeps `_Thread_local` portable.
-            "-femulated-tls",
-            // -U first so -D never trips -Wmacro-redefined under -Werror.
-            "-U__ANDROID_API__",
-            b.fmt("-D__ANDROID_API__={d}", .{api}),
-        }) catch @panic("OOM");
+        // Bionic only supports ELF TLS from API 29; emutls keeps `_Thread_local` portable.
+        // -U first so -D never trips -Wmacro-redefined under -Werror.
+        flags[4..7].* = .{ "-femulated-tls", "-U__ANDROID_API__", b.fmt("-D__ANDROID_API__={d}", .{api}) };
+        n = 7;
         // armeabi-v7a: soft-float calling convention but hardware VFP instructions, instead of
         // Zig's `androideabi` soft-float default that turns Clay layout math into __aeabi_f* calls.
         switch (mod_target.result.cpu.arch) {
-            .arm, .thumb => flags.append("-mfloat-abi=softfp") catch @panic("OOM"),
+            .arm, .thumb => {
+                flags[n] = "-mfloat-abi=softfp";
+                n += 1;
+            },
             else => {},
         }
     }
-    mod.addCSourceFiles(.{ .files = &.{"deps/clay_impl.c"}, .flags = flags.items });
+    mod.addCSourceFiles(.{ .files = &.{"deps/clay_impl.c"}, .flags = flags[0..n] });
 }
 
 fn addCoreWasmSmoke(
@@ -422,7 +403,7 @@ fn addCoreWasmSmoke(
     step: *std.Build.Step,
     core_mod: *std.Build.Module,
     wasm_target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     name: []const u8,
 ) void {
     const exe = b.addExecutable(.{
@@ -436,7 +417,7 @@ fn addCoreWasmSmoke(
         }),
     });
     exe.entry = .disabled;
-    // Export only `probe` (+ memory); `rdynamic` would also leak ReleaseSafe's ubsan runtime.
+    // Export only `probe` (+ memory); `rdynamic` would also leak safe mode's ubsan runtime.
     exe.root_module.export_symbol_names = &.{"probe"};
     step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "wasm" } } }).step);
 }
@@ -456,54 +437,53 @@ fn androidLibcFile(b: *std.Build, ndk: []const u8, t: std.Build.ResolvedTarget, 
         .x86_64 => "x86_64-linux-android",
         else => return error.UnsupportedAndroidArch,
     };
-    const ndk_abs = std.fs.path.resolve(b.allocator, &.{ndk}) catch @panic("OOM");
+    if (ndk.len == 0) return error.NdkSysrootNotFound;
+    const ndk_abs = std.Io.Dir.cwd().realPathFileAlloc(b.graph.io, ndk, b.allocator) catch return error.NdkSysrootNotFound;
     const sysroot = b.pathJoin(&.{ ndk_abs, "toolchains", "llvm", "prebuilt", host_tag, "sysroot" });
     const crt_dir = b.pathJoin(&.{ sysroot, "usr", "lib", triple, b.fmt("{d}", .{api}) });
-    if (!dirExists(sysroot)) return error.NdkSysrootNotFound;
-    if (!dirExists(crt_dir)) return error.NdkApiLevelNotFound;
+    if (!dirExists(b.graph.io, sysroot)) return error.NdkSysrootNotFound;
+    if (!dirExists(b.graph.io, crt_dir)) return error.NdkApiLevelNotFound;
     const contents = b.fmt(
         \\include_dir={s}
         \\sys_include_dir={s}
         \\crt_dir={s}
         \\msvc_lib_dir=
         \\kernel32_lib_dir=
-        \\gcc_dir=
+        \\cc_dir={s}
+        \\darwin_sdk_dir=
         \\
-    , .{ b.pathJoin(&.{ sysroot, "usr", "include" }), b.pathJoin(&.{ sysroot, "usr", "include", triple }), crt_dir });
+    , .{ b.pathJoin(&.{ sysroot, "usr", "include" }), b.pathJoin(&.{ sysroot, "usr", "include", triple }), crt_dir, crt_dir });
     const wf = b.addWriteFiles();
     return wf.add(b.fmt("android-{s}{d}.libc.txt", .{ triple, api }), contents);
 }
 
-fn dirExists(path: []const u8) bool {
-    var d = std.fs.openDirAbsolute(path, .{}) catch return false;
-    d.close();
+fn dirExists(io: std.Io, path: []const u8) bool {
+    var d = std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
+    d.close(io);
     return true;
 }
 
 pub fn linkHeadless(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
-    step.linkLibC();
+    const m = step.root_module;
+    m.link_libc = true;
     if (target.result.os.tag == .macos) {
-        step.linkFramework("OpenGL");
+        m.linkFramework("OpenGL", .{});
     } else {
-        step.linkSystemLibrary("EGL");
-        step.linkSystemLibrary("GLESv2");
-        step.linkSystemLibrary("m");
+        m.linkSystemLibrary("EGL", .{});
+        m.linkSystemLibrary("GLESv2", .{});
+        m.linkSystemLibrary("m", .{});
     }
 }
 
 pub fn linkDesktop(step: *std.Build.Step.Compile, target: std.Build.ResolvedTarget) void {
-    step.linkLibC();
-    if (target.result.os.tag == .macos) {
-        if (dirExists("/opt/homebrew/include")) step.addSystemIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
-        if (dirExists("/opt/homebrew/lib")) step.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-        if (dirExists("/usr/local/include")) step.addSystemIncludePath(.{ .cwd_relative = "/usr/local/include" });
-        if (dirExists("/usr/local/lib")) step.addLibraryPath(.{ .cwd_relative = "/usr/local/lib" });
-        step.linkSystemLibrary("SDL3");
-        step.linkFramework("OpenGL");
-    } else {
-        step.linkSystemLibrary("SDL3");
-        step.linkSystemLibrary("EGL");
-        step.linkSystemLibrary("GLESv2");
-        step.linkSystemLibrary("m");
+    linkHeadless(step, target);
+    const m = step.root_module;
+    const graph = step.step.owner.graph;
+    if (target.result.os.tag == .macos and graph.host.result.os.tag == .macos) {
+        inline for (.{ "/opt/homebrew", "/usr/local" }) |prefix| {
+            if (dirExists(graph.io, prefix ++ "/include")) m.addSystemIncludePath(graph.cwdRelativePath(prefix ++ "/include"));
+            if (dirExists(graph.io, prefix ++ "/lib")) m.addLibraryPath(graph.cwdRelativePath(prefix ++ "/lib"));
+        }
     }
+    m.linkSystemLibrary("SDL3", .{});
 }

@@ -91,8 +91,8 @@ pub const Key = enum(u16) {
         if (std.ascii.eqlIgnoreCase(name, "down") or std.ascii.eqlIgnoreCase(name, "arrowdown")) return .down;
         if (name.len == 1) {
             const ch = std.ascii.toLower(name[0]);
-            if (ch >= 'a' and ch <= 'z') return @enumFromInt(@intFromEnum(Key.a) + (ch - 'a'));
-            if (ch >= '0' and ch <= '9') return @enumFromInt(@intFromEnum(Key.num0) + (ch - '0'));
+            if (ch >= 'a' and ch <= 'z') return @fromBackingInt(@backingInt(Key.a) + (ch - 'a'));
+            if (ch >= '0' and ch <= '9') return @fromBackingInt(@backingInt(Key.num0) + (ch - '0'));
         }
         return .unknown;
     }

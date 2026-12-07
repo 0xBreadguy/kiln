@@ -381,16 +381,23 @@ fn adaptGlsl(allocator: std.mem.Allocator, src: []const u8, is_gles: bool) !stru
     const rest = src[prefix.len..];
     const header = "#version 410 core\n#define highp\n#define mediump\n#define lowp\n";
     var out = try std.ArrayList(u8).initCapacity(allocator, header.len + rest.len);
-    errdefer out.deinit();
-    try out.appendSlice(header);
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, header);
     var lines = std.mem.splitScalar(u8, rest, '\n');
     while (lines.next()) |line| {
-        const trimmed = std.mem.trimLeft(u8, line, " \t\r");
+        const trimmed = std.mem.trimStart(u8, line, " \t\r");
         if (std.mem.startsWith(u8, trimmed, "precision ")) continue;
-        try out.appendSlice(line);
-        try out.append('\n');
+        try out.appendSlice(allocator, line);
+        try out.append(allocator, '\n');
     }
-    return .{ .text = try out.toOwnedSlice(), .owned = true };
+    return .{ .text = try out.toOwnedSlice(allocator), .owned = true };
+}
+
+fn logGlError(obj: gl.GLuint, comptime label: []const u8, infoFn: anytype) void {
+    var log_buf: [1024]u8 = undefined;
+    var log_len: gl.GLsizei = 0;
+    infoFn(obj, log_buf.len, &log_len, &log_buf);
+    std.log.err("Kiln " ++ label ++ " failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
 }
 
 pub fn compileShader(allocator: std.mem.Allocator, shader_type: gl.GLenum, src: []const u8, is_gles: bool) !gl.GLuint {
@@ -408,10 +415,7 @@ pub fn compileShader(allocator: std.mem.Allocator, shader_type: gl.GLenum, src: 
     var ok: gl.GLint = 0;
     gl.glGetShaderiv(sh, gl.GL_COMPILE_STATUS, &ok);
     if (ok == 0) {
-        var log_buf: [1024]u8 = undefined;
-        var log_len: gl.GLsizei = 0;
-        gl.glGetShaderInfoLog(sh, log_buf.len, &log_len, &log_buf);
-        std.log.err("Kiln shader compile failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
+        logGlError(sh, "shader compile", gl.glGetShaderInfoLog);
         gl.glDeleteShader(sh);
         return error.ShaderCompileFailed;
     }
@@ -424,9 +428,9 @@ fn linkWithVertexShader(allocator: std.mem.Allocator, vs: gl.GLuint, frag_src: [
 
     const prog = gl.glCreateProgram();
     if (prog == 0) return error.ProgramCreateFailed;
-    if (retrievable and @hasDecl(gl, "GL_PROGRAM_BINARY_RETRIEVABLE_HINT")) {
+    if (comptime !gl_mod.is_macos) if (retrievable and @hasDecl(gl, "GL_PROGRAM_BINARY_RETRIEVABLE_HINT")) {
         gl.glProgramParameteri(prog, gl.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, gl.GL_TRUE);
-    }
+    };
     gl.glAttachShader(prog, vs);
     gl.glAttachShader(prog, fs);
     gl.glLinkProgram(prog);
@@ -434,10 +438,7 @@ fn linkWithVertexShader(allocator: std.mem.Allocator, vs: gl.GLuint, frag_src: [
     var ok: gl.GLint = 0;
     gl.glGetProgramiv(prog, gl.GL_LINK_STATUS, &ok);
     if (ok == 0) {
-        var log_buf: [1024]u8 = undefined;
-        var log_len: gl.GLsizei = 0;
-        gl.glGetProgramInfoLog(prog, log_buf.len, &log_len, &log_buf);
-        std.log.err("Kiln program link failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
+        logGlError(prog, "program link", gl.glGetProgramInfoLog);
         gl.glDeleteProgram(prog);
         return error.ProgramLinkFailed;
     }
@@ -455,7 +456,7 @@ var cache_dir_buf: [512]u8 = undefined;
 var cache_dir_len: usize = 0;
 
 pub fn setCacheDir(dir: []const u8) void {
-    const trimmed = std.mem.trimRight(u8, dir, "/");
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
     if (trimmed.len == 0 or trimmed.len > cache_dir_buf.len) {
         cache_dir_len = 0;
         return;
@@ -516,29 +517,25 @@ pub const ProgramCache = struct {
         const dir = cacheDir();
         if (dir.len == 0 or !caps.has_program_binary) return self;
 
-        std.fs.makeDirAbsolute(dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return self,
-        };
+        var dir_z_buf: [512]u8 = undefined;
+        const dir_z = std.mem.printSentinel(&dir_z_buf, "{s}", .{dir}, 0) catch return self;
+        const rc = std.c.mkdir(dir_z.ptr, 0o755);
+        if (rc != 0 and std.c.errno(rc) != .EXIST) return self;
 
-        var fbs = std.io.fixedBufferStream(&self.driver_sig_buf);
-        const w = fbs.writer();
-        w.print("{s}|{s}|{s}|{s}", .{
+        const sig = std.fmt.bufPrint(&self.driver_sig_buf, "{s}|{s}|{s}|{s}", .{
             gl_mod.getString(gl.GL_VENDOR),
             gl_mod.getString(gl.GL_RENDERER),
             gl_mod.getString(gl.GL_VERSION),
             gl_mod.getString(gl.GL_SHADING_LANGUAGE_VERSION),
-        }) catch {};
-        self.driver_sig_len = fbs.pos;
+        }) catch return self;
+        self.driver_sig_len = sig.len;
         self.dir = dir;
         self.enabled = self.driver_sig_len > 0;
         return self;
     }
 
     pub fn deinit(self: *ProgramCache, gl_valid: bool) void {
-        if (self.shared_quad_vs != 0 and gl_valid) {
-            gl.glDeleteShader(self.shared_quad_vs);
-        }
+        if (self.shared_quad_vs != 0 and gl_valid) gl.glDeleteShader(self.shared_quad_vs);
         self.shared_quad_vs = 0;
     }
 
@@ -586,13 +583,33 @@ pub const ProgramCache = struct {
     }
 
     fn tryLoadBinary(self: *ProgramCache, path: []const u8) ?gl.GLuint {
+        if (comptime gl_mod.is_macos) return null;
         if (comptime !@hasDecl(gl, "glProgramBinary")) return null;
-        const file = std.fs.openFileAbsolute(path, .{}) catch return null;
-        defer file.close();
-        const raw = file.readToEndAlloc(self.allocator, CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES) catch return null;
-        defer self.allocator.free(raw);
+        if (path.len == 0 or path[0] != '/') return null;
 
-        const decoded = decodeCachedBinary(raw) orelse return null;
+        var path_z_buf: [640]u8 = undefined;
+        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return null;
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return null;
+        defer _ = std.c.close(fd);
+
+        const max_bytes = CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES;
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(self.allocator);
+        var chunk: [16384]u8 = undefined;
+        while (true) {
+            const n = std.c.read(fd, &chunk, chunk.len);
+            if (n == 0) break;
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                return null;
+            }
+            const got: usize = @intCast(n);
+            if (raw.items.len + got > max_bytes) return null;
+            raw.appendSlice(self.allocator, chunk[0..got]) catch return null;
+        }
+
+        const decoded = decodeCachedBinary(raw.items) orelse return null;
         const prog = gl.glCreateProgram();
         if (prog == 0) return null;
         gl.glProgramBinary(prog, decoded.format, decoded.bytes.ptr, @intCast(decoded.bytes.len));
@@ -606,6 +623,7 @@ pub const ProgramCache = struct {
     }
 
     fn trySaveBinary(self: *ProgramCache, prog: gl.GLuint, path: []const u8) void {
+        if (comptime gl_mod.is_macos) return;
         if (comptime !@hasDecl(gl, "glGetProgramBinary")) return;
         var bin_len: gl.GLint = 0;
         gl.glGetProgramiv(prog, gl.GL_PROGRAM_BINARY_LENGTH, &bin_len);
@@ -622,19 +640,36 @@ pub const ProgramCache = struct {
         const encoded = encodeCachedBinary(self.allocator, bin_fmt, bin_buf[0..@intCast(actual_len)]) catch return;
         defer self.allocator.free(encoded);
 
+        // TLS-free: `std.Io.Threaded` and `std.Thread.getCurrentId()` pull native ELF TLS on Android < 29.
         var tmp_buf: [640]u8 = undefined;
-        // TLS-free: `std.Thread.getCurrentId()` would pull native ELF TLS into Android API < 29 builds.
+        var path_z_buf: [640]u8 = undefined;
         const sfx = tmp_name.next();
-        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ path, sfx.pid, sfx.seq, sfx.ns }) catch return;
-        const tmp_file = std.fs.createFileAbsolute(tmp_path, .{ .truncate = true }) catch return;
-        const wrote = tmp_file.writeAll(encoded);
-        tmp_file.close();
-        if (wrote) |_| {
-            std.fs.renameAbsolute(tmp_path, path) catch {
-                std.fs.deleteFileAbsolute(tmp_path) catch {};
-            };
-        } else |_| {
-            std.fs.deleteFileAbsolute(tmp_path) catch {};
+        const tmp_path_z = std.mem.printSentinel(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ path, sfx.pid, sfx.seq, sfx.ns }, 0) catch return;
+        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return;
+        const fd = std.c.open(tmp_path_z.ptr, .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .TRUNC = true,
+            .EXCL = true,
+            .CLOEXEC = true,
+        }, @as(c_uint, 0o644));
+        if (fd < 0) return;
+
+        var off: usize = 0;
+        while (off < encoded.len) {
+            const n = std.c.write(fd, encoded[off..].ptr, encoded.len - off);
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            off += @intCast(n);
+        }
+        const close_rc = std.c.close(fd);
+        if (off == encoded.len and close_rc == 0) {
+            if (std.c.rename(tmp_path_z.ptr, path_z.ptr) != 0) _ = std.c.unlink(tmp_path_z.ptr);
+        } else {
+            _ = std.c.unlink(tmp_path_z.ptr);
         }
     }
 };
@@ -649,7 +684,7 @@ test "program binary cache container round-trips and GLSL 410 adapter strips ES 
     const adapted = try adaptGlsl(std.testing.allocator, TEXT_FRAG_SRC, false);
     defer if (adapted.owned) std.testing.allocator.free(adapted.text);
     try std.testing.expect(std.mem.startsWith(u8, adapted.text, "#version 410 core\n"));
-    try std.testing.expect(std.mem.indexOf(u8, adapted.text, "precision mediump") == null);
+    try std.testing.expect(std.mem.find(u8, adapted.text, "precision mediump") == null);
 }
 
 test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache key is preserved" {
@@ -657,7 +692,7 @@ test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache 
     // feed `programCacheKey` and the on-disk `glProgramBinary` cache shipped with v0.3.1.
     try std.testing.expectEqual(@as(usize, 3310), SDF_RECT_FRAG_SRC.len);
     try std.testing.expectEqual(@as(u64, 0xded6e3a429a8e3e6), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
-    try std.testing.expect(std.mem.indexOf(u8, SDF_RECT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.indexOf(u8, VIEWPORT_BLIT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.indexOf(u8, IMAGE_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+    try std.testing.expect(std.mem.find(u8, SDF_RECT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+    try std.testing.expect(std.mem.find(u8, VIEWPORT_BLIT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+    try std.testing.expect(std.mem.find(u8, IMAGE_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
 }

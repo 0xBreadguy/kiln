@@ -1,17 +1,17 @@
 # AGENTS.md
 
-Repository instructions for AI coding agents working on **Kiln** (`v0.4.2`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
+Repository instructions for AI coding agents working on **Kiln** (`v0.5.0`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
 
 ## Project overview
 
-Kiln is a standalone **Zig `0.14.1` + patched Clay v0.14 + instanced GLES3 / OpenGL 4.1 Core UI micro-engine** with deterministic headless EGL/CGL verification and a freestanding, libc-free `kiln-core` sub-module.
+Kiln is a standalone **Zig `0.17.1` + patched Clay v0.14 + instanced GLES3 / OpenGL 4.1 Core UI micro-engine** with deterministic headless EGL/CGL verification and a freestanding, libc-free `kiln-core` sub-module.
 
 - Read [README.md](README.md) for quick start and consumer integration.
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer/`CustomPass`/`GpuViewport` contracts, `KLA1` font pipeline, headless NDJSON wire schema, and [Section 7 performance guidelines & trade-offs](ARCHITECTURE.md#7-performance-guidelines--design-trade-offs).
 
 ## Verification commands
 
-Run the checks relevant to your change before finishing (all require Zig `0.14.1`):
+Run the checks relevant to your change before finishing (all require Zig `0.17.1`):
 
 ```bash
 # Formatting check
@@ -51,9 +51,9 @@ Do not break these without an explicit requirement and updated tests:
    - Always compile `deps/clay_impl.c` with `-std=c11 -fno-sanitize=undefined -DCLAY_DISABLE_SIMD` (`-DCLAY_DISABLE_SIMD` prevents ARM64 NEON hash collisions).
    - Keep `Clay__currentContext` thread-local (`__thread` on Clang/GCC so macOS `__STDC_NO_THREADS__` and Android `-femulated-tls` both isolate contexts).
    - On Android targets (`target.result.abi.isAndroid()`), keep `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>`, and `-mfloat-abi=softfp` on `arm`/`thumb`.
-   - Keep the layout, text atlas, and renderer path free of Zig `threadlocal`s, including `std.Thread.getCurrentId()` and Debug-only `std.Thread.Mutex` owner tracking. Zig 0.14.1 lowers them to native ELF TLS on Android, which bionic below API 29 cannot load. Use `src/tmp_name.zig` for temp-file suffixes. The CI Android job's TLS gate covers this through `kiln_android_smoke_render` in `tools/android_smoke.zig`.
+   - Keep the layout, text atlas, and renderer path free of Zig `threadlocal`s, including `std.Thread.getCurrentId()`, `std.Io.Threaded`, and Debug-only mutex owner tracking. Zig `0.17.1` lowers them to native ELF TLS on Android, which bionic below API 29 cannot load. Use `src/tmp_name.zig` for temp-file suffixes and timing. The CI Android job's TLS gate covers this through `kiln_android_smoke_render` in `tools/android_smoke.zig`.
 2. **Tagged-union `CustomElement` (`src/layout/custom.zig`):**
-   - Keep `CustomElement.payload` a tagged union (`union(CustomKind)`). Zig 0.14.1 `ReleaseFast` miscompiles comptime-constant bare-union literals inside structs.
+   - Keep `CustomElement.payload` a tagged union (`union(CustomKind)`) rather than a bare union.
 3. **`kiln-core` freestanding boundary (`src/core.zig`):**
    - `kiln-core` must remain 100% libc-free, thread-free, and OS-free, and compile with zero WebAssembly imports on `wasm32-freestanding` (`mvp` and `generic+simd128`).
    - Keep `kiln` re-exports type-identical to `kiln.core` (`src/root.zig` tests enforce this).
@@ -64,7 +64,7 @@ Do not break these without an explicit requirement and updated tests:
    - `Renderer.invalidateGlState()` requires a current GL context; retained replays (`replayStable` / `replayPatched`) must be gated on `renderer.retainedFrameValid()`.
    - Keep shader code compatible with both GLES 3.0/3.2 (`#version 300 es`) and macOS desktop OpenGL 4.1 Core (`#version 410 core` translation in `src/gfx/shaders.zig`).
 5. **Security invariants:**
-   - All headless NDJSON PNG capture paths (`src/headless/driver.zig`, `src/headless/png.zig`) must stay confined to `output_dir_fd` (opened at init with `no_follow = true`, relative-path-only via `validateSafeRelativePath`, atomic exclusive temp rename).
+   - All headless NDJSON PNG capture paths (`src/headless/driver.zig`, `src/headless/png.zig`) must stay confined to `output_dir_fd` (opened at init with `follow_symlinks = false`, relative-path-only via `validateSafeRelativePath`, atomic exclusive temp rename).
    - Keep SFNT bounds/table validation ahead of `stb_truetype` in `tools/bake_atlas.zig`.
    - Keep overflow and bounds guards intact in `src/text/{lz4,eac_r11_codec,atlas}.zig`, `src/headless/{png,readback,driver}.zig`, and `src/json/cursor.zig`.
 

@@ -6,89 +6,139 @@
 //! untrusted third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
 //!
 //! Usage:
-//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] \
-//!       --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+//!       (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
+//!       [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
 const std = @import("std");
+const builtin = @import("builtin");
 const kiln = @import("kiln");
 const atlas_mod = kiln.text.atlas;
 const eac_r11 = kiln.text.eac_r11;
 
-const stb = @cImport({
-    @cInclude("stddef.h");
-    @cInclude("stb_truetype.h");
-});
+const debug_mode = builtin.mode == .debug or builtin.mode == .safe;
+pub const std_options: std.Options = .{
+    .allow_stack_tracing = debug_mode,
+    .networking = false,
+    .signal_stack_size = if (debug_mode) 1 << 18 else null,
+};
+
+const stb = struct {
+    pub const stbtt__buf = extern struct {
+        data: ?[*]u8,
+        cursor: c_int,
+        size: c_int,
+    };
+
+    pub const stbtt_fontinfo = extern struct {
+        userdata: ?*anyopaque,
+        data: ?[*]u8,
+        fontstart: c_int,
+        numGlyphs: c_int,
+        loca: c_int,
+        head: c_int,
+        glyf: c_int,
+        hhea: c_int,
+        hmtx: c_int,
+        vhea: c_int,
+        vmtx: c_int,
+        kern: c_int,
+        gpos: c_int,
+        svg: c_int,
+        index_map: c_int,
+        indexToLocFormat: c_int,
+        cff: stbtt__buf,
+        charstrings: stbtt__buf,
+        gsubrs: stbtt__buf,
+        subrs: stbtt__buf,
+        fontdicts: stbtt__buf,
+        fdselect: stbtt__buf,
+    };
+
+    pub extern fn stbtt_InitFont(info: *stbtt_fontinfo, data: [*]const u8, offset: c_int) callconv(.c) c_int;
+    pub extern fn stbtt_FindGlyphIndex(info: *const stbtt_fontinfo, unicode_codepoint: c_int) callconv(.c) c_int;
+    pub extern fn stbtt_ScaleForMappingEmToPixels(info: *const stbtt_fontinfo, pixels: f32) callconv(.c) f32;
+    pub extern fn stbtt_GetFontVMetrics(info: *const stbtt_fontinfo, ascent: ?*c_int, descent: ?*c_int, lineGap: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_GetGlyphHMetrics(info: *const stbtt_fontinfo, glyph_index: c_int, advanceWidth: ?*c_int, leftSideBearing: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_GetGlyphKernAdvance(info: *const stbtt_fontinfo, glyph1: c_int, glyph2: c_int) callconv(.c) c_int;
+    pub extern fn stbtt_GetGlyphBitmapBox(font: *const stbtt_fontinfo, glyph: c_int, scale_x: f32, scale_y: f32, ix0: ?*c_int, iy0: ?*c_int, ix1: ?*c_int, iy1: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_MakeGlyphBitmap(info: *const stbtt_fontinfo, output: [*]u8, out_w: c_int, out_h: c_int, out_stride: c_int, scale_x: f32, scale_y: f32, glyph: c_int) callconv(.c) void;
+};
+
+comptime {
+    const P = @sizeOf(?*anyopaque);
+    if (@sizeOf(stb.stbtt__buf) != P + 8 or @offsetOf(stb.stbtt__buf, "cursor") != P) @compileError("stbtt__buf ABI mismatch");
+    if (@sizeOf(stb.stbtt_fontinfo) != 8 * P + 104 or @offsetOf(stb.stbtt_fontinfo, "head") != 2 * P + 12 or
+        @offsetOf(stb.stbtt_fontinfo, "cff") != 2 * P + 56 or @offsetOf(stb.stbtt_fontinfo, "fdselect") != 7 * P + 96)
+    {
+        @compileError("stbtt_fontinfo ABI mismatch");
+    }
+}
 
 const KERN_N = atlas_mod.KERN_N;
 const GLYPHS_PER_FACE = atlas_mod.GLYPHS_PER_FACE;
 
-const FaceInput = struct {
-    px: f32,
-    subset: ?atlas_mod.GlyphSet = null,
-};
+const FaceInput = struct { px: f32, subset: ?atlas_mod.GlyphSet = null };
+const FontInput = struct { path: []const u8, faces: std.ArrayList(FaceInput), subset: ?atlas_mod.GlyphSet = null };
 
-const FontInput = struct {
-    path: []const u8,
-    faces: std.ArrayList(FaceInput),
-    subset: ?atlas_mod.GlyphSet = null,
-};
+const BakedSpec = struct { font_id: u16, px: f32, glyphs: atlas_mod.GlyphSet };
 
-const BakedSpec = struct {
-    font_id: u16,
-    px: f32,
-    glyphs: atlas_mod.GlyphSet,
-};
-
-fn parseFontSpec(allocator: std.mem.Allocator, raw: []const u8) !FontInput {
-    const colon = std.mem.lastIndexOfScalar(u8, raw, ':') orelse return error.InvalidFontSpec;
-    const path = raw[0..colon];
-    const sizes_str = raw[colon + 1 ..];
+fn parseFont(allocator: std.mem.Allocator, path: []const u8, sizes_str: []const u8) !FontInput {
     if (path.len == 0 or sizes_str.len == 0) return error.InvalidFontSpec;
-
-    var faces = std.ArrayList(FaceInput).init(allocator);
-    for (try parseSizes(allocator, sizes_str)) |px| try faces.append(.{ .px = px });
+    var faces: std.ArrayList(FaceInput) = .empty;
+    for (try parseSizes(allocator, sizes_str)) |px| try faces.append(allocator, .{ .px = px });
     return .{ .path = path, .faces = faces };
 }
 
 fn parseSizes(allocator: std.mem.Allocator, sizes_str: []const u8) ![]const f32 {
-    var sizes = std.ArrayList(f32).init(allocator);
+    var sizes: std.ArrayList(f32) = .empty;
     var it = std.mem.splitScalar(u8, sizes_str, ',');
     while (it.next()) |tok| {
         const trimmed = std.mem.trim(u8, tok, " \t");
         if (trimmed.len == 0) continue;
         const sz = try std.fmt.parseFloat(f32, trimmed);
         if (!std.math.isFinite(sz) or sz < 6.0 or sz > 256.0) return error.InvalidFontSize;
-        try sizes.append(sz);
+        try sizes.append(allocator, sz);
     }
     if (sizes.items.len == 0) return error.InvalidFontSpec;
     return sizes.items;
 }
 
+fn readBe(comptime T: type, blob: []const u8, off: usize) T {
+    return std.mem.readInt(T, blob[off..][0..@sizeOf(T)], .big);
+}
+
+fn checkedAdd(a: usize, b: usize) error{InvalidFontFile}!usize {
+    return std.math.add(usize, a, b) catch error.InvalidFontFile;
+}
+
+fn checkedMul(a: usize, b: usize) error{InvalidFontFile}!usize {
+    return std.math.mul(usize, a, b) catch error.InvalidFontFile;
+}
+
+fn requireBounds(off: usize, len: usize, limit: usize) error{InvalidFontFile}!void {
+    if ((try checkedAdd(off, len)) > limit) return error.InvalidFontFile;
+}
+
 /// Validates a `cmap` subtable against `cm_len` for all formats understood by `stbtt_FindGlyphIndex`.
 fn validateCmapSubtable(blob: []const u8, cm_off: usize, cm_len: usize, sub_off: usize) !void {
-    const hdr_end = std.math.add(usize, sub_off, 4) catch return error.InvalidFontFile;
-    if (hdr_end > cm_len) return error.InvalidFontFile;
+    try requireBounds(sub_off, 4, cm_len);
     const base = cm_off + sub_off;
-    const fmt = std.mem.readInt(u16, blob[base..][0..2], .big);
-    switch (fmt) {
+    switch (readBe(u16, blob, base)) {
         0 => {
-            const bytes: usize = std.mem.readInt(u16, blob[base + 2 ..][0..2], .big);
+            const bytes: usize = readBe(u16, blob, base + 2);
             if (bytes < 6) return error.InvalidFontFile;
-            const end = std.math.add(usize, sub_off, bytes) catch return error.InvalidFontFile;
-            if (end > cm_len) return error.InvalidFontFile;
+            try requireBounds(sub_off, bytes, cm_len);
         },
         4 => {
-            const min_hdr = std.math.add(usize, sub_off, 14) catch return error.InvalidFontFile;
-            if (min_hdr > cm_len) return error.InvalidFontFile;
-            const seg_count_x2: usize = std.mem.readInt(u16, blob[base + 6 ..][0..2], .big);
+            try requireBounds(sub_off, 14, cm_len);
+            const seg_count_x2: usize = readBe(u16, blob, base + 6);
             if (seg_count_x2 < 2 or (seg_count_x2 & 1) != 0) return error.InvalidFontFile;
             const segcount = seg_count_x2 >> 1;
-            const fixed_bytes = std.math.add(usize, 16, segcount * 8) catch return error.InvalidFontFile;
-            const fixed_end = std.math.add(usize, sub_off, fixed_bytes) catch return error.InvalidFontFile;
-            if (fixed_end > cm_len) return error.InvalidFontFile;
+            try requireBounds(sub_off, try checkedAdd(16, segcount * 8), cm_len);
 
-            var sr: usize = std.mem.readInt(u16, blob[base + 8 ..][0..2], .big) >> 1;
-            const entry_selector: usize = std.mem.readInt(u16, blob[base + 10 ..][0..2], .big);
-            const range_shift: usize = std.mem.readInt(u16, blob[base + 12 ..][0..2], .big) >> 1;
+            var sr: usize = readBe(u16, blob, base + 8) >> 1;
+            const entry_selector: usize = readBe(u16, blob, base + 10);
+            const range_shift: usize = readBe(u16, blob, base + 12) >> 1;
             if (range_shift >= segcount or entry_selector > 16) return error.InvalidFontFile;
             var hi = range_shift;
             for (0..entry_selector) |_| {
@@ -102,41 +152,38 @@ fn validateCmapSubtable(blob: []const u8, cm_off: usize, cm_len: usize, sub_off:
             const start_off = end_off + segcount * 2 + 2;
             const range_off = start_off + segcount * 4;
             for (0..segcount) |s| {
-                const last = std.mem.readInt(u16, blob[end_off + s * 2 ..][0..2], .big);
-                const start = std.mem.readInt(u16, blob[start_off + s * 2 ..][0..2], .big);
+                const last = readBe(u16, blob, end_off + s * 2);
+                const start = readBe(u16, blob, start_off + s * 2);
                 if (start > last) return error.InvalidFontFile;
-                const id_range_off: usize = std.mem.readInt(u16, blob[range_off + s * 2 ..][0..2], .big);
+                const id_range_off: usize = readBe(u16, blob, range_off + s * 2);
                 if (id_range_off != 0) {
                     const entry_rel = sub_off + 14 + segcount * 6 + 2 + s * 2;
                     const span = @as(usize, last - start) * 2;
-                    const max_end = std.math.add(
-                        usize,
-                        std.math.add(usize, entry_rel, id_range_off) catch return error.InvalidFontFile,
-                        std.math.add(usize, span, 2) catch return error.InvalidFontFile,
-                    ) catch return error.InvalidFontFile;
-                    if (max_end > cm_len) return error.InvalidFontFile;
+                    try requireBounds(try checkedAdd(entry_rel, id_range_off), try checkedAdd(span, 2), cm_len);
                 }
             }
         },
         6 => {
-            const min_hdr = std.math.add(usize, sub_off, 10) catch return error.InvalidFontFile;
-            if (min_hdr > cm_len) return error.InvalidFontFile;
-            const count: usize = std.mem.readInt(u16, blob[base + 8 ..][0..2], .big);
-            const end = std.math.add(usize, min_hdr, count * 2) catch return error.InvalidFontFile;
-            if (end > cm_len) return error.InvalidFontFile;
+            try requireBounds(sub_off, 10, cm_len);
+            const count: usize = readBe(u16, blob, base + 8);
+            try requireBounds(sub_off + 10, count * 2, cm_len);
         },
         12, 13 => {
-            const min_hdr = std.math.add(usize, sub_off, 16) catch return error.InvalidFontFile;
-            if (min_hdr > cm_len) return error.InvalidFontFile;
-            const ngroups: usize = std.mem.readInt(u32, blob[base + 12 ..][0..4], .big);
+            try requireBounds(sub_off, 16, cm_len);
+            const ngroups: usize = readBe(u32, blob, base + 12);
             if (ngroups > std.math.maxInt(i32)) return error.InvalidFontFile;
-            const grp_bytes = std.math.mul(usize, ngroups, 12) catch return error.InvalidFontFile;
-            const end = std.math.add(usize, min_hdr, grp_bytes) catch return error.InvalidFontFile;
-            if (end > cm_len) return error.InvalidFontFile;
+            try requireBounds(sub_off + 16, try checkedMul(ngroups, 12), cm_len);
         },
         else => return error.InvalidFontFile,
     }
 }
+
+const TableTag = enum { head, hhea, maxp, cmap, hmtx, loca, glyf, cff, kern };
+const TABLE_MAP = std.StaticStringMap(TableTag).initComptime(.{
+    .{ "head", .head }, .{ "hhea", .hhea }, .{ "maxp", .maxp },
+    .{ "cmap", .cmap }, .{ "hmtx", .hmtx }, .{ "loca", .loca },
+    .{ "glyf", .glyf }, .{ "CFF ", .cff },  .{ "kern", .kern },
+});
 
 /// Pre-validates SFNT header, unique table directory tags, core table bounds (`head`, `hhea`,
 /// `maxp`, `cmap` formats 0/4/6/12/13, `hmtx`, `loca` monotonicity/containment in `glyf`,
@@ -145,75 +192,57 @@ fn validateCmapSubtable(blob: []const u8, cm_off: usize, cm_len: usize, sub_off:
 /// length-unbounded; untrusted third-party fonts must be pre-sanitized with OTS or baked in a sandbox.
 fn validateSfntBounds(blob: []const u8) !void {
     if (blob.len < 12 or blob.len > std.math.maxInt(i32)) return error.InvalidFontFile;
-    const sfnt_ver = std.mem.readInt(u32, blob[0..4], .big);
-    const valid_ver = sfnt_ver == 0x00010000 or
-        std.mem.eql(u8, blob[0..4], "OTTO") or
-        std.mem.eql(u8, blob[0..4], "true") or
-        std.mem.eql(u8, blob[0..4], "typ1");
+    const sfnt_ver = readBe(u32, blob, 0);
+    const valid_ver = sfnt_ver == 0x00010000 or std.mem.eql(u8, blob[0..4], "OTTO") or std.mem.eql(u8, blob[0..4], "true") or std.mem.eql(u8, blob[0..4], "typ1");
     if (!valid_ver) return error.InvalidFontFile;
 
-    const num_tables: usize = std.mem.readInt(u16, blob[4..6], .big);
+    const num_tables: usize = readBe(u16, blob, 4);
     if (num_tables == 0 or num_tables > 256) return error.InvalidFontFile;
-    const dir_end = std.math.add(usize, 12, try std.math.mul(usize, num_tables, 16)) catch return error.InvalidFontFile;
-    if (dir_end > blob.len) return error.InvalidFontFile;
+    try requireBounds(12, try checkedMul(num_tables, 16), blob.len);
 
     const TableSlice = struct { off: usize, len: usize };
     var seen_tags: [256][4]u8 = undefined;
-    var head: ?TableSlice = null;
-    var hhea: ?TableSlice = null;
-    var maxp: ?TableSlice = null;
-    var cmap: ?TableSlice = null;
-    var hmtx: ?TableSlice = null;
-    var loca: ?TableSlice = null;
-    var glyf: ?TableSlice = null;
-    var cff: ?TableSlice = null;
-    var kern_tbl: ?TableSlice = null;
+    var tables = std.EnumArray(TableTag, ?TableSlice).initFill(null);
 
     for (0..num_tables) |i| {
-        const rec = blob[12 + i * 16 ..][0..16];
-        const tag = rec[0..4].*;
+        const rec_off = 12 + i * 16;
+        const tag = blob[rec_off..][0..4].*;
         // Reject duplicate SFNT table tags so an earlier unvalidated record cannot shadow a later one.
         for (seen_tags[0..i]) |prev| {
             if (std.mem.eql(u8, &prev, &tag)) return error.InvalidFontFile;
         }
         seen_tags[i] = tag;
 
-        const off: usize = std.mem.readInt(u32, rec[8..12], .big);
-        const len: usize = std.mem.readInt(u32, rec[12..16], .big);
-        const end = std.math.add(usize, off, len) catch return error.InvalidFontFile;
-        if (end > blob.len) return error.InvalidFontFile;
-        const ts = TableSlice{ .off = off, .len = len };
-        if (std.mem.eql(u8, &tag, "head")) head = ts else if (std.mem.eql(u8, &tag, "hhea")) hhea = ts else if (std.mem.eql(u8, &tag, "maxp")) maxp = ts else if (std.mem.eql(u8, &tag, "cmap")) cmap = ts else if (std.mem.eql(u8, &tag, "hmtx")) hmtx = ts else if (std.mem.eql(u8, &tag, "loca")) loca = ts else if (std.mem.eql(u8, &tag, "glyf")) glyf = ts else if (std.mem.eql(u8, &tag, "CFF ")) cff = ts else if (std.mem.eql(u8, &tag, "kern")) kern_tbl = ts;
+        const off: usize = readBe(u32, blob, rec_off + 8);
+        const len: usize = readBe(u32, blob, rec_off + 12);
+        try requireBounds(off, len, blob.len);
+        if (TABLE_MAP.get(&tag)) |kind| tables.set(kind, .{ .off = off, .len = len });
     }
 
-    const h = head orelse return error.InvalidFontFile;
-    const hh = hhea orelse return error.InvalidFontFile;
-    const mp = maxp orelse return error.InvalidFontFile;
-    const cm = cmap orelse return error.InvalidFontFile;
-    const hm = hmtx orelse return error.InvalidFontFile;
+    const h = tables.get(.head) orelse return error.InvalidFontFile;
+    const hh = tables.get(.hhea) orelse return error.InvalidFontFile;
+    const mp = tables.get(.maxp) orelse return error.InvalidFontFile;
+    const cm = tables.get(.cmap) orelse return error.InvalidFontFile;
+    const hm = tables.get(.hmtx) orelse return error.InvalidFontFile;
     if (h.len < 54 or hh.len < 36 or mp.len < 6 or cm.len < 4) return error.InvalidFontFile;
 
-    const upm = std.mem.readInt(u16, blob[h.off + 18 ..][0..2], .big);
-    if (upm == 0) return error.InvalidFontFile;
-    const num_glyphs: usize = std.mem.readInt(u16, blob[mp.off + 4 ..][0..2], .big);
-    const num_hmetrics: usize = std.mem.readInt(u16, blob[hh.off + 34 ..][0..2], .big);
+    if (readBe(u16, blob, h.off + 18) == 0) return error.InvalidFontFile;
+    const num_glyphs: usize = readBe(u16, blob, mp.off + 4);
+    const num_hmetrics: usize = readBe(u16, blob, hh.off + 34);
     if (num_glyphs == 0 or num_hmetrics == 0 or num_hmetrics > num_glyphs) return error.InvalidFontFile;
-    const min_hmtx = num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2;
-    if (hm.len < min_hmtx) return error.InvalidFontFile;
+    if (hm.len < num_hmetrics * 4 + (num_glyphs - num_hmetrics) * 2) return error.InvalidFontFile;
 
     // Validate cmap encoding directory and every subtable stbtt_InitFont can select.
-    const cmap_tables: usize = std.mem.readInt(u16, blob[cm.off + 2 ..][0..2], .big);
-    const cmap_dir_end = std.math.add(usize, 4, try std.math.mul(usize, cmap_tables, 8)) catch return error.InvalidFontFile;
-    if (cmap_dir_end > cm.len) return error.InvalidFontFile;
+    const cmap_tables: usize = readBe(u16, blob, cm.off + 2);
+    try requireBounds(4, try checkedMul(cmap_tables, 8), cm.len);
     var selected_sub: ?usize = null;
     var symbol_sub: ?usize = null;
     for (0..cmap_tables) |ci| {
         const rec_off = cm.off + 4 + ci * 8;
-        const platform_id = std.mem.readInt(u16, blob[rec_off..][0..2], .big);
-        const encoding_id = std.mem.readInt(u16, blob[rec_off + 2 ..][0..2], .big);
-        const sub_off: usize = std.mem.readInt(u32, blob[rec_off + 4 ..][0..4], .big);
-        const sub_hdr_end = std.math.add(usize, sub_off, 4) catch return error.InvalidFontFile;
-        if (sub_hdr_end > cm.len) return error.InvalidFontFile;
+        const platform_id = readBe(u16, blob, rec_off);
+        const encoding_id = readBe(u16, blob, rec_off + 2);
+        const sub_off: usize = readBe(u32, blob, rec_off + 4);
+        try requireBounds(sub_off, 4, cm.len);
         if (platform_id == 3 and (encoding_id == 1 or encoding_id == 10)) {
             selected_sub = sub_off;
         } else if (platform_id == 3 and encoding_id == 0) {
@@ -225,41 +254,55 @@ fn validateSfntBounds(blob: []const u8) !void {
     const active_cmap_sub = selected_sub orelse symbol_sub orelse return error.InvalidFontFile;
     try validateCmapSubtable(blob, cm.off, cm.len, active_cmap_sub);
 
-    if (glyf) |gl| {
-        const lc = loca orelse return error.InvalidFontFile;
-        const idx_fmt = std.mem.readInt(i16, blob[h.off + 50 ..][0..2], .big);
+    if (tables.get(.glyf)) |gl| {
+        const lc = tables.get(.loca) orelse return error.InvalidFontFile;
+        const idx_fmt = readBe(i16, blob, h.off + 50);
         const entry_sz: usize = if (idx_fmt == 0) 2 else if (idx_fmt == 1) 4 else return error.InvalidFontFile;
-        const need_loca = std.math.mul(usize, num_glyphs + 1, entry_sz) catch return error.InvalidFontFile;
-        if (lc.len < need_loca) return error.InvalidFontFile;
+        if (lc.len < try checkedMul(num_glyphs + 1, entry_sz)) return error.InvalidFontFile;
         // Validate monotonicity and containment of every `loca` entry inside `glyf`.
         var prev_off: usize = 0;
         for (0..num_glyphs + 1) |gi| {
-            const g_off: usize = if (idx_fmt == 0)
-                @as(usize, std.mem.readInt(u16, blob[lc.off + gi * 2 ..][0..2], .big)) * 2
-            else
-                std.mem.readInt(u32, blob[lc.off + gi * 4 ..][0..4], .big);
+            const g_off: usize = if (idx_fmt == 0) @as(usize, readBe(u16, blob, lc.off + gi * 2)) * 2 else readBe(u32, blob, lc.off + gi * 4);
             if (g_off > gl.len or (gi > 0 and g_off < prev_off)) return error.InvalidFontFile;
             prev_off = g_off;
         }
-    } else if (cff == null) {
+    } else if (tables.get(.cff) == null) {
         return error.InvalidFontFile;
     }
 
     // Validate OpenType format-0 `kern` subtable bounds if `stbtt__GetGlyphKernInfoAdvance` will read it.
-    if (kern_tbl) |kr| {
+    if (tables.get(.kern)) |kr| {
         if (kr.len < 4) return error.InvalidFontFile;
-        const n_tables = std.mem.readInt(u16, blob[kr.off + 2 ..][0..2], .big);
-        if (n_tables >= 1) {
+        if (readBe(u16, blob, kr.off + 2) >= 1) {
             if (kr.len < 10) return error.InvalidFontFile;
-            const coverage = std.mem.readInt(u16, blob[kr.off + 8 ..][0..2], .big);
-            if (coverage == 1) {
+            if (readBe(u16, blob, kr.off + 8) == 1) {
                 if (kr.len < 18) return error.InvalidFontFile;
-                const n_pairs: usize = std.mem.readInt(u16, blob[kr.off + 10 ..][0..2], .big);
-                const need_kern = std.math.add(usize, 18, n_pairs * 6) catch return error.InvalidFontFile;
-                if (need_kern > kr.len) return error.InvalidFontFile;
+                const n_pairs: usize = readBe(u16, blob, kr.off + 10);
+                try requireBounds(18, n_pairs * 6, kr.len);
             }
         }
     }
+}
+
+const USAGE_FMT =
+    \\usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+    \\  (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
+    \\  [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+    \\limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256
+    \\
+;
+
+fn writeStdout(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writerStreaming(io, &buf);
+    try w.interface.print(fmt, args);
+    try w.interface.flush();
+}
+
+fn nextArg(args: []const []const u8, i: *usize) ![]const u8 {
+    if (i.* + 1 >= args.len) return error.InvalidArguments;
+    i.* += 1;
+    return args[i.*];
 }
 
 fn findGlyphIndexChecked(info: *const stb.stbtt_fontinfo, cp: c_int) !c_int {
@@ -268,57 +311,57 @@ fn findGlyphIndexChecked(info: *const stb.stbtt_fontinfo, cp: c_int) !c_int {
     return gid;
 }
 
-pub fn main() !void {
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const allocator = arena_state.allocator();
+pub fn main(init: std.process.Init.Minimal) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
 
-    const args = try std.process.argsAlloc(allocator);
+    const args = try init.args.toSlice(allocator);
     var out_path: ?[]const u8 = null;
     var atlas_w: usize = atlas_mod.DEFAULT_ATLAS_W;
     var max_h: usize = atlas_mod.DEFAULT_ATLAS_W;
     var min_space_em: f32 = 0.27;
-    var fonts = std.ArrayList(FontInput).init(allocator);
+    var fonts: std.ArrayList(FontInput) = .empty;
 
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
         const a = args[arg_i];
-        if (std.mem.eql(u8, a, "--out") and arg_i + 1 < args.len) {
-            arg_i += 1;
-            out_path = args[arg_i];
-        } else if (std.mem.eql(u8, a, "--width") and arg_i + 1 < args.len) {
-            arg_i += 1;
-            atlas_w = try std.fmt.parseInt(usize, args[arg_i], 10);
-        } else if (std.mem.eql(u8, a, "--max-height") and arg_i + 1 < args.len) {
-            arg_i += 1;
-            max_h = try std.fmt.parseInt(usize, args[arg_i], 10);
-        } else if (std.mem.eql(u8, a, "--min-space-em") and arg_i + 1 < args.len) {
-            arg_i += 1;
-            min_space_em = try std.fmt.parseFloat(f32, args[arg_i]);
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try writeStdout(io, USAGE_FMT, .{ atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_FONTS });
+            return;
+        } else if (std.mem.eql(u8, a, "--out")) {
+            out_path = try nextArg(args, &arg_i);
+        } else if (std.mem.eql(u8, a, "--width")) {
+            atlas_w = try std.fmt.parseInt(usize, try nextArg(args, &arg_i), 10);
+        } else if (std.mem.eql(u8, a, "--max-height")) {
+            max_h = try std.fmt.parseInt(usize, try nextArg(args, &arg_i), 10);
+        } else if (std.mem.eql(u8, a, "--min-space-em")) {
+            const v = try nextArg(args, &arg_i);
+            min_space_em = try std.fmt.parseFloat(f32, v);
             if (!std.math.isFinite(min_space_em) or min_space_em < 0.0 or min_space_em > 2.0) {
-                std.debug.print("invalid --min-space-em: {s} (expected finite float in 0..2)\n", .{args[arg_i]});
+                std.debug.print("invalid --min-space-em: {s} (expected finite float in 0..2)\n", .{v});
                 return error.InvalidArguments;
             }
-        } else if (std.mem.eql(u8, a, "--font") and arg_i + 1 < args.len) {
-            arg_i += 1;
-            try fonts.append(try parseFontSpec(allocator, args[arg_i]));
-        } else if (std.mem.eql(u8, a, "--font-file") and arg_i + 3 < args.len and std.mem.eql(u8, args[arg_i + 2], "--sizes")) {
-            const fpath = args[arg_i + 1];
-            const sz_csv = args[arg_i + 3];
-            arg_i += 3;
-            const combined = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ fpath, sz_csv });
-            try fonts.append(try parseFontSpec(allocator, combined));
-        } else if (std.mem.eql(u8, a, "--subset") and arg_i + 1 < args.len) {
+        } else if (std.mem.eql(u8, a, "--font")) {
+            const spec = try nextArg(args, &arg_i);
+            const colon = std.mem.findScalarLast(u8, spec, ':') orelse return error.InvalidFontSpec;
+            try fonts.append(allocator, try parseFont(allocator, spec[0..colon], spec[colon + 1 ..]));
+        } else if (std.mem.eql(u8, a, "--font-file")) {
+            const fpath = try nextArg(args, &arg_i);
+            if (!std.mem.eql(u8, try nextArg(args, &arg_i), "--sizes")) return error.InvalidArguments;
+            try fonts.append(allocator, try parseFont(allocator, fpath, try nextArg(args, &arg_i)));
+        } else if (std.mem.eql(u8, a, "--subset")) {
             if (fonts.items.len == 0) return error.SubsetWithoutFont;
             const font = &fonts.items[fonts.items.len - 1];
             if (font.subset != null) return error.DuplicateSubset;
-            font.subset = try atlas_mod.glyphSetFromUtf8(args[arg_i + 1]);
-            arg_i += 1;
-        } else if (std.mem.eql(u8, a, "--subset-sizes") and arg_i + 2 < args.len) {
+            font.subset = try atlas_mod.glyphSetFromUtf8(try nextArg(args, &arg_i));
+        } else if (std.mem.eql(u8, a, "--subset-sizes")) {
             if (fonts.items.len == 0) return error.SubsetWithoutFont;
             const font = &fonts.items[fonts.items.len - 1];
-            const subset = try atlas_mod.glyphSetFromUtf8(args[arg_i + 2]);
-            for (try parseSizes(allocator, args[arg_i + 1])) |px| {
+            const sizes_str = try nextArg(args, &arg_i);
+            const subset = try atlas_mod.glyphSetFromUtf8(try nextArg(args, &arg_i));
+            for (try parseSizes(allocator, sizes_str)) |px| {
                 var matched = false;
                 for (font.faces.items) |*face| {
                     if (face.px != px) continue;
@@ -326,9 +369,8 @@ pub fn main() !void {
                     face.subset = subset;
                     matched = true;
                 }
-                if (!matched) try font.faces.append(.{ .px = px, .subset = subset });
+                if (!matched) try font.faces.append(allocator, .{ .px = px, .subset = subset });
             }
-            arg_i += 2;
         } else {
             std.debug.print("unknown arg: {s}\n", .{a});
             return error.InvalidArguments;
@@ -341,12 +383,7 @@ pub fn main() !void {
         atlas_w < 4 or atlas_w > atlas_mod.MAX_ATLAS_DIM or atlas_w % 4 != 0 or
         max_h < 8 or max_h > atlas_mod.MAX_ATLAS_DIM or max_h % 8 != 0)
     {
-        std.debug.print("usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] --font <path.ttf>:<sz1,sz2,...> [--subset <chars>] [--subset-sizes <sizes> <chars>] ...\n", .{});
-        std.debug.print("limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256\n", .{
-            atlas_mod.MAX_ATLAS_DIM,
-            atlas_mod.MAX_ATLAS_DIM,
-            atlas_mod.MAX_FONTS,
-        });
+        std.debug.print(USAGE_FMT, .{ atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_ATLAS_DIM, atlas_mod.MAX_FONTS });
         return error.InvalidArguments;
     }
 
@@ -354,15 +391,10 @@ pub fn main() !void {
     const blobs = try allocator.alloc([]u8, font_count);
     const infos = try allocator.alloc(stb.stbtt_fontinfo, font_count);
     const font_min_space_units = try allocator.alloc(c_int, font_count);
-    var specs = std.ArrayList(BakedSpec).init(allocator);
+    var specs: std.ArrayList(BakedSpec) = .empty;
 
     for (fonts.items, 0..) |f, fi| {
-        const file = if (std.fs.path.isAbsolute(f.path))
-            try std.fs.openFileAbsolute(f.path, .{})
-        else
-            try std.fs.cwd().openFile(f.path, .{});
-        defer file.close();
-        blobs[fi] = try file.readToEndAlloc(allocator, 32 * 1024 * 1024);
+        blobs[fi] = try std.Io.Dir.cwd().readFileAlloc(io, f.path, allocator, .limited(32 * 1024 * 1024));
         try validateSfntBounds(blobs[fi]);
         if (stb.stbtt_InitFont(&infos[fi], blobs[fi].ptr, 0) == 0) return error.FontInitFailed;
 
@@ -372,12 +404,9 @@ pub fn main() !void {
         var first_adv: c_int = -1;
         for (0..atlas_mod.ASCII_COUNT) |gi| {
             const gid = try findGlyphIndexChecked(&infos[fi], @intCast(atlas_mod.ASCII_FIRST + gi));
-            var raw_adv: c_int = 0;
-            var raw_lsb: c_int = 0;
-            stb.stbtt_GetGlyphHMetrics(&infos[fi], gid, &raw_adv, &raw_lsb);
-            if (gi == 0) {
-                first_adv = raw_adv;
-            } else if (raw_adv != first_adv) {
+            var hm: [2]c_int = .{ 0, 0 };
+            stb.stbtt_GetGlyphHMetrics(&infos[fi], gid, &hm[0], &hm[1]);
+            if (gi == 0) first_adv = hm[0] else if (hm[0] != first_adv) {
                 is_mono = false;
                 break;
             }
@@ -385,10 +414,7 @@ pub fn main() !void {
         // Read exact unitsPerEm directly from SFNT `head` table (+18, big-endian u16)
         // to avoid floating-point UPM drift across baked sizes of the same font.
         const head_off: usize = @intCast(infos[fi].head);
-        const upm: u16 = if (head_off + 20 <= blobs[fi].len)
-            std.mem.readInt(u16, blobs[fi][head_off + 18 ..][0..2], .big)
-        else
-            1000;
+        const upm: u16 = if (head_off + 20 <= blobs[fi].len) readBe(u16, blobs[fi], head_off + 18) else 1000;
         font_min_space_units[fi] = if (!is_mono and min_space_em > 0.0 and upm > 0)
             @min(@as(c_int, std.math.maxInt(i16)), @as(c_int, @intFromFloat(@round(min_space_em * @as(f32, @floatFromInt(upm))))))
         else
@@ -396,11 +422,7 @@ pub fn main() !void {
 
         for (f.faces.items) |face| {
             if (specs.items.len >= 256) return error.InvalidArguments;
-            try specs.append(.{
-                .font_id = @intCast(fi),
-                .px = face.px,
-                .glyphs = face.subset orelse f.subset orelse atlas_mod.GlyphSet.initFull(),
-            });
+            try specs.append(allocator, .{ .font_id = @intCast(fi), .px = face.px, .glyphs = face.subset orelse f.subset orelse atlas_mod.GlyphSet.full });
         }
     }
 
@@ -420,36 +442,27 @@ pub fn main() !void {
         }
     }
 
-    const Rect = struct {
-        w: u16,
-        h: u16,
-        pixels: []const u8,
-        x: u16 = 0,
-        y: u16 = 0,
-        parent: ?struct { index: usize, dx: u16, dy: u16 } = null,
-    };
+    const Rect = struct { w: u16, h: u16, pixels: []const u8, x: u16 = 0, y: u16 = 0, parent: ?struct { index: usize, dx: u16, dy: u16 } = null };
 
     const faces = try allocator.alloc(atlas_mod.BakedFace, specs.items.len);
     const glyph_rect = try allocator.alloc([GLYPHS_PER_FACE]?usize, specs.items.len);
-    var rects = std.ArrayList(Rect).init(allocator);
+    var rects: std.ArrayList(Rect) = .empty;
     var interned = std.StringHashMap(usize).init(allocator);
     var missing_glyphs: usize = 0;
 
     for (specs.items, 0..) |spec, face_idx| {
-        glyph_rect[face_idx] = [_]?usize{null} ** GLYPHS_PER_FACE;
+        glyph_rect[face_idx] = @splat(null);
         const info = &infos[spec.font_id];
         const scale = stb.stbtt_ScaleForMappingEmToPixels(info, spec.px);
-        var asc: c_int = 0;
-        var desc: c_int = 0;
-        var lg: c_int = 0;
-        stb.stbtt_GetFontVMetrics(info, &asc, &desc, &lg);
+        var vm: [3]c_int = .{ 0, 0, 0 };
+        stb.stbtt_GetFontVMetrics(info, &vm[0], &vm[1], &vm[2]);
         faces[face_idx] = .{
             .font_id = spec.font_id,
             .px = spec.px,
             .unit_scale = scale,
-            .ascent = @as(f32, @floatFromInt(asc)) * scale,
-            .descent = @as(f32, @floatFromInt(desc)) * scale,
-            .line_gap = @as(f32, @floatFromInt(lg)) * scale,
+            .ascent = @as(f32, @floatFromInt(vm[0])) * scale,
+            .descent = @as(f32, @floatFromInt(vm[1])) * scale,
+            .line_gap = @as(f32, @floatFromInt(vm[2])) * scale,
         };
         for (0..GLYPHS_PER_FACE) |gi| {
             if (!spec.glyphs.isSet(gi)) continue;
@@ -465,25 +478,19 @@ pub fn main() !void {
                 if (cp != 0xA0) missing_glyphs += 1;
                 glyph_id = try findGlyphIndexChecked(info, if (cp == 0xA0) ' ' else '?');
             }
-            var adv: c_int = 0;
-            var lsb: c_int = 0;
-            stb.stbtt_GetGlyphHMetrics(info, glyph_id, &adv, &lsb);
-            if ((cp == ' ' or cp == 0xA0) and adv < font_min_space_units[spec.font_id]) {
-                adv = font_min_space_units[spec.font_id];
-            }
-            var x0: c_int = 0;
-            var y0: c_int = 0;
-            var x1: c_int = 0;
-            var y1: c_int = 0;
-            stb.stbtt_GetGlyphBitmapBox(info, glyph_id, scale, scale, &x0, &y0, &x1, &y1);
-            const gw: usize = @intCast(@max(0, x1 - x0));
-            const gh: usize = @intCast(@max(0, y1 - y0));
+            var hm: [2]c_int = .{ 0, 0 };
+            stb.stbtt_GetGlyphHMetrics(info, glyph_id, &hm[0], &hm[1]);
+            if ((cp == ' ' or cp == 0xA0) and hm[0] < font_min_space_units[spec.font_id]) hm[0] = font_min_space_units[spec.font_id];
+            var box: [4]c_int = .{ 0, 0, 0, 0 };
+            stb.stbtt_GetGlyphBitmapBox(info, glyph_id, scale, scale, &box[0], &box[1], &box[2], &box[3]);
+            const gw: usize = @intCast(@max(0, box[2] - box[0]));
+            const gh: usize = @intCast(@max(0, box[3] - box[1]));
             faces[face_idx].glyphs[gi] = .{
-                .xoff = @floatFromInt(x0),
-                .yoff = @floatFromInt(y0),
+                .xoff = @floatFromInt(box[0]),
+                .yoff = @floatFromInt(box[1]),
                 .w = @floatFromInt(gw),
                 .h = @floatFromInt(gh),
-                .xadvance = @as(f32, @floatFromInt(adv)) * scale,
+                .xadvance = @as(f32, @floatFromInt(hm[0])) * scale,
             };
             if (gw > 0 and gh > 0) {
                 if (gw > std.math.maxInt(u8) or gh > std.math.maxInt(u8)) return error.AtlasMetricOutOfRange;
@@ -496,7 +503,7 @@ pub fn main() !void {
                 const entry = try interned.getOrPut(key);
                 if (!entry.found_existing) {
                     entry.value_ptr.* = rects.items.len;
-                    try rects.append(.{ .w = @intCast(gw), .h = @intCast(gh), .pixels = pixels });
+                    try rects.append(allocator, .{ .w = @intCast(gw), .h = @intCast(gh), .pixels = pixels });
                 }
                 glyph_rect[face_idx][gi] = entry.value_ptr.*;
             }
@@ -512,27 +519,27 @@ pub fn main() !void {
 
     // Sub-rectangle glyph deduplication (transparent-ring preserved).
     const Span = struct { rect: usize, x: u8, y: u8, next: ?usize };
-    var spans = std.ArrayList(Span).init(allocator);
+    var spans: std.ArrayList(Span) = .empty;
     var heads = std.AutoHashMap(u64, usize).init(allocator);
     for (rects.items, 0..) |r, i| {
         for (0..r.h) |y| {
             const row = r.pixels[y * r.w ..][0..r.w];
             var x: usize = 0;
-            while (std.mem.indexOfNonePos(u8, row, x, &.{0})) |start| {
-                x = std.mem.indexOfScalarPos(u8, row, start, 0) orelse row.len;
+            while (std.mem.findNonePos(u8, row, x, &.{0})) |start| {
+                x = std.mem.findScalarPos(u8, row, start, 0) orelse row.len;
                 const hash = std.hash.Wyhash.hash(0, row[start..x]);
                 const head = try heads.getOrPut(hash);
-                try spans.append(.{ .rect = i, .x = @intCast(start), .y = @intCast(y), .next = if (head.found_existing) head.value_ptr.* else null });
+                try spans.append(allocator, .{ .rect = i, .x = @intCast(start), .y = @intCast(y), .next = if (head.found_existing) head.value_ptr.* else null });
                 head.value_ptr.* = spans.items.len - 1;
             }
         }
     }
     for (rects.items) |*r| {
-        const first = std.mem.indexOfNone(u8, r.pixels, &.{0}) orelse continue;
+        const first = std.mem.findNone(u8, r.pixels, &.{0}) orelse continue;
         const sx = first % r.w;
         const sy = first / r.w;
         const row = r.pixels[sy * r.w ..][0..r.w];
-        const end = std.mem.indexOfScalarPos(u8, row, sx, 0) orelse row.len;
+        const end = std.mem.findScalarPos(u8, row, sx, 0) orelse row.len;
         var next = heads.get(std.hash.Wyhash.hash(0, row[sx..end]));
         candidates: while (next) |index| {
             const span = spans.items[index];
@@ -547,7 +554,7 @@ pub fn main() !void {
             for (dy -| 1..@min(parent.h, bottom + 1)) |y| {
                 const p = parent.pixels[y * parent.w ..][0..parent.w];
                 if (y < dy or y >= bottom) {
-                    if (std.mem.indexOfNone(u8, p[dx -| 1..@min(parent.w, right + 1)], &.{0}) != null) continue :candidates;
+                    if (std.mem.findNone(u8, p[dx -| 1..@min(parent.w, right + 1)], &.{0}) != null) continue :candidates;
                 } else {
                     if ((dx != 0 and p[dx - 1] != 0) or (right != parent.w and p[right] != 0)) continue :candidates;
                     if (!std.mem.eql(u8, p[dx..right], r.pixels[(y - dy) * r.w ..][0..r.w])) continue :candidates;
@@ -561,12 +568,13 @@ pub fn main() !void {
     // Bottom-left skyline packing with 1 px zero gutter.
     const order = try allocator.alloc(usize, rects.items.len);
     for (order, 0..) |*index, i| index.* = i;
-    std.mem.sort(usize, order, rects.items, struct {
+    std.sort.heap(usize, order, rects.items, struct {
         fn lt(all: []const Rect, lhs: usize, rhs: usize) bool {
             const a = all[lhs];
             const b = all[rhs];
             if (a.h != b.h) return a.h > b.h;
-            return a.w > b.w;
+            if (a.w != b.w) return a.w > b.w;
+            return lhs < rhs;
         }
     }.lt);
 
@@ -637,8 +645,9 @@ pub fn main() !void {
     if (stats.rmse > 3.5) return error.AtlasEacQualityExceeded;
     const compressed = try eac_r11.compressStream(allocator, eac);
 
-    var blob = std.ArrayList(u8).init(allocator);
-    try atlas_mod.writeAtlasPrefix(allocator, blob.writer(), .{
+    var blob: std.Io.Writer.Allocating = .init(allocator);
+    defer blob.deinit();
+    try atlas_mod.writeAtlasPrefix(allocator, &blob.writer, .{
         .atlas_w = @intCast(atlas_w),
         .atlas_h = @intCast(atlas_height),
         .used_rows = @intCast(used_rows),
@@ -648,31 +657,22 @@ pub fn main() !void {
         .missing_glyphs = @intCast(missing_glyphs),
         .compressed_bitmap_len = @intCast(compressed.len),
     }, faces, kern);
-    try blob.appendSlice(compressed);
+    try blob.writer.writeAll(compressed);
 
     // Self-verify round-trip through runtime decoder before writing to disk.
-    const parsed = try atlas_mod.parseAtlasBlob(blob.items);
+    const parsed = try atlas_mod.parseAtlasBlob(blob.written());
     const check_eac = try atlas_mod.inflateAtlasEac(allocator, parsed);
     if (!std.mem.eql(u8, check_eac, eac)) return error.AtlasRoundTripMismatch;
     const check_faces = try allocator.alloc(atlas_mod.BakedFace, faces.len);
     const check_kern = try allocator.alloc([KERN_N * KERN_N]i16, font_count);
     try atlas_mod.decodeAtlasMetadata(allocator, parsed, check_faces, check_kern);
 
-    var out_file = if (std.fs.path.isAbsolute(out_path.?))
-        try std.fs.createFileAbsolute(out_path.?, .{})
+    var out_file = if (std.Io.Dir.path.isAbsolute(out_path.?))
+        try std.Io.Dir.createFileAbsolute(io, out_path.?, .{})
     else
-        try std.fs.cwd().createFile(out_path.?, .{});
-    defer out_file.close();
-    try out_file.writeAll(blob.items);
+        try std.Io.Dir.cwd().createFile(io, out_path.?, .{});
+    defer out_file.close(io);
+    try out_file.writeStreamingAll(io, blob.written());
 
-    std.debug.print("[kiln-bake-atlas] KLA1 {d}x{d} ({d} fonts, {d} faces, {d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, zero_leaks={d})\n", .{
-        atlas_w,
-        atlas_height,
-        font_count,
-        faces.len,
-        eac.len / 1024,
-        compressed.len / 1024,
-        stats.rmse,
-        stats.zero_leaks,
-    });
+    try writeStdout(io, "[kiln-bake-atlas] KLA1 {d}x{d} ({d} fonts, {d} faces, {d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, zero_leaks={d})\n", .{ atlas_w, atlas_height, font_count, faces.len, eac.len / 1024, compressed.len / 1024, stats.rmse, stats.zero_leaks });
 }

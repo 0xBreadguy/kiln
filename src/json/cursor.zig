@@ -26,7 +26,7 @@ pub const String = struct {
     noinline fn decode(self: String, out: []u8) void {
         var src = self.raw;
         var dst = out;
-        while (std.mem.indexOfScalar(u8, src, '\\')) |i| {
+        while (std.mem.findScalar(u8, src, '\\')) |i| {
             @memcpy(dst[0..i], src[0..i]);
             const e = escape(src[i + 1 ..]) catch unreachable;
             const n = std.unicode.utf8Encode(e.code, dst[i..]) catch unreachable;
@@ -82,7 +82,7 @@ fn escape(s: []const u8) Error!Escape {
             const hi = try hex4(s[1..]);
             if (hi < 0xd800 or hi > 0xdfff) return .{ .code = hi, .used = 5 };
             if (hi >= 0xdc00) return error.SyntaxError;
-            if (s.len < 7) return error.UnexpectedEndOfInput;
+            if (s.len < 7) return if (s.len > 5 and s[5] != '\\') error.SyntaxError else error.UnexpectedEndOfInput;
             if (s[5] != '\\' or s[6] != 'u') return error.SyntaxError;
             const lo = try hex4(s[7..]);
             if (lo < 0xdc00 or lo > 0xdfff) return error.SyntaxError;
@@ -96,7 +96,7 @@ const ExtraKeys = struct {
     const Key = struct { text: []const u8, owned: bool };
     small: [8]Key = undefined,
     len: usize = 0,
-    map: std.StringHashMapUnmanaged(bool) = .{},
+    map: std.StringHashMapUnmanaged(bool) = .empty,
 
     fn add(self: *ExtraKeys, a: Allocator, s: String) Error!void {
         const owned = s.raw.len != s.len;
@@ -165,11 +165,9 @@ const Number = struct {
     }
 
     fn real(self: Number) ?f64 {
-        if (!self.float) return if (self.int()) |n| @floatFromInt(n) else null;
+        if (!self.float) if (self.int()) |n| return @floatFromInt(n);
         const separators: usize = 1 + @as(usize, @intFromBool(self.negative));
-        if (self.fractional_digits < decimal_powers.len and
-            self.raw.len <= 15 + separators)
-        {
+        if (self.float and self.fractional_digits < decimal_powers.len and self.raw.len <= 15 + separators) {
             const f = @as(f64, @floatFromInt(self.magnitude)) / decimal_powers[self.fractional_digits];
             return if (self.negative) -f else f;
         }
@@ -180,34 +178,26 @@ const Number = struct {
 
 fn FieldMap(comptime E: type) type {
     return struct {
-        const fields = @typeInfo(E).@"enum".fields;
-        const max_len = blk: {
-            var n = 0;
-            for (fields) |f| n = @max(n, f.name.len);
-            break :blk n;
-        };
-        const keys = blk: {
-            var pairs: [fields.len]struct { []const u8, E } = undefined;
-            for (fields, &pairs) |f, *p| p.* = .{ f.name, @enumFromInt(f.value) };
-            break :blk std.StaticStringMap(E).initComptime(pairs);
-        };
+        const info = @typeInfo(E).@"enum";
+        const keys = std.StaticStringMap(E).initEnum();
+        const max_len = keys.max_len;
 
         const Match = struct { which: E, len: usize };
 
         fn match(bytes: []const u8) ?Match {
             if (bytes.len == 0) return null;
             comptime var seen: u256 = 0;
-            inline for (fields) |f| {
-                const first = f.name[0];
+            inline for (info.field_names) |name| {
+                const first = name[0];
                 const bit = @as(u256, 1) << first;
                 if (comptime seen & bit == 0) {
                     seen |= bit;
                     if (bytes[0] == first) {
-                        inline for (fields) |candidate| {
-                            if (comptime candidate.name[0] == first) {
-                                const spelling = candidate.name ++ "\"";
+                        inline for (info.field_names, info.field_values) |cname, cval| {
+                            if (comptime cname[0] == first) {
+                                const spelling = cname ++ "\"";
                                 if (bytes.len >= spelling.len and std.mem.eql(u8, bytes[0..spelling.len], spelling)) {
-                                    return .{ .which = @enumFromInt(candidate.value), .len = spelling.len };
+                                    return .{ .which = @fromBackingInt(@as(info.tag_type, cval)), .len = spelling.len };
                                 }
                             }
                         }
@@ -313,8 +303,8 @@ pub const Cursor = struct {
     }
 
     fn mark(obj: *Object, which: anytype) Error!void {
-        comptime std.debug.assert(@typeInfo(@TypeOf(which)).@"enum".fields.len <= 64);
-        const bit = @as(u64, 1) << @as(u6, @intCast(@intFromEnum(which)));
+        comptime std.debug.assert(@typeInfo(@TypeOf(which)).@"enum".field_names.len <= 64);
+        const bit = @as(u64, 1) << @as(u6, @intCast(@backingInt(which)));
         if ((obj.seen & bit) != 0) return error.DuplicateField;
         obj.seen |= bit;
     }
@@ -345,11 +335,12 @@ pub const Cursor = struct {
 
     inline fn asciiStop(comptime n: usize, ptr: [*]const u8) usize {
         const V = @Vector(n, u8);
-        const Signed = @Vector(n, i8);
+        const Mask = @Int(.unsigned, n);
         const v = @as(*align(1) const V, @ptrCast(ptr)).*;
-        const special = @select(u8, v == @as(V, @splat('"')), @as(V, @splat(255)), @select(u8, v == @as(V, @splat('\\')), @as(V, @splat(255)), @select(u8, @as(Signed, @bitCast(v)) < @as(Signed, @splat(32)), @as(V, @splat(255)), @as(V, @splat(0)))));
-        const bits: std.meta.Int(.unsigned, n) = @bitCast(@as(@Vector(n, i8), @bitCast(special)) < @as(Signed, @splat(0)));
-        return if (comptime @import("builtin").cpu.arch.endian() == .little) @ctz(bits) else @clz(bits);
+        const bits: Mask = @as(Mask, @bitCast(v == @as(V, @splat('"')))) |
+            @as(Mask, @bitCast(v == @as(V, @splat('\\')))) |
+            @as(Mask, @bitCast(@as(@Vector(n, i8), @bitCast(v)) < @as(@Vector(n, i8), @splat(32))));
+        return if (comptime @import("builtin").target.cpu.arch.endian() == .little) @ctz(bits) else @clz(bits);
     }
 
     inline fn asciiRun(bytes: []const u8) usize {
@@ -425,9 +416,7 @@ pub const Cursor = struct {
     }
 
     pub fn string(self: *Cursor) Error![]u8 {
-        const s = try self.text();
-        if (s.len == 0) return &.{};
-        return s.dupe(self.a);
+        return (try self.optString()) orelse &.{};
     }
 
     fn literal(self: *Cursor, comptime value: []const u8) Error!void {
@@ -471,6 +460,10 @@ pub const Cursor = struct {
         }
     }
 
+    fn eofOrSyntax(bytes: []const u8, i: usize) Error {
+        return if (i == bytes.len) error.UnexpectedEndOfInput else error.SyntaxError;
+    }
+
     fn number(self: *Cursor) Error!Number {
         const bytes = self.rest;
         const neg = bytes[0] == '-';
@@ -485,13 +478,13 @@ pub const Cursor = struct {
         } else {
             const start = i;
             scanDigits(bytes, &i, &magnitude);
-            if (i == start) return if (i == bytes.len) error.UnexpectedEndOfInput else error.SyntaxError;
+            if (i == start) return eofOrSyntax(bytes, i);
         }
         if (byte(bytes, i) == '.') {
             i += 1;
             const start = i;
             scanDigits(bytes, &i, &magnitude);
-            if (i == start) return if (i == bytes.len) error.UnexpectedEndOfInput else error.SyntaxError;
+            if (i == start) return eofOrSyntax(bytes, i);
             frac = i - start;
             float = true;
         }
@@ -501,7 +494,7 @@ pub const Cursor = struct {
             if (sign == '-' or sign == '+') i += 1;
             const start = i;
             while (isDigit(byte(bytes, i))) : (i += 1) {}
-            if (i == start) return if (i == bytes.len) error.UnexpectedEndOfInput else error.SyntaxError;
+            if (i == start) return eofOrSyntax(bytes, i);
             frac = std.math.maxInt(usize);
             float = true;
         }
@@ -519,28 +512,27 @@ pub const Cursor = struct {
         }
     }
 
+    inline fn isDelim(b: u8) bool {
+        return b == ',' or b == ']' or b == '}';
+    }
+
     inline fn smallUnsigned(self: *Cursor) ?u16 {
         const s = self.rest;
         if (s.len < 4) return null;
         const d0 = s[0] -% '0';
         if (d0 > 9) return null;
-        const d1 = s[1] -% '0';
-        if (d1 > 9) {
-            if (s[1] != ',' and s[1] != ']' and s[1] != '}') return null;
-            self.take(1);
-            return d0;
+        var v: u16 = d0;
+        inline for (1..4) |n| {
+            if (isDelim(s[n])) {
+                self.take(n);
+                return v;
+            }
+            if (n == 1 and d0 == 0 or n == 3) return null;
+            const d = s[n] -% '0';
+            if (d > 9) return null;
+            v = v * 10 + d;
         }
-        if (d0 == 0) return null;
-        const tens = @as(u16, d0) * 10 + d1;
-        const d2 = s[2] -% '0';
-        if (d2 > 9) {
-            if (s[2] != ',' and s[2] != ']' and s[2] != '}') return null;
-            self.take(2);
-            return tens;
-        }
-        if (s[3] != ',' and s[3] != ']' and s[3] != '}') return null;
-        self.take(3);
-        return tens * 10 + d2;
+        return null;
     }
 
     pub fn uint(self: *Cursor, comptime T: type, comptime limit: T) Error!?T {
@@ -607,9 +599,10 @@ pub const Cursor = struct {
 
     noinline fn skipContainers(self: *Cursor) Error!void {
         const Frame = union(enum) { object: Object, array: Array };
-        var local = std.heap.stackFallback(16 * @sizeOf(Frame) * 2, self.a);
-        const a = local.get();
-        var stack = std.ArrayListUnmanaged(Frame){};
+        var stack_buf: [16 * @sizeOf(Frame) * 2]u8 align(@alignOf(Frame)) = undefined;
+        var local: std.heap.BufferFirstAllocator = .init(&stack_buf, self.a);
+        const a = local.allocator();
+        var stack: std.ArrayList(Frame) = .empty;
         defer {
             for (stack.items) |*f| if (f.* == .object) f.object.deinit(self.a);
             stack.deinit(a);
@@ -677,29 +670,47 @@ test "json_cursor parses schema fields, skips unknown nested objects, decodes su
     try std.testing.expectEqual(@as(u32, 12), count);
     try std.testing.expect(flag);
 
+    const initTestObj = struct {
+        fn open(rest: []const u8, expected: Field) !struct { cur: Cursor, obj: Object } {
+            var c = Cursor{ .a = std.testing.allocator, .rest = rest };
+            var o = Object{};
+            errdefer o.deinit(std.testing.allocator);
+            try std.testing.expect(try c.begin('{'));
+            try std.testing.expectEqual(@as(?Field, expected), try c.field(Field, &o));
+            return .{ .cur = c, .obj = o };
+        }
+    }.open;
+
     // Duplicate field rejected
-    var dup = Cursor{ .a = std.testing.allocator, .rest = "{\"op\":\"a\",\"op\":\"b\"}" };
-    try std.testing.expect(try dup.begin('{'));
-    var dobj = Object{};
-    defer dobj.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?Field, .op), try dup.field(Field, &dobj));
-    _ = try dup.text();
-    try std.testing.expectError(error.DuplicateField, dup.field(Field, &dobj));
+    var dup = try initTestObj("{\"op\":\"a\",\"op\":\"b\"}", .op);
+    defer dup.obj.deinit(std.testing.allocator);
+    _ = try dup.cur.text();
+    try std.testing.expectError(error.DuplicateField, dup.cur.field(Field, &dup.obj));
 
     // Oversized escaped string returns StringTooLong instead of overflowing stack buffer
-    var long_cur = Cursor{ .a = std.testing.allocator, .rest = "{\"op\":\"\\u0041ABCDEFGHIJKLMNOPQRSTUVWXYZ\"}" };
-    try std.testing.expect(try long_cur.begin('{'));
-    var lobj = Object{};
-    defer lobj.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?Field, .op), try long_cur.field(Field, &lobj));
+    var long = try initTestObj("{\"op\":\"\\u0041ABCDEFGHIJKLMNOPQRSTUVWXYZ\"}", .op);
+    defer long.obj.deinit(std.testing.allocator);
     var tiny_buf: [8]u8 = undefined;
-    try std.testing.expectError(error.StringTooLong, (try long_cur.text()).view(&tiny_buf));
+    try std.testing.expectError(error.StringTooLong, (try long.cur.text()).view(&tiny_buf));
 
-    // Finite f64 values that overflow f32 must return null instead of +/-inf
-    var inf_cur = Cursor{ .a = std.testing.allocator, .rest = "{\"value\":1e100}" };
-    try std.testing.expect(try inf_cur.begin('{'));
-    var iobj = Object{};
-    defer iobj.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(?Field, .value), try inf_cur.field(Field, &iobj));
-    try std.testing.expectEqual(@as(?f32, null), try inf_cur.real32());
+    // Finite f64 values that overflow f32 must return null instead of +/-inf; 20-digit ints parse as f64.
+    var inf = try initTestObj("{\"value\":1e100}", .value);
+    defer inf.obj.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?f32, null), try inf.cur.real32());
+    var big_int = try initTestObj("{\"value\":10000000000000000000}", .value);
+    defer big_int.obj.deinit(std.testing.allocator);
+    try std.testing.expectApproxEqAbs(@as(f64, 1e19), (try big_int.cur.real()).?, 1e5);
+    inline for (.{ .{ "{\"op\":\"\\uD83C\"}", error.SyntaxError }, .{ "{\"op\":\"\\uD83C", error.UnexpectedEndOfInput } }) |case| {
+        var s = try initTestObj(case[0], .op);
+        defer s.obj.deinit(std.testing.allocator);
+        try std.testing.expectError(case[1], s.cur.text());
+    }
+    try std.testing.expectEqual(@as(?i64, 0), floatToIntClamped(i64, -0.0));
+    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), floatToIntClamped(u64, 1e30));
+    try std.testing.expectEqual(@as(?i64, null), floatToIntClamped(i64, std.math.nan(f64)));
+    var extra = Cursor{ .a = std.testing.allocator, .rest = "{\"k0\":0,\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k8\":9}" };
+    var extra_obj = Object{};
+    defer extra_obj.deinit(std.testing.allocator);
+    try std.testing.expect(try extra.begin('{'));
+    try std.testing.expectError(error.DuplicateField, extra.field(Field, &extra_obj));
 }

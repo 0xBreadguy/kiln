@@ -130,18 +130,10 @@ pub const TextureCache = struct {
 
     pub fn lookup(self: *TextureCache, key: []const u8) ?TexRef {
         if (key.len == 0) return null;
-        if (self.entries.getPtr(key)) |entry| {
-            entry.last_used_frame = self.frame_counter;
-            if (entry.tex_id != 0) {
-                return .{
-                    .tex_id = entry.tex_id,
-                    .width = entry.width,
-                    .height = entry.height,
-                    .revision = entry.revision,
-                };
-            }
-        }
-        return null;
+        const entry = self.entries.getPtr(key) orelse return null;
+        entry.last_used_frame = self.frame_counter;
+        if (entry.tex_id == 0) return null;
+        return .{ .tex_id = entry.tex_id, .width = entry.width, .height = entry.height, .revision = entry.revision };
     }
 
     pub fn remove(self: *TextureCache, key: []const u8, gl_valid: bool) void {
@@ -155,6 +147,68 @@ pub const TextureCache = struct {
             _ = self.nextRevision();
             self.allocator.free(removed.value.key);
         }
+    }
+
+    const PreparedSlot = struct {
+        existing: ?*CachedTexture,
+        owned_key: ?[]u8,
+        extra_slot: usize,
+    };
+
+    fn prepareUpload(self: *TextureCache, key: []const u8, incoming_vram: usize) !PreparedSlot {
+        if (incoming_vram > self.config.max_vram_bytes) return error.TextureBudgetExceeded;
+        const existing = self.entries.getPtr(key);
+        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
+        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
+        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
+
+        var owned_key: ?[]u8 = null;
+        if (existing == null) {
+            owned_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(owned_key.?);
+            try self.entries.ensureUnusedCapacity(1);
+        }
+        return .{ .existing = existing, .owned_key = owned_key, .extra_slot = extra_slot };
+    }
+
+    fn createBoundTexture(self: *const TextureCache, levels: usize, opts: UploadOptions) !gl.GLuint {
+        var tid: gl.GLuint = 0;
+        gl.glGenTextures(1, &tid);
+        if (tid == 0) return error.GlTextureCreateFailed;
+
+        gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
+        const min_f: gl.GLint = if (opts.nearest) gl.GL_NEAREST else if (levels > 1) gl.GL_LINEAR_MIPMAP_LINEAR else gl.GL_LINEAR;
+        const mag_f: gl.GLint = if (opts.nearest) gl.GL_NEAREST else gl.GL_LINEAR;
+        inline for (.{
+            .{ gl.GL_TEXTURE_BASE_LEVEL, 0 },               .{ gl.GL_TEXTURE_MAX_LEVEL, @as(gl.GLint, @intCast(levels - 1)) },
+            .{ gl.GL_TEXTURE_MIN_FILTER, min_f },           .{ gl.GL_TEXTURE_MAG_FILTER, mag_f },
+            .{ gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE }, .{ gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE },
+        }) |kv| gl.glTexParameteri(gl.GL_TEXTURE_2D, kv[0], kv[1]);
+        if (opts.anisotropy > 1.0 and self.caps.ext_texture_filter_anisotropic) {
+            gl.glTexParameterf(gl.GL_TEXTURE_2D, gl_mod.GL_TEXTURE_MAX_ANISOTROPY_EXT, @min(opts.anisotropy, self.caps.max_anisotropy));
+        }
+        return tid;
+    }
+
+    fn commitUpload(self: *TextureCache, slot: PreparedSlot, tid: gl.GLuint, width: i32, height: i32, vram_bytes: usize, heavy: bool) TexRef {
+        if (slot.existing) |e| {
+            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
+        }
+        const rev = self.nextRevision();
+        const entry: *CachedTexture = if (slot.existing) |e| e else blk: {
+            self.entries.putAssumeCapacity(slot.owned_key.?, .{ .key = slot.owned_key.?, .tex_id = tid, .width = width, .height = height });
+            break :blk self.entries.getPtr(slot.owned_key.?).?;
+        };
+        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + vram_bytes;
+        self.texture_count += slot.extra_slot;
+        entry.tex_id = tid;
+        entry.width = width;
+        entry.height = height;
+        entry.vram_bytes = vram_bytes;
+        entry.last_used_frame = self.frame_counter;
+        entry.heavy = heavy;
+        entry.revision = rev;
+        return .{ .tex_id = tid, .width = width, .height = height, .revision = rev };
     }
 
     /// Uploads top-row-first straight-alpha RGBA8 pixels using immutable `glTexStorage2D`.
@@ -198,41 +252,12 @@ pub const TextureCache = struct {
                 incoming_vram += w * h * 4;
             }
         }
-        if (incoming_vram > self.config.max_vram_bytes) return error.TextureBudgetExceeded;
 
-        const existing = self.entries.getPtr(key);
-        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
-        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
-        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
-
-        var owned_key: ?[]u8 = null;
-        if (existing == null) {
-            owned_key = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(owned_key.?);
-            try self.entries.ensureUnusedCapacity(1);
-        }
-        errdefer if (owned_key) |k| self.allocator.free(k);
+        const slot = try self.prepareUpload(key, incoming_vram);
+        errdefer if (slot.owned_key) |k| self.allocator.free(k);
 
         // Immutable storage: allocate a fresh texture ID when replacing an existing key.
-        var tid: gl.GLuint = 0;
-        gl.glGenTextures(1, &tid);
-        if (tid == 0) return error.GlTextureCreateFailed;
-
-        gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
-        gl.glTexParameteri(
-            gl.GL_TEXTURE_2D,
-            gl.GL_TEXTURE_MIN_FILTER,
-            if (opts.nearest) gl.GL_NEAREST else if (levels > 1) gl.GL_LINEAR_MIPMAP_LINEAR else gl.GL_LINEAR,
-        );
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, if (opts.nearest) gl.GL_NEAREST else gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-        if (opts.anisotropy > 1.0 and self.caps.ext_texture_filter_anisotropic) {
-            const aniso = @min(opts.anisotropy, self.caps.max_anisotropy);
-            gl.glTexParameterf(gl.GL_TEXTURE_2D, gl_mod.GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
-        }
+        const tid = try self.createBoundTexture(levels, opts);
         {
             const cropped = width != src_w or height != src_h;
             if (cropped) {
@@ -256,25 +281,7 @@ pub const TextureCache = struct {
         }
         if (levels > 1) gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
 
-        if (existing) |e| {
-            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
-        }
-
-        const rev = self.nextRevision();
-        const entry: *CachedTexture = if (existing) |e| e else blk: {
-            self.entries.putAssumeCapacity(owned_key.?, .{ .key = owned_key.?, .tex_id = tid, .width = width, .height = height });
-            break :blk self.entries.getPtr(owned_key.?).?;
-        };
-        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + incoming_vram;
-        self.texture_count += extra_slot;
-        entry.tex_id = tid;
-        entry.width = width;
-        entry.height = height;
-        entry.vram_bytes = incoming_vram;
-        entry.last_used_frame = self.frame_counter;
-        entry.heavy = opts.heavy_evict_first;
-        entry.revision = rev;
-        return .{ .tex_id = tid, .width = width, .height = height, .revision = rev };
+        return self.commitUpload(slot, tid, width, height, incoming_vram, opts.heavy_evict_first);
     }
 
     /// Uploads a pre-compressed ETC2 RGB8 mip chain (`glTexStorage2D` + `glCompressedTexSubImage2D`).
@@ -292,35 +299,16 @@ pub const TextureCache = struct {
         if (!self.caps.has_etc2_rgb8) return error.UnsupportedCompressedFormat;
         const expected = etc2ByteCount(width, height, levels) orelse return error.InvalidTextureSize;
         if (data.len != expected) return error.TextureDataSizeMismatch;
-        if (expected > self.config.max_vram_bytes) return error.TextureBudgetExceeded;
 
-        const existing = self.entries.getPtr(key);
-        const extra_vram = expected -| if (existing) |e| e.vram_bytes else 0;
-        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
-        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
-
-        var owned_key: ?[]u8 = null;
-        if (existing == null) {
-            owned_key = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(owned_key.?);
-            try self.entries.ensureUnusedCapacity(1);
-        }
-        errdefer if (owned_key) |k| self.allocator.free(k);
-
-        var tid: gl.GLuint = 0;
-        gl.glGenTextures(1, &tid);
-        if (tid == 0) return error.GlTextureCreateFailed;
+        const slot = try self.prepareUpload(key, expected);
+        errdefer if (slot.owned_key) |k| self.allocator.free(k);
 
         if (!self.compressed_gl_verified) {
             while (gl.glGetError() != gl.GL_NO_ERROR) {}
         }
-        gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, levels - 1);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, if (levels > 1) gl.GL_LINEAR_MIPMAP_LINEAR else gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+        const tid = try self.createBoundTexture(@intCast(levels), .{});
+        errdefer gl.glDeleteTextures(1, &tid);
+
         gl.glTexStorage2D(gl.GL_TEXTURE_2D, levels, gl_mod.GL_COMPRESSED_RGB8_ETC2, width, height);
 
         var w: usize = @intCast(width);
@@ -345,31 +333,10 @@ pub const TextureCache = struct {
         }
 
         if (!self.compressed_gl_verified) {
-            if (gl.glGetError() != gl.GL_NO_ERROR) {
-                gl.glDeleteTextures(1, &tid);
-                return error.GlCompressedUploadFailed;
-            }
+            if (gl.glGetError() != gl.GL_NO_ERROR) return error.GlCompressedUploadFailed;
             self.compressed_gl_verified = true;
         }
-        if (existing) |e| {
-            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
-        }
-
-        const rev = self.nextRevision();
-        const entry: *CachedTexture = if (existing) |e| e else blk: {
-            self.entries.putAssumeCapacity(owned_key.?, .{ .key = owned_key.?, .tex_id = tid, .width = width, .height = height });
-            break :blk self.entries.getPtr(owned_key.?).?;
-        };
-        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + expected;
-        self.texture_count += extra_slot;
-        entry.tex_id = tid;
-        entry.width = width;
-        entry.height = height;
-        entry.vram_bytes = expected;
-        entry.last_used_frame = self.frame_counter;
-        entry.heavy = heavy_evict_first;
-        entry.revision = rev;
-        return .{ .tex_id = tid, .width = width, .height = height, .revision = rev };
+        return self.commitUpload(slot, tid, width, height, expected, heavy_evict_first);
     }
 
     fn evictForBudget(self: *TextureCache, keep: []const u8, add_slots: usize, add_bytes: usize) bool {

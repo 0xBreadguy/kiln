@@ -3,9 +3,225 @@
 const std = @import("std");
 const format_mod = @import("kiln-core").layout.format;
 
-pub const c = @cImport({
-    @cInclude("clay.h");
-});
+pub const c = struct {
+    pub const Clay_String = extern struct { isStaticallyAllocated: bool = false, length: i32 = 0, chars: [*c]const u8 = null };
+    pub const Clay_StringSlice = extern struct { length: i32 = 0, chars: [*c]const u8 = null, baseChars: [*c]const u8 = null };
+    pub const Clay_Context = opaque {};
+    pub const Clay_Arena = extern struct { nextAllocation: usize = 0, capacity: usize = 0, memory: [*c]u8 = null };
+    pub const Clay_Dimensions = extern struct { width: f32 = 0, height: f32 = 0 };
+    pub const Clay_Vector2 = extern struct { x: f32 = 0, y: f32 = 0 };
+    pub const Clay_Color = extern struct { r: f32 = 0, g: f32 = 0, b: f32 = 0, a: f32 = 0 };
+    pub const Clay_BoundingBox = extern struct { x: f32 = 0, y: f32 = 0, width: f32 = 0, height: f32 = 0 };
+    pub const Clay_ElementId = extern struct { id: u32 = 0, offset: u32 = 0, baseId: u32 = 0, stringId: Clay_String = .{} };
+    pub const Clay_ElementIdArray = extern struct { capacity: i32 = 0, length: i32 = 0, internalArray: [*c]Clay_ElementId = null };
+    pub const Clay_CornerRadius = extern struct { topLeft: f32 = 0, topRight: f32 = 0, bottomLeft: f32 = 0, bottomRight: f32 = 0 };
+    pub const Clay_LayoutDirection = u8;
+    pub const CLAY_LEFT_TO_RIGHT: Clay_LayoutDirection = 0;
+    pub const CLAY_TOP_TO_BOTTOM: Clay_LayoutDirection = 1;
+    pub const Clay_LayoutAlignmentX = u8;
+    pub const CLAY_ALIGN_X_LEFT: Clay_LayoutAlignmentX = 0;
+    pub const CLAY_ALIGN_X_RIGHT: Clay_LayoutAlignmentX = 1;
+    pub const CLAY_ALIGN_X_CENTER: Clay_LayoutAlignmentX = 2;
+    pub const Clay_LayoutAlignmentY = u8;
+    pub const CLAY_ALIGN_Y_TOP: Clay_LayoutAlignmentY = 0;
+    pub const CLAY_ALIGN_Y_BOTTOM: Clay_LayoutAlignmentY = 1;
+    pub const CLAY_ALIGN_Y_CENTER: Clay_LayoutAlignmentY = 2;
+    pub const Clay__SizingType = u8;
+    pub const CLAY__SIZING_TYPE_FIT: Clay__SizingType = 0;
+    pub const CLAY__SIZING_TYPE_GROW: Clay__SizingType = 1;
+    pub const CLAY__SIZING_TYPE_PERCENT: Clay__SizingType = 2;
+    pub const CLAY__SIZING_TYPE_FIXED: Clay__SizingType = 3;
+    pub const Clay_ChildAlignment = extern struct { x: Clay_LayoutAlignmentX = CLAY_ALIGN_X_LEFT, y: Clay_LayoutAlignmentY = CLAY_ALIGN_Y_TOP };
+    pub const Clay_SizingMinMax = extern struct { min: f32 = 0, max: f32 = 0 };
+    pub const Clay_SizingAxis = extern struct {
+        size: extern union { minMax: Clay_SizingMinMax, percent: f32 } = .{ .minMax = .{} },
+        type: Clay__SizingType = CLAY__SIZING_TYPE_FIT,
+    };
+    pub const Clay_Sizing = extern struct { width: Clay_SizingAxis = .{}, height: Clay_SizingAxis = .{} };
+    pub const Clay_Padding = extern struct { left: u16 = 0, right: u16 = 0, top: u16 = 0, bottom: u16 = 0 };
+    pub const Clay_LayoutConfig = extern struct {
+        sizing: Clay_Sizing = .{},
+        padding: Clay_Padding = .{},
+        childGap: u16 = 0,
+        childAlignment: Clay_ChildAlignment = .{},
+        layoutDirection: Clay_LayoutDirection = CLAY_LEFT_TO_RIGHT,
+    };
+    pub extern "c" var CLAY_LAYOUT_DEFAULT: Clay_LayoutConfig;
+    pub const Clay_TextElementConfigWrapMode = u8;
+    pub const CLAY_TEXT_WRAP_WORDS: Clay_TextElementConfigWrapMode = 0;
+    pub const CLAY_TEXT_WRAP_NEWLINES: Clay_TextElementConfigWrapMode = 1;
+    pub const CLAY_TEXT_WRAP_NONE: Clay_TextElementConfigWrapMode = 2;
+    pub const Clay_TextAlignment = u8;
+    pub const CLAY_TEXT_ALIGN_LEFT: Clay_TextAlignment = 0;
+    pub const CLAY_TEXT_ALIGN_CENTER: Clay_TextAlignment = 1;
+    pub const CLAY_TEXT_ALIGN_RIGHT: Clay_TextAlignment = 2;
+    pub const Clay_TextElementConfig = extern struct {
+        userData: ?*anyopaque = null,
+        textColor: Clay_Color = .{},
+        fontId: u16 = 0,
+        fontSize: u16 = 0,
+        letterSpacing: u16 = 0,
+        lineHeight: u16 = 0,
+        wrapMode: Clay_TextElementConfigWrapMode = CLAY_TEXT_WRAP_WORDS,
+        textAlignment: Clay_TextAlignment = CLAY_TEXT_ALIGN_LEFT,
+    };
+    pub const Clay_AspectRatioElementConfig = extern struct { aspectRatio: f32 = 0 };
+    pub const Clay_ImageElementConfig = extern struct { imageData: ?*anyopaque = null };
+    pub const Clay_FloatingAttachPointType = u8;
+    pub const CLAY_ATTACH_POINT_LEFT_TOP: Clay_FloatingAttachPointType = 0;
+    pub const CLAY_ATTACH_POINT_LEFT_CENTER: Clay_FloatingAttachPointType = 1;
+    pub const CLAY_ATTACH_POINT_LEFT_BOTTOM: Clay_FloatingAttachPointType = 2;
+    pub const CLAY_ATTACH_POINT_CENTER_TOP: Clay_FloatingAttachPointType = 3;
+    pub const CLAY_ATTACH_POINT_CENTER_CENTER: Clay_FloatingAttachPointType = 4;
+    pub const CLAY_ATTACH_POINT_CENTER_BOTTOM: Clay_FloatingAttachPointType = 5;
+    pub const CLAY_ATTACH_POINT_RIGHT_TOP: Clay_FloatingAttachPointType = 6;
+    pub const CLAY_ATTACH_POINT_RIGHT_CENTER: Clay_FloatingAttachPointType = 7;
+    pub const CLAY_ATTACH_POINT_RIGHT_BOTTOM: Clay_FloatingAttachPointType = 8;
+    pub const Clay_FloatingAttachPoints = extern struct { element: Clay_FloatingAttachPointType = CLAY_ATTACH_POINT_LEFT_TOP, parent: Clay_FloatingAttachPointType = CLAY_ATTACH_POINT_LEFT_TOP };
+    pub const Clay_PointerCaptureMode = u8;
+    pub const CLAY_POINTER_CAPTURE_MODE_CAPTURE: Clay_PointerCaptureMode = 0;
+    pub const CLAY_POINTER_CAPTURE_MODE_PASSTHROUGH: Clay_PointerCaptureMode = 1;
+    pub const Clay_FloatingAttachToElement = u8;
+    pub const CLAY_ATTACH_TO_NONE: Clay_FloatingAttachToElement = 0;
+    pub const CLAY_ATTACH_TO_PARENT: Clay_FloatingAttachToElement = 1;
+    pub const CLAY_ATTACH_TO_ELEMENT_WITH_ID: Clay_FloatingAttachToElement = 2;
+    pub const CLAY_ATTACH_TO_ROOT: Clay_FloatingAttachToElement = 3;
+    pub const Clay_FloatingClipToElement = u8;
+    pub const CLAY_CLIP_TO_NONE: Clay_FloatingClipToElement = 0;
+    pub const CLAY_CLIP_TO_ATTACHED_PARENT: Clay_FloatingClipToElement = 1;
+    pub const Clay_FloatingElementConfig = extern struct {
+        offset: Clay_Vector2 = .{},
+        expand: Clay_Dimensions = .{},
+        parentId: u32 = 0,
+        zIndex: i16 = 0,
+        attachPoints: Clay_FloatingAttachPoints = .{},
+        pointerCaptureMode: Clay_PointerCaptureMode = CLAY_POINTER_CAPTURE_MODE_CAPTURE,
+        attachTo: Clay_FloatingAttachToElement = CLAY_ATTACH_TO_NONE,
+        clipTo: Clay_FloatingClipToElement = CLAY_CLIP_TO_NONE,
+    };
+    pub const Clay_CustomElementConfig = extern struct { customData: ?*anyopaque = null };
+    pub const Clay_ClipElementConfig = extern struct { horizontal: bool = false, vertical: bool = false, childOffset: Clay_Vector2 = .{} };
+    pub const Clay_BorderWidth = extern struct { left: u16 = 0, right: u16 = 0, top: u16 = 0, bottom: u16 = 0, betweenChildren: u16 = 0 };
+    pub const Clay_BorderElementConfig = extern struct { color: Clay_Color = .{}, width: Clay_BorderWidth = .{} };
+    pub const Clay_TextRenderData = extern struct {
+        stringContents: Clay_StringSlice = .{},
+        textColor: Clay_Color = .{},
+        fontId: u16 = 0,
+        fontSize: u16 = 0,
+        letterSpacing: u16 = 0,
+        lineHeight: u16 = 0,
+    };
+    pub const Clay_RectangleRenderData = extern struct { backgroundColor: Clay_Color = .{}, cornerRadius: Clay_CornerRadius = .{} };
+    pub const Clay_ImageRenderData = extern struct { backgroundColor: Clay_Color = .{}, cornerRadius: Clay_CornerRadius = .{}, imageData: ?*anyopaque = null };
+    pub const Clay_CustomRenderData = extern struct { backgroundColor: Clay_Color = .{}, cornerRadius: Clay_CornerRadius = .{}, customData: ?*anyopaque = null };
+    pub const Clay_ClipRenderData = extern struct { horizontal: bool = false, vertical: bool = false };
+    pub const Clay_ScrollRenderData = Clay_ClipRenderData;
+    pub const Clay_BorderRenderData = extern struct { color: Clay_Color = .{}, cornerRadius: Clay_CornerRadius = .{}, width: Clay_BorderWidth = .{} };
+    pub const Clay_RenderData = extern union {
+        rectangle: Clay_RectangleRenderData,
+        text: Clay_TextRenderData,
+        image: Clay_ImageRenderData,
+        custom: Clay_CustomRenderData,
+        border: Clay_BorderRenderData,
+        clip: Clay_ClipRenderData,
+    };
+    pub const Clay_ScrollContainerData = extern struct {
+        scrollPosition: [*c]Clay_Vector2 = null,
+        scrollContainerDimensions: Clay_Dimensions = .{},
+        contentDimensions: Clay_Dimensions = .{},
+        config: Clay_ClipElementConfig = .{},
+        found: bool = false,
+    };
+    pub const Clay_ElementData = extern struct { boundingBox: Clay_BoundingBox = .{}, found: bool = false };
+    pub const Clay_RenderCommandType = u8;
+    pub const CLAY_RENDER_COMMAND_TYPE_NONE: Clay_RenderCommandType = 0;
+    pub const CLAY_RENDER_COMMAND_TYPE_RECTANGLE: Clay_RenderCommandType = 1;
+    pub const CLAY_RENDER_COMMAND_TYPE_BORDER: Clay_RenderCommandType = 2;
+    pub const CLAY_RENDER_COMMAND_TYPE_TEXT: Clay_RenderCommandType = 3;
+    pub const CLAY_RENDER_COMMAND_TYPE_IMAGE: Clay_RenderCommandType = 4;
+    pub const CLAY_RENDER_COMMAND_TYPE_SCISSOR_START: Clay_RenderCommandType = 5;
+    pub const CLAY_RENDER_COMMAND_TYPE_SCISSOR_END: Clay_RenderCommandType = 6;
+    pub const CLAY_RENDER_COMMAND_TYPE_CUSTOM: Clay_RenderCommandType = 7;
+    pub const Clay_RenderCommand = extern struct {
+        boundingBox: Clay_BoundingBox = .{},
+        renderData: Clay_RenderData = std.mem.zeroes(Clay_RenderData),
+        userData: ?*anyopaque = null,
+        id: u32 = 0,
+        zIndex: i16 = 0,
+        commandType: Clay_RenderCommandType = CLAY_RENDER_COMMAND_TYPE_NONE,
+    };
+    pub const Clay_RenderCommandArray = extern struct { capacity: i32 = 0, length: i32 = 0, internalArray: [*c]Clay_RenderCommand = null };
+    pub const Clay_PointerDataInteractionState = u8;
+    pub const CLAY_POINTER_DATA_PRESSED_THIS_FRAME: Clay_PointerDataInteractionState = 0;
+    pub const CLAY_POINTER_DATA_PRESSED: Clay_PointerDataInteractionState = 1;
+    pub const CLAY_POINTER_DATA_RELEASED_THIS_FRAME: Clay_PointerDataInteractionState = 2;
+    pub const CLAY_POINTER_DATA_RELEASED: Clay_PointerDataInteractionState = 3;
+    pub const Clay_PointerData = extern struct { position: Clay_Vector2 = .{}, state: Clay_PointerDataInteractionState = CLAY_POINTER_DATA_PRESSED_THIS_FRAME };
+    pub const Clay_ElementDeclaration = extern struct {
+        id: Clay_ElementId = .{},
+        layout: Clay_LayoutConfig = .{},
+        backgroundColor: Clay_Color = .{},
+        cornerRadius: Clay_CornerRadius = .{},
+        aspectRatio: Clay_AspectRatioElementConfig = .{},
+        image: Clay_ImageElementConfig = .{},
+        floating: Clay_FloatingElementConfig = .{},
+        custom: Clay_CustomElementConfig = .{},
+        clip: Clay_ClipElementConfig = .{},
+        border: Clay_BorderElementConfig = .{},
+        userData: ?*anyopaque = null,
+    };
+    pub const Clay_ErrorType = u8;
+    pub const CLAY_ERROR_TYPE_TEXT_MEASUREMENT_FUNCTION_NOT_PROVIDED: Clay_ErrorType = 0;
+    pub const CLAY_ERROR_TYPE_ARENA_CAPACITY_EXCEEDED: Clay_ErrorType = 1;
+    pub const CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED: Clay_ErrorType = 2;
+    pub const CLAY_ERROR_TYPE_TEXT_MEASUREMENT_CAPACITY_EXCEEDED: Clay_ErrorType = 3;
+    pub const CLAY_ERROR_TYPE_DUPLICATE_ID: Clay_ErrorType = 4;
+    pub const CLAY_ERROR_TYPE_FLOATING_CONTAINER_PARENT_NOT_FOUND: Clay_ErrorType = 5;
+    pub const CLAY_ERROR_TYPE_PERCENTAGE_OVER_1: Clay_ErrorType = 6;
+    pub const CLAY_ERROR_TYPE_INTERNAL_ERROR: Clay_ErrorType = 7;
+    pub const Clay_ErrorData = extern struct { errorType: Clay_ErrorType = CLAY_ERROR_TYPE_TEXT_MEASUREMENT_FUNCTION_NOT_PROVIDED, errorText: Clay_String = .{}, userData: ?*anyopaque = null };
+    pub const Clay_ErrorHandler = extern struct { errorHandlerFunction: ?*const fn (errorText: Clay_ErrorData) callconv(.c) void = null, userData: ?*anyopaque = null };
+    pub extern "c" fn Clay_MinMemorySize() u32;
+    pub extern "c" fn Clay_CreateArenaWithCapacityAndMemory(capacity: usize, memory: ?*anyopaque) Clay_Arena;
+    pub extern "c" fn Clay_SetPointerState(position: Clay_Vector2, pointerDown: bool) void;
+    pub extern "c" fn Clay_Initialize(arena: Clay_Arena, layoutDimensions: Clay_Dimensions, errorHandler: Clay_ErrorHandler) ?*Clay_Context;
+    pub extern "c" fn Clay_GetCurrentContext() ?*Clay_Context;
+    pub extern "c" fn Clay_SetCurrentContext(context: ?*Clay_Context) void;
+    pub extern "c" fn Clay_UpdateScrollContainers(enableDragScrolling: bool, scrollDelta: Clay_Vector2, deltaTime: f32) void;
+    pub extern "c" fn Clay_GetScrollOffset() Clay_Vector2;
+    pub extern "c" fn Clay_SetLayoutDimensions(dimensions: Clay_Dimensions) void;
+    pub extern "c" fn Clay_BeginLayout() void;
+    pub extern "c" fn Clay_EndLayout() Clay_RenderCommandArray;
+    pub extern "c" fn Clay_GetElementId(idString: Clay_String) Clay_ElementId;
+    pub extern "c" fn Clay_GetElementIdWithIndex(idString: Clay_String, index: u32) Clay_ElementId;
+    pub extern "c" fn Clay_GetElementData(id: Clay_ElementId) Clay_ElementData;
+    pub extern "c" fn Clay_Hovered() bool;
+    pub extern "c" fn Clay_OnHover(onHoverFunction: ?*const fn (elementId: Clay_ElementId, pointerData: Clay_PointerData, userData: isize) callconv(.c) void, userData: isize) void;
+    pub extern "c" fn Clay_PointerOver(elementId: Clay_ElementId) bool;
+    pub extern "c" fn Clay_GetPointerOverIds() Clay_ElementIdArray;
+    pub extern "c" fn Clay_GetScrollContainerData(id: Clay_ElementId) Clay_ScrollContainerData;
+    pub extern "c" fn Clay_SetMeasureTextFunction(measureTextFunction: ?*const fn (text: Clay_StringSlice, config: [*c]Clay_TextElementConfig, userData: ?*anyopaque) callconv(.c) Clay_Dimensions, userData: ?*anyopaque) void;
+    pub extern "c" fn Clay_SetQueryScrollOffsetFunction(queryScrollOffsetFunction: ?*const fn (elementId: u32, userData: ?*anyopaque) callconv(.c) Clay_Vector2, userData: ?*anyopaque) void;
+    pub extern "c" fn Clay_RenderCommandArray_Get(array: [*c]Clay_RenderCommandArray, index: i32) [*c]Clay_RenderCommand;
+    pub extern "c" fn Clay_SetDebugModeEnabled(enabled: bool) void;
+    pub extern "c" fn Clay_IsDebugModeEnabled() bool;
+    pub extern "c" fn Clay_SetCullingEnabled(enabled: bool) void;
+    pub extern "c" fn Clay_GetMaxElementCount() i32;
+    pub extern "c" fn Clay_SetMaxElementCount(maxElementCount: i32) void;
+    pub extern "c" fn Clay_GetMaxMeasureTextCacheWordCount() i32;
+    pub extern "c" fn Clay_SetMaxMeasureTextCacheWordCount(maxMeasureTextCacheWordCount: i32) void;
+    pub extern "c" fn Clay_ResetMeasureTextCache() void;
+    pub extern "c" fn Clay__OpenElement() void;
+    pub extern "c" fn Clay__ConfigureOpenElement(config: Clay_ElementDeclaration) void;
+    pub extern "c" fn Clay__ConfigureOpenElementPtr(config: *const Clay_ElementDeclaration) void;
+    pub extern "c" fn Clay__CloseElement() void;
+    pub extern "c" fn Clay__HashString(key: Clay_String, offset: u32, seed: u32) Clay_ElementId;
+    pub extern "c" fn Clay__OpenTextElement(text: Clay_String, textConfig: [*c]Clay_TextElementConfig) void;
+    pub extern "c" fn Clay__StoreTextElementConfig(config: Clay_TextElementConfig) [*c]Clay_TextElementConfig;
+    pub extern "c" fn Clay__GetParentElementId() u32;
+    pub extern "c" var Clay__debugViewHighlightColor: Clay_Color;
+    pub extern "c" var Clay__debugViewWidth: u32;
+};
 
 pub const MeasureTextFn = *const fn (
     text: []const u8,
@@ -29,11 +245,29 @@ const KilnMeasureTextFlatFn = *const fn (
     user_data: ?*anyopaque,
     out_w: *f32,
     out_h: *f32,
-) callconv(.C) void;
+) callconv(.c) void;
 
-extern fn kiln_clay_set_measure_text_flat(fn_ptr: KilnMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.C) void;
-extern fn kiln_clay_release_context(ctx: ?*anyopaque) callconv(.C) void;
-extern fn kiln_clay_element_count() callconv(.C) i32;
+extern fn kiln_clay_set_measure_text_flat(fn_ptr: KilnMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.c) void;
+extern fn kiln_clay_release_context(ctx: ?*anyopaque) callconv(.c) void;
+extern fn kiln_clay_element_count() callconv(.c) i32;
+
+const KilnClayAbiSizes = extern struct {
+    element_declaration: usize = 0,
+    render_command: usize = 0,
+    render_command_array: usize = 0,
+    element_data: usize = 0,
+    text_element_config: usize = 0,
+    layout_config: usize = 0,
+    render_data: usize = 0,
+    error_data: usize = 0,
+    arena: usize = 0,
+    string: usize = 0,
+    off_decl_user_data: usize = 0,
+    off_cmd_type: usize = 0,
+    off_string_chars: usize = 0,
+    off_err_text: usize = 0,
+};
+extern fn kiln_clay_abi_sizes(out: *KilnClayAbiSizes) callconv(.c) void;
 
 fn clayMeasureFlatAdapter(
     chars: [*c]const u8,
@@ -44,7 +278,7 @@ fn clayMeasureFlatAdapter(
     user_data: ?*anyopaque,
     out_w: *f32,
     out_h: *f32,
-) callconv(.C) void {
+) callconv(.c) void {
     const bridge: *const MeasureBridge = @ptrCast(@alignCast(user_data orelse {
         out_w.* = 0.0;
         out_h.* = 20.0;
@@ -57,10 +291,19 @@ fn clayMeasureFlatAdapter(
     out_h.* = dims.height;
 }
 
-var clay_error_logged: [16]std.atomic.Value(bool) = [_]std.atomic.Value(bool){std.atomic.Value(bool).init(false)} ** 16;
-var clay_init_mutex: std.Thread.Mutex = .{};
+var clay_error_logged: [16]std.atomic.Value(bool) = @splat(std.atomic.Value(bool).init(false));
+// TLS-free atomic spinlock: Android bionic < API 29 cannot load shared libs with PT_TLS.
+var clay_init_mutex: struct {
+    state: std.atomic.Value(u32) = .init(0),
+    fn lock(m: *@This()) void {
+        while (m.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+    fn unlock(m: *@This()) void {
+        m.state.store(0, .release);
+    }
+} = .{};
 
-fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.C) void {
+fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.c) void {
     const t: usize = @intCast(err.errorType);
     if (t < clay_error_logged.len and !clay_error_logged[t].swap(true, .acq_rel)) {
         const len: usize = if (err.errorText.length > 0) @intCast(err.errorText.length) else 0;
@@ -203,11 +446,7 @@ pub const LayoutContext = struct {
 // -----------------------------------------------------------------------------
 
 pub fn clayString(s: []const u8) c.Clay_String {
-    return .{
-        .isStaticallyAllocated = false,
-        .length = @intCast(s.len),
-        .chars = if (s.len > 0) s.ptr else "",
-    };
+    return .{ .isStaticallyAllocated = false, .length = @intCast(s.len), .chars = if (s.len > 0) s.ptr else "" };
 }
 
 pub fn id(label: []const u8) c.Clay_ElementId {
@@ -219,31 +458,19 @@ pub fn idIndexed(label: []const u8, index: u32) c.Clay_ElementId {
 }
 
 pub fn sizingFixed(v: f32) c.Clay_SizingAxis {
-    return .{
-        .size = .{ .minMax = .{ .min = v, .max = v } },
-        .type = c.CLAY__SIZING_TYPE_FIXED,
-    };
+    return .{ .size = .{ .minMax = .{ .min = v, .max = v } }, .type = c.CLAY__SIZING_TYPE_FIXED };
 }
 
 pub fn sizingGrow() c.Clay_SizingAxis {
-    return .{
-        .size = .{ .minMax = .{ .min = 0.0, .max = 0.0 } },
-        .type = c.CLAY__SIZING_TYPE_GROW,
-    };
+    return .{ .size = .{ .minMax = .{ .min = 0.0, .max = 0.0 } }, .type = c.CLAY__SIZING_TYPE_GROW };
 }
 
 pub fn sizingFit() c.Clay_SizingAxis {
-    return .{
-        .size = .{ .minMax = .{ .min = 0.0, .max = 0.0 } },
-        .type = c.CLAY__SIZING_TYPE_FIT,
-    };
+    return .{ .size = .{ .minMax = .{ .min = 0.0, .max = 0.0 } }, .type = c.CLAY__SIZING_TYPE_FIT };
 }
 
 pub fn sizingPercent(p: f32) c.Clay_SizingAxis {
-    return .{
-        .size = .{ .percent = p },
-        .type = c.CLAY__SIZING_TYPE_PERCENT,
-    };
+    return .{ .size = .{ .percent = p }, .type = c.CLAY__SIZING_TYPE_PERCENT };
 }
 
 pub fn cornerRadius(r: f32) c.Clay_CornerRadius {
@@ -277,48 +504,25 @@ pub fn text(content: []const u8, cfg: c.Clay_TextElementConfig) void {
     c.Clay__OpenTextElement(clayString(content), stored);
 }
 
-test "LayoutContext init, layout, element lookup, and recreate detach cleanly" {
-    const dummyMeasure = struct {
-        fn call(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) c.Clay_Dimensions {
-            return .{
-                .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.5,
-                .height = @floatFromInt(size),
-            };
-        }
-    }.call;
+fn testMeasure(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) c.Clay_Dimensions {
+    return .{ .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.5, .height = @floatFromInt(size) };
+}
 
+test "LayoutContext init, layout, element lookup, and recreate detach cleanly" {
     // Recreating twice tests the global context detach guardrail (no UAF in Clay_SetMaxElementCount).
     for (0..2) |_| {
-        const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 1280, .height = 720 }, dummyMeasure, null);
+        const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 1280, .height = 720 }, testMeasure, null);
         defer ctx.deinit();
 
         ctx.beginLayout();
-        const root_id = id("root");
         const box_id = id("box");
-        openElement(.{
-            .id = root_id,
-            .layout = .{
-                .sizing = .{ .width = sizingGrow(), .height = sizingGrow() },
-                .padding = paddingAll(16),
-            },
-        });
-        openElement(.{
-            .id = box_id,
-            .layout = .{
-                .sizing = .{ .width = sizingFixed(200), .height = sizingFixed(80) },
-            },
-            .backgroundColor = rgba(20, 20, 20, 255),
-        });
-        text("hello kiln", .{
-            .textColor = rgba(255, 255, 255, 255),
-            .fontId = 0,
-            .fontSize = 18,
-        });
+        openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .padding = paddingAll(16) } });
+        openElement(.{ .id = box_id, .layout = .{ .sizing = .{ .width = sizingFixed(200), .height = sizingFixed(80) } }, .backgroundColor = rgba(20, 20, 20, 255) });
+        text("hello kiln", .{ .textColor = rgba(255, 255, 255, 255), .fontId = 0, .fontSize = 18 });
         closeElement();
         closeElement();
 
-        const cmds = ctx.endLayout();
-        try std.testing.expect(cmds.length > 0);
+        try std.testing.expect(ctx.endLayout().length > 0);
         const data = ctx.getElementData(box_id);
         try std.testing.expect(data.found);
         try std.testing.expectApproxEqAbs(@as(f32, 16.0), data.boundingBox.x, 0.5);
@@ -329,17 +533,8 @@ test "LayoutContext init, layout, element lookup, and recreate detach cleanly" {
 test "LayoutContext supports concurrent multi-threaded layout sessions via thread-local Clay context" {
     const Worker = struct {
         fn run(tid: usize, failed: *std.atomic.Value(bool)) void {
-            const dummyMeasure = struct {
-                fn call(str: []const u8, _: u16, size: u16, _: u16, _: ?*anyopaque) c.Clay_Dimensions {
-                    return .{
-                        .width = @as(f32, @floatFromInt(str.len)) * @as(f32, @floatFromInt(size)) * 0.5,
-                        .height = @floatFromInt(size),
-                    };
-                }
-            }.call;
-
             const w: f32 = 800.0 + @as(f32, @floatFromInt(tid)) * 100.0;
-            const ctx = LayoutContext.init(std.heap.c_allocator, .{ .width = w, .height = 600.0, .max_elements = 256 }, dummyMeasure, null) catch {
+            const ctx = LayoutContext.init(std.heap.c_allocator, .{ .width = w, .height = 600.0, .max_elements = 256 }, testMeasure, null) catch {
                 failed.store(true, .release);
                 return;
             };
@@ -348,14 +543,8 @@ test "LayoutContext supports concurrent multi-threaded layout sessions via threa
             const box_w: f32 = 100.0 + @as(f32, @floatFromInt(tid)) * 37.0;
             for (0..32) |_| {
                 ctx.beginLayout();
-                openElement(.{
-                    .id = id("root"),
-                    .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .padding = paddingAll(10) },
-                });
-                openElement(.{
-                    .id = id("probe"),
-                    .layout = .{ .sizing = .{ .width = sizingFixed(box_w), .height = sizingFixed(40) } },
-                });
+                openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .padding = paddingAll(10) } });
+                openElement(.{ .id = id("probe"), .layout = .{ .sizing = .{ .width = sizingFixed(box_w), .height = sizingFixed(40) } } });
                 closeElement();
                 closeElement();
                 const cmds = ctx.endLayout();
@@ -370,9 +559,25 @@ test "LayoutContext supports concurrent multi-threaded layout sessions via threa
 
     var failed = std.atomic.Value(bool).init(false);
     var threads: [4]std.Thread = undefined;
-    for (0..4) |i| {
-        threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ i, &failed });
-    }
+    for (0..4) |i| threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ i, &failed });
     for (threads) |t| t.join();
     try std.testing.expect(!failed.load(.acquire));
+}
+
+test "Clay C ABI struct sizes and field offsets match clay.h" {
+    var sizes: KilnClayAbiSizes = .{};
+    kiln_clay_abi_sizes(&sizes);
+    inline for (.{
+        .{ "element_declaration", c.Clay_ElementDeclaration },  .{ "render_command", c.Clay_RenderCommand },
+        .{ "render_command_array", c.Clay_RenderCommandArray }, .{ "element_data", c.Clay_ElementData },
+        .{ "text_element_config", c.Clay_TextElementConfig },   .{ "layout_config", c.Clay_LayoutConfig },
+        .{ "render_data", c.Clay_RenderData },                  .{ "error_data", c.Clay_ErrorData },
+        .{ "arena", c.Clay_Arena },                             .{ "string", c.Clay_String },
+    }) |pair| try std.testing.expectEqual(@field(sizes, pair[0]), @sizeOf(pair[1]));
+    inline for (.{
+        .{ "off_decl_user_data", c.Clay_ElementDeclaration, "userData" },
+        .{ "off_cmd_type", c.Clay_RenderCommand, "commandType" },
+        .{ "off_string_chars", c.Clay_String, "chars" },
+        .{ "off_err_text", c.Clay_ErrorData, "errorText" },
+    }) |pair| try std.testing.expectEqual(@field(sizes, pair[0]), @offsetOf(pair[1], pair[2]));
 }

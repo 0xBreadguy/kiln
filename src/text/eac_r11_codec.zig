@@ -47,25 +47,20 @@ pub fn byteSize(width: usize, height: usize) usize {
 }
 
 inline fn u8To11(v: u8) i32 {
-    return @divTrunc(@as(i32, v) * 2047 + 127, 255);
+    const x: i32 = @as(i32, v) * 7 + 127;
+    return @as(i32, v) * 8 + ((x + 1 + (x >> 8)) >> 8);
 }
 
 inline fn u11To8(v11: i32) u8 {
-    return @intCast(@divTrunc(v11 * 255 + 1023, 2047));
+    const t = v11 * 255 + 1023;
+    return @intCast((t + 1 + (t >> 11)) >> 11);
 }
 
-const V8i = @Vector(8, i32);
 const V8s = @Vector(8, i16);
-const V16i = @Vector(16, i32);
 const V16s = @Vector(16, i16);
+const V16u16 = @Vector(16, u16);
 const V16u = @Vector(16, u8);
 const V16b = @Vector(16, bool);
-
-const MODIFIER_VECS: [16]V8i = blk: {
-    var arr: [16]V8i = undefined;
-    for (0..16) |i| arr[i] = MODIFIER_TABLE[i];
-    break :blk arr;
-};
 
 const MODIFIER_VECS_I16: [16]V8s = blk: {
     var arr: [16]V8s = undefined;
@@ -77,61 +72,45 @@ const MODIFIER_VECS_I16: [16]V8s = blk: {
     break :blk arr;
 };
 
-inline fn computePalette(base: i32, step: i32, table_idx: usize) V8i {
-    const center: V8i = @splat(base * 8 + 4);
-    const step_v: V8i = @splat(step);
-    const raw_p = center + MODIFIER_VECS[table_idx] * step_v;
-    return @min(@max(raw_p, @as(V8i, @splat(0))), @as(V8i, @splat(2047)));
-}
-
-/// Zero-multiply `@Vector(16, i16)` L1-min across all 8 palette entries, squaring once at the end.
-inline fn evalError16(
-    targets_s: V16s,
-    has_zero: bool,
-    base: i32,
-    step: i32,
-    table_idx: usize,
-) u32 {
+inline fn computePalette(base: i32, step: i32, table_idx: usize) V8s {
     const center: V8s = @splat(@intCast(base * 8 + 4));
     const step_v: V8s = @splat(@intCast(step));
     const raw_p = center + MODIFIER_VECS_I16[table_idx] * step_v;
-    const pal: [8]i16 = @min(@max(raw_p, @as(V8s, @splat(0))), @as(V8s, @splat(2047)));
-    if (has_zero and pal[3] != 0) return std.math.maxInt(u32);
-
-    // When `has_zero`, `pal[3] == 0` guarantees `|pal[3] - 0| == 0` for every zero pixel automatically.
-    var best: V16s = @bitCast(@abs(@as(V16s, @splat(pal[0])) - targets_s));
-    inline for (1..8) |k| {
-        const d: V16s = @bitCast(@abs(@as(V16s, @splat(pal[k])) - targets_s));
-        best = @min(best, d);
-    }
-    const even = @shuffle(i16, best, undefined, [8]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
-    const odd = @shuffle(i16, best, undefined, [8]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
-    const e32: @Vector(8, i32) = even;
-    const o32: @Vector(8, i32) = odd;
-    return @intCast(@reduce(.Add, e32 * e32 + o32 * o32));
+    return @min(@max(raw_p, @as(V8s, @splat(0))), @as(V8s, @splat(2047)));
 }
 
-fn computeIndices(
-    targets_v: V16i,
-    zero_mask: V16b,
-    has_zero: bool,
-    base: i32,
-    step: i32,
-    table_idx: usize,
-    out_indices: *[16]u3,
-) void {
+inline fn broadcastPalLane(pal: V8s, comptime k: usize) V16s {
+    return @shuffle(i16, pal, undefined, @as([16]i32, @splat(@intCast(k))));
+}
+
+/// Zero-multiply `@Vector(16, i16)` L1-min across all 8 palette entries, squaring once at the end.
+inline fn evalError16(targets_s: V16s, has_zero: bool, base: i32, step: i32, table_idx: usize) u32 {
+    if (has_zero and base * 8 + 4 + MODIFIER_TABLE[table_idx][3] * step > 0) return std.math.maxInt(u32);
     const pal = computePalette(base, step, table_idx);
-    const p0: V16i = @splat(pal[0]);
-    const d0 = p0 - targets_v;
-    var best_sq = d0 * d0;
+
+    // When `has_zero`, `pal[3] == 0` guarantees `|pal[3] - 0| == 0` for every zero pixel automatically.
+    var d: [8]V16u16 = undefined;
+    inline for (0..8) |k| d[k] = @abs(broadcastPalLane(pal, k) - targets_s);
+    const m01 = @min(d[0], d[1]);
+    const m23 = @min(d[2], d[3]);
+    const m45 = @min(d[4], d[5]);
+    const m67 = @min(d[6], d[7]);
+    const best = @min(@min(m01, m23), @min(m45, m67));
+    const V8u32 = @Vector(8, u32);
+    const lo: V8u32 = @shuffle(u16, best, undefined, [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    const hi: V8u32 = @shuffle(u16, best, undefined, [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 });
+    return @reduce(.Add, lo * lo + hi * hi);
+}
+
+noinline fn computeIndices(targets_s: V16s, zero_mask: V16b, has_zero: bool, base: i32, step: i32, table_idx: usize, out_indices: *[16]u3) void {
+    const pal = computePalette(base, step, table_idx);
+    var best_d: V16u16 = @abs(broadcastPalLane(pal, 0) - targets_s);
     var best_k: V16u = @splat(0);
 
     inline for (1..8) |k| {
-        const pk: V16i = @splat(pal[k]);
-        const dk = pk - targets_v;
-        const sq = dk * dk;
-        const better = sq < best_sq;
-        best_sq = @select(i32, better, sq, best_sq);
+        const d: V16u16 = @abs(broadcastPalLane(pal, k) - targets_s);
+        const better = d < best_d;
+        best_d = @min(best_d, d);
         best_k = @select(u8, better, @as(V16u, @splat(@intCast(k))), best_k);
     }
 
@@ -160,6 +139,15 @@ fn packBlock(base: u8, mult: u4, table_idx: u4, indices: *const [16]u3) [8]u8 {
     };
 }
 
+inline fn markTested(tested: *[10]i32, tested_len: *usize, b: i32) bool {
+    for (tested[0..tested_len.*]) |prev| {
+        if (prev == b) return false;
+    }
+    tested[tested_len.*] = b;
+    tested_len.* += 1;
+    return true;
+}
+
 pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     const px_v: V16u = pixels.*;
     const min_px: u8 = @reduce(.Min, px_v);
@@ -167,21 +155,15 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     if (max_px == 0) return ZERO_BLOCK;
     if (min_px == 255) return FULL_BLOCK;
     if (min_px == max_px) {
-        const flat_idx = [_]u3{4} ** 16;
+        const flat_idx: [16]u3 = @splat(4);
         return packBlock(min_px, 0, 13, &flat_idx);
     }
 
-    var targets_arr: [16]i32 = undefined;
-    var targets_s_arr: [16]i16 = undefined;
-    var sum_t: i32 = 0;
-    for (0..16) |i| {
-        const t = u8To11(pixels[i]);
-        targets_arr[i] = t;
-        targets_s_arr[i] = @intCast(t);
-        sum_t += t;
-    }
-    const targets_v: V16i = targets_arr;
-    const targets_s: V16s = targets_s_arr;
+    const px16: V16s = @intCast(px_v);
+    const v7 = px16 * @as(V16s, @splat(7)) + @as(V16s, @splat(127));
+    const targets_s: V16s = px16 * @as(V16s, @splat(8)) + ((v7 + @as(V16s, @splat(1)) + (v7 >> @as(V16s, @splat(8)))) >> @as(V16s, @splat(8)));
+    // Max lane is u8To11(255) = 2047; sum <= 16 * 2047 = 32752 fits in i16 without overflow.
+    const sum_t: i32 = @reduce(.Add, targets_s);
     const zero_mask: V16b = px_v == @as(V16u, @splat(0));
     const mean_t = @divTrunc(sum_t, 16);
     const min_t = u8To11(min_px);
@@ -218,7 +200,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                 best_mult = @intCast(m);
                 best_table = @intCast(ti);
                 if (best_err <= 512) {
-                    computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                    computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
                     return packBlock(best_base, best_mult, best_table, &local_idx);
                 }
             }
@@ -234,7 +216,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                     best_mult = @intCast(m);
                     best_table = @intCast(ti);
                     if (best_err <= 512) {
-                        computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                        computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
                         return packBlock(best_base, best_mult, best_table, &local_idx);
                     }
                 }
@@ -243,7 +225,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     }
     if (best_err <= 2200) {
         const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
-        computeIndices(targets_v, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
+        computeIndices(targets_s, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
         return packBlock(best_base, best_mult, best_table, &local_idx);
     }
 
@@ -300,16 +282,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                 var tested_len: usize = 0;
 
                 for (seeds) |b| {
-                    var dup = false;
-                    for (tested[0..tested_len]) |prev| {
-                        if (prev == b) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (dup) continue;
-                    tested[tested_len] = b;
-                    tested_len += 1;
+                    if (!markTested(&tested, &tested_len, b)) continue;
 
                     const e = evalError16(targets_s, has_zero, b, step, table_idx);
                     if (e < best_local_err) {
@@ -325,7 +298,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                         best_mult = @intCast(mult);
                         best_table = @intCast(table_idx);
                         if (best_err <= 512) {
-                            computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                            computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
                             return packBlock(best_base, best_mult, best_table, &local_idx);
                         }
                     }
@@ -333,12 +306,13 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                     // Skip non-competitive (table, mult) pairs (>2x best error) before residual refinement.
                     if (best_local_err > best_err *| 2) continue;
 
-                    computeIndices(targets_v, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
+                    computeIndices(targets_s, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
+                    const targets_arr: [16]i16 = targets_s;
                     var sum_res: i64 = 0;
                     var unclamped: i64 = 0;
                     for (0..16) |i| {
                         if (pixels[i] == 0 or pixels[i] == 255) continue;
-                        sum_res += targets_arr[i] - table[local_idx[i]] * step - 4;
+                        sum_res += @as(i32, targets_arr[i]) - table[local_idx[i]] * step - 4;
                         unclamped += 1;
                     }
                     const refined = if (unclamped > 0)
@@ -353,16 +327,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                         std.math.clamp(best_local_base + 1, 0, max_base_allowed),
                     };
                     for (probes) |b| {
-                        var dup = false;
-                        for (tested[0..tested_len]) |prev| {
-                            if (prev == b) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (dup) continue;
-                        tested[tested_len] = b;
-                        tested_len += 1;
+                        if (!markTested(&tested, &tested_len, b)) continue;
 
                         const e = evalError16(targets_s, has_zero, b, step, table_idx);
                         if (e < best_err) {
@@ -371,7 +336,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
                             best_mult = @intCast(mult);
                             best_table = @intCast(table_idx);
                             if (best_err <= 512) {
-                                computeIndices(targets_v, zero_mask, has_zero, best_base, step, best_table, &local_idx);
+                                computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
                                 return packBlock(best_base, best_mult, best_table, &local_idx);
                             }
                         }
@@ -382,7 +347,7 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     }
 
     const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
-    computeIndices(targets_v, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
+    computeIndices(targets_s, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
     return packBlock(best_base, best_mult, best_table, &local_idx);
 }
 
@@ -390,19 +355,17 @@ pub fn decodeBlock(block: *const [8]u8) [16]u8 {
     const base: i32 = block[0];
     const mult: i32 = block[1] >> 4;
     const table_idx: usize = block[1] & 0x0F;
-    const table = MODIFIER_TABLE[table_idx];
     const step: i32 = if (mult == 0) 1 else mult * 8;
-    const center: i32 = base * 8 + 4;
+    const pal11: [8]i16 = computePalette(base, step, table_idx);
+    var pal8: [8]u8 = undefined;
+    inline for (0..8) |k| pal8[k] = u11To8(pal11[k]);
 
-    var bits: u48 = 0;
-    for (block[2..8]) |byte| bits = (bits << 8) | byte;
-
+    const bits = std.mem.readInt(u48, block[2..8], .big);
     var out: [16]u8 = undefined;
     for (0..16) |i| {
         const shift: u6 = @intCast(45 - i * 3);
         const mod_idx: usize = @intCast((bits >> shift) & 0x7);
-        const v11 = std.math.clamp(center + table[mod_idx] * step, 0, 2047);
-        out[i] = u11To8(v11);
+        out[i] = pal8[mod_idx];
     }
     return out;
 }
@@ -415,13 +378,7 @@ pub const QualityStats = struct {
 
 /// Encodes one 4-pixel-high block row `by` of `r8` into `out` (serial; no allocation).
 /// Caller guarantees `r8.len == width * height` and `out.len == byteSize(width, height)`.
-pub fn encodeBlockRow(
-    r8: []const u8,
-    out: []u8,
-    width: usize,
-    blocks_x: usize,
-    by: usize,
-) void {
+pub fn encodeBlockRow(r8: []const u8, out: []u8, width: usize, blocks_x: usize, by: usize) void {
     const y0 = by * 4;
     const r0_base = y0 * width;
     const r1_base = (y0 + 1) * width;
@@ -510,12 +467,12 @@ pub fn decompressStream(input: []const u8, output: []u8) !void {
 }
 
 test "EAC R11 zero, full, flat, and antialiased edge blocks preserve exact zeros" {
-    const zero_in = [_]u8{0} ** 16;
+    const zero_in: [16]u8 = @splat(0);
     const zero_blk = encodeBlock(&zero_in);
     try std.testing.expectEqualSlices(u8, &ZERO_BLOCK, &zero_blk);
     try std.testing.expectEqualSlices(u8, &zero_in, &decodeBlock(&zero_blk));
 
-    const full_in = [_]u8{255} ** 16;
+    const full_in: [16]u8 = @splat(255);
     const full_blk = encodeBlock(&full_in);
     try std.testing.expectEqualSlices(u8, &FULL_BLOCK, &full_blk);
     try std.testing.expectEqualSlices(u8, &full_in, &decodeBlock(&full_blk));
@@ -538,11 +495,12 @@ test "EAC R11 decodeImage rejects invalid dimensions and short buffers; decompre
     try std.testing.expectError(error.InvalidDimensions, checkedByteSize(0, 4));
     try std.testing.expectError(error.InvalidDimensions, checkedByteSize(6, 4));
     try std.testing.expectError(error.InvalidDimensions, checkedByteSize(std.math.maxInt(usize) - 3, 4));
-    var out = [_]u8{0} ** 16;
+    var out: [16]u8 = @splat(0);
     try std.testing.expectError(error.BadTextAtlas, decodeImage(&.{}, &out, 4, 4));
     try std.testing.expectError(error.BadTextAtlas, decodeImage(&ZERO_BLOCK, out[0..4], 4, 4));
     try decodeImage(&FULL_BLOCK, &out, 4, 4);
-    try std.testing.expectEqualSlices(u8, &([_]u8{255} ** 16), &out);
+    const expected_full: [16]u8 = @splat(255);
+    try std.testing.expectEqualSlices(u8, &expected_full, &out);
 
     // Serial row encode matches single-block encode.
     var enc: [8]u8 = undefined;
@@ -556,4 +514,12 @@ test "EAC R11 decodeImage rejects invalid dimensions and short buffers; decompre
     empty[0] ^= 1;
     try std.testing.expectError(error.BadTextAtlas, decompressStream(&empty, &.{}));
     try std.testing.expectError(error.BadTextAtlas, decompressStream(empty[0..7], &.{}));
+
+    var short_out: [1]u8 = undefined;
+    inline for ([_][]const u8{ &.{}, &.{ 1, 0, 0, 0 }, &.{ 9, 0, 0, 0, 1, 0, 0, 0 } }) |payload| {
+        var buf: [24]u8 = undefined;
+        @memcpy(buf[0..payload.len], payload);
+        std.mem.writeInt(u64, buf[payload.len..][0..8], std.hash.Wyhash.hash(0, payload), .little);
+        try std.testing.expectError(error.BadTextAtlas, decompressStream(buf[0 .. payload.len + 8], &short_out));
+    }
 }

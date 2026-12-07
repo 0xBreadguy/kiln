@@ -1,15 +1,13 @@
-//! TLS-free unique suffixes for atomic temp-file-then-rename writes.
+//! TLS-free unique suffixes and monotonic timestamps for atomic writes and GPU uploads.
 //!
-//! `std.Thread.getCurrentId()` caches the thread id in a Zig `threadlocal`, which Zig 0.14.1
-//! lowers to native ELF TLS on Android. Bionic only supports ELF TLS from API 29, so any code
-//! reachable from an Android runtime path must not call it. Process id + a process-wide atomic
-//! sequence number + a nanosecond timestamp keeps temp names unique across threads and processes
-//! without touching thread-local storage.
+//! `std.Thread.getCurrentId()` and `std.Io.Threaded` hold Zig `threadlocal` globals, which Zig
+//! `0.17.1` lowers to native ELF TLS on Android. Bionic only supports ELF TLS from API 29, so any
+//! code reachable from an Android runtime path must avoid them. Process id + an atomic u32 sequence
+//! + POSIX clock timestamps stay unique across threads and processes without touching TLS.
 const std = @import("std");
 const builtin = @import("builtin");
 
-// `u32`: 32-bit Android (ARMv7) has no 64-bit atomic RMW in Zig 0.14.1; pid + ns disambiguate wrap.
-var g_seq = std.atomic.Value(u32).init(0);
+var g_seq: std.atomic.Value(u32) = .init(0);
 
 pub const Suffix = struct {
     pid: u64,
@@ -21,21 +19,37 @@ pub fn next() Suffix {
     return .{
         .pid = processId(),
         .seq = g_seq.fetchAdd(1, .monotonic),
-        .ns = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp()))),
+        .ns = clockNs(.realtime),
     };
 }
 
-fn processId() u64 {
-    if (builtin.link_libc) return @intCast(std.c.getpid());
-    if (builtin.os.tag == .linux) return @intCast(std.os.linux.getpid());
+pub fn monotonicNs() u64 {
+    return clockNs(.monotonic);
+}
+
+fn clockNs(comptime clk: enum { realtime, monotonic }) u64 {
+    const Sys = if (builtin.link_libc) std.c else if (builtin.os.tag == .linux) std.os.linux else return 0;
+    var ts: Sys.timespec = undefined;
+    const id: Sys.CLOCK = if (clk == .realtime) .REALTIME else .MONOTONIC;
+    if (Sys.clock_gettime(id, &ts) == 0) {
+        return @as(u64, @intCast(@max(ts.sec, 0))) * std.time.ns_per_s + @as(u64, @intCast(@max(ts.nsec, 0)));
+    }
     return 0;
 }
 
+fn processId() u64 {
+    const Sys = if (builtin.link_libc) std.c else if (builtin.os.tag == .linux) std.os.linux else return 0;
+    return @intCast(Sys.getpid());
+}
+
 test "tmp_name.next yields distinct suffixes on one thread" {
+    const t0 = monotonicNs();
     const a = next();
     const b = next();
+    const t1 = monotonicNs();
     try std.testing.expectEqual(a.pid, b.pid);
     try std.testing.expect(a.seq != b.seq);
+    try std.testing.expect(t1 >= t0);
 }
 
 test "tmp_name.next stays unique across threads" {
