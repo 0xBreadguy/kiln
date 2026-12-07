@@ -61,6 +61,7 @@ test {
     _ = text.eac_r11;
     _ = text.atlas;
     _ = text.wrap;
+    _ = gfx.gl;
     _ = gfx.shaders;
     _ = gfx.textures;
     _ = gfx.viewport;
