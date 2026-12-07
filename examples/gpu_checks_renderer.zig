@@ -752,6 +752,10 @@ fn checkProgramBinaryCache(allocator: std.mem.Allocator, caps: kiln.gfx.gl.GlCap
 
 fn checkInvalidateFramebuffer(main_fbo: gl.GLuint) !void {
     if (comptime !@hasDecl(gl, "glInvalidateFramebuffer")) return;
+    comptime {
+        std.debug.assert(@TypeOf(gl.glInvalidateFramebuffer) == fn (gl.GLenum, gl.GLsizei, [*c]const gl.GLenum) callconv(.c) void);
+        std.debug.assert(@TypeOf(gl.glInvalidateSubFramebuffer) == fn (gl.GLenum, gl.GLsizei, [*c]const gl.GLenum, gl.GLint, gl.GLint, gl.GLsizei, gl.GLsizei) callconv(.c) void);
+    }
     // Exercise both GLES 3.0 tile-discard entry points on a scratch FBO so Linux Mesa CI
     // proves the C ABI bindings link and execute cleanly with zero GL errors.
     var fbo: gl.GLuint = 0;
