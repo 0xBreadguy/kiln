@@ -164,45 +164,35 @@ pub const CpuDriver = struct {
         return try out.toOwnedSlice();
     }
 
-    pub fn click(self: *CpuDriver, target: []const u8) ![]u8 {
+    fn runActJson(self: *CpuDriver, action: []const u8, target: ?[]const u8, key_str: ?[]const u8, text_str: ?[]const u8, delta: ?f32) ![]u8 {
         var cmd: std.Io.Writer.Allocating = .init(self.allocator);
         defer cmd.deinit();
-        try cmd.writer.writeAll("{\"op\":\"act\",\"action\":\"click\",\"target\":");
-        try std.json.Stringify.encodeJsonString(target, .{}, &cmd.writer);
+        try cmd.writer.print("{{\"op\":\"act\",\"action\":\"{s}\"", .{action});
+        inline for (.{ .{ "target", target }, .{ "key", key_str }, .{ "text", text_str } }) |pair| {
+            if (pair[1]) |s| {
+                try cmd.writer.writeAll(",\"" ++ pair[0] ++ "\":");
+                try std.json.Stringify.encodeJsonString(s, .{}, &cmd.writer);
+            }
+        }
+        if (delta) |d| try cmd.writer.print(",\"delta\":{d:.4}", .{d});
         try cmd.writer.writeByte('}');
         return try self.commandAlloc(self.allocator, cmd.written());
+    }
+
+    pub fn click(self: *CpuDriver, target: []const u8) ![]u8 {
+        return self.runActJson("click", target, null, null, null);
     }
 
     pub fn key(self: *CpuDriver, shortcut: []const u8) ![]u8 {
-        var cmd: std.Io.Writer.Allocating = .init(self.allocator);
-        defer cmd.deinit();
-        try cmd.writer.writeAll("{\"op\":\"act\",\"action\":\"key\",\"key\":");
-        try std.json.Stringify.encodeJsonString(shortcut, .{}, &cmd.writer);
-        try cmd.writer.writeByte('}');
-        return try self.commandAlloc(self.allocator, cmd.written());
+        return self.runActJson("key", null, shortcut, null, null);
     }
 
     pub fn text(self: *CpuDriver, target: ?[]const u8, value: []const u8) ![]u8 {
-        var cmd: std.Io.Writer.Allocating = .init(self.allocator);
-        defer cmd.deinit();
-        try cmd.writer.writeAll("{\"op\":\"act\",\"action\":\"text\"");
-        if (target) |t| {
-            try cmd.writer.writeAll(",\"target\":");
-            try std.json.Stringify.encodeJsonString(t, .{}, &cmd.writer);
-        }
-        try cmd.writer.writeAll(",\"text\":");
-        try std.json.Stringify.encodeJsonString(value, .{}, &cmd.writer);
-        try cmd.writer.writeByte('}');
-        return try self.commandAlloc(self.allocator, cmd.written());
+        return self.runActJson("text", target, null, value, null);
     }
 
     pub fn adjust(self: *CpuDriver, target: []const u8, delta: f32) ![]u8 {
-        var cmd: std.Io.Writer.Allocating = .init(self.allocator);
-        defer cmd.deinit();
-        try cmd.writer.writeAll("{\"op\":\"act\",\"action\":\"adjust\",\"target\":");
-        try std.json.Stringify.encodeJsonString(target, .{}, &cmd.writer);
-        try cmd.writer.print(",\"delta\":{d:.4}}}", .{delta});
-        return try self.commandAlloc(self.allocator, cmd.written());
+        return self.runActJson("adjust", target, null, null, delta);
     }
 
     pub fn snapshotAlloc(self: *CpuDriver, allocator: std.mem.Allocator, include_hidden: bool) ![]u8 {
