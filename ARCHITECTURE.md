@@ -8,7 +8,7 @@ Reference for Kiln's package structure, module split, layout and renderer contra
 
 ```text
 kiln/
-├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-agent`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
+├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-behaviors`, `kiln-agent`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
 ├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.17.1)
 ├── LICENSE
 ├── README.md
@@ -27,6 +27,7 @@ kiln/
 ├── src/
 │   ├── root.zig                     # Native `kiln` module entrypoint (re-exports `kiln-core`)
 │   ├── core.zig                     # Freestanding `kiln-core` module entrypoint (libc/thread/OS-free)
+│   ├── behaviors.zig                # Opt-in freestanding `kiln-behaviors` module entrypoint (zero rendering/libc)
 │   ├── agent.zig                    # Opt-in `kiln-agent` module entrypoint (Unix-socket attachment + stdio MCP)
 │   ├── motion.zig                   # Spring, SmoothFloat, SmoothRgb, Fade, Tween, Rgb
 │   ├── loop.zig                     # FramePacer, FrameStatus, FrameTelemetry (4 Hz idle pacing)
@@ -65,6 +66,12 @@ kiln/
 │   │   ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
 │   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
 │   │   └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   ├── behaviors/
+│   │   ├── text_edit.zig            # Single-line UTF-8 text editing state machine
+│   │   ├── slider.zig               # Clamped/stepped scalar slider state machine
+│   │   ├── scroll.zig               # 2D scroll clamping, inertial decay, ensure-visible math
+│   │   ├── list_nav.zig             # List highlight/selection, wrap/clamp, page, typeahead
+│   │   └── tab_focus.zig            # Opt-in linear Tab / Shift+Tab focus ring with modal barriers
 │   └── agent/
 │       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`) & client/discovery
 │       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
@@ -72,6 +79,7 @@ kiln/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
+│   ├── behaviors_wasm_smoke.zig     # Zero-import wasm32-freestanding smoke probe (`zig build smoke-behaviors`)
 │   └── android_smoke.zig            # Android NDK PIC static-lib smoke + GPU-path TLS probe (`zig build smoke-android`)
 └── examples/
     ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
@@ -90,6 +98,7 @@ Kiln exports separate Zig modules from `build.zig` so consumers pay zero bytes a
 - **`kiln` (`src/root.zig`):** Full native engine linking libc and Clay's C implementation. Re-exports `kiln-core` as `kiln.core` and mirrors every freestanding namespace with identical types (`kiln.motion == kiln.core.motion`, `kiln.json == kiln.core.json`, `kiln.loop == kiln.core.loop`, `kiln.layout.format == kiln.core.layout.format`, `kiln.headless.clock == kiln.core.headless.clock`, `kiln.text.lz4 == kiln.core.text.lz4`).
   - `kiln.text.eac_r11` is a comptime-verified strict superset of `kiln.core.text.eac_r11` that adds thread-pool parallel `encodeImage` and `compressStream`.
   - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,session,cpu_driver,driver}`, and `kiln.pool`.
+- **`kiln-behaviors` (`src/behaviors.zig`, opt-in):** Pure, zero-rendering, libc-free interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`) that leave target/libc unset like `kiln-core` and verify with zero host imports on `wasm32-freestanding` via `zig build smoke-behaviors`.
 - **`kiln-agent` (`src/agent.zig`, opt-in):** Live desktop/host agent attachment over per-user `0o700`/`0o600` Unix-domain sockets (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`, stale-PID cleanup) plus an embeddable stdio JSON-RPC 2.0 MCP server (`McpServer`) exposing built-in `kiln_*` tools and consumer-registered `CustomTool` handlers. Never imported by `kiln` or `kiln-core`.
 
 ---
