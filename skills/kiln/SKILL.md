@@ -54,7 +54,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 - Pass `clay.id("stable.name")` (or `clay.idIndexed("row", index)`) to every interactive or annotated element.
 - Annotate interactive/inspectable elements right inside the open element with `sem.annotate(elem_id, .{ ... })`:
   - For a local offscreen movie, call `driver.recordFrames(count, writer, ctx, beforeFrame)`. Use the pre-frame hook to apply input or pump `server.pollOnce(&driver.session, driver.backendHooks())`. Use raw `rgba` at the configured FPS, omit a vertical flip, and flush the caller-owned writer. Recording includes the real UI pixels.
-  - Route trusted host events with `session.injectEvent(.{ .renderer = renderer }, event)`. For agent hover use `kiln_act` with `target` and `move_to:[u,v]`, omitting `action`.
+  - Route trusted host events with `session.injectEvent(.{ .renderer = renderer }, event)`. Forward focus loss so the session releases any held buttons. For agent hover use `kiln_act` with `target` and `move_to:[u,v]`, omitting `action`.
   - Use `AppCallbacks.scroll_into_view` to reveal fully clipped targets. Return true after changing scroll state synchronously. The borrowed node expires after the callback. See the inspector example for `ScrollState.ensureVisibleY`.
   - Set `actions` accurately (`.click`, `.adjust`, `.drag`, `.focus`, `.text`) so `AgentSession` enforces capability checks (`wheel` scrolls any visible, unoccluded, non-disabled target without a separate `ActionFlags` bit).
   - Set `.modal = true` on modal overlays/dialogs so `SemanticTree` automatically marks covered background nodes `occluded = true`.

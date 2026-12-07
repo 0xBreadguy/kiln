@@ -716,7 +716,7 @@ pub const AgentSession = struct {
                     return .{ .hit_pos = .{ start_x, start_y } };
                 }
 
-                self.releaseActivePointer(backend);
+                self.releaseActivePointer(.{ .backend = backend });
                 self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_move, start_x, start_y, .{ 0, 0 }, 0, step.mods, allow_viewport);
                 self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, .pointer_down, start_x, start_y, .{ 0, 0 }, 1, step.mods, allow_viewport);
                 if (kind == .drag) {
@@ -800,7 +800,7 @@ pub const AgentSession = struct {
         self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, kind, x, y, delta, button, mods, null);
     }
 
-    fn releaseActivePointer(self: *AgentSession, backend: BackendHooks) void {
+    fn releaseActivePointer(self: *AgentSession, route: InputRoute) void {
         if (self.pressed_buttons.count() == 0) {
             self.pointer_capture = .none;
             return;
@@ -809,8 +809,8 @@ pub const AgentSession = struct {
         var it = held.iterator(.{});
         while (it.next()) |btn_idx| {
             self.dispatchPointerWithPolicy(
-                .{ .backend = backend },
-                .agent,
+                route,
+                self.press_source,
                 .pointer_up,
                 self.last_pointer_pos[0],
                 self.last_pointer_pos[1],
@@ -831,7 +831,10 @@ pub const AgentSession = struct {
             inline .pointer_down, .pointer_up => |p| self.dispatchPointerWithPolicy(route, p.source, if (event == .pointer_down) .pointer_down else .pointer_up, p.x, p.y, .{ 0, 0 }, @backingInt(p.button), p.mods, null),
             .pointer_move => |p| self.dispatchPointerWithPolicy(route, p.source, .pointer_move, p.x, p.y, .{ p.dx, p.dy }, 0, .{}, null),
             .wheel => |p| self.dispatchPointerWithPolicy(route, p.source, .wheel, p.x, p.y, .{ p.dx, p.dy }, 0, p.mods, null),
-            else => if (self.app.on_event) |cb| cb(self.app.ctx, event),
+            else => {
+                if (self.app.on_event) |cb| cb(self.app.ctx, event);
+                if (event == .window_focus and !event.window_focus.focused) self.releaseActivePointer(route);
+            },
         }
     }
 
@@ -2045,9 +2048,10 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
 
     app.resetCounts();
     backend.resetCounts();
-    sess.dispatchPointer(backend.hooks(), .pointer_down, 150, 130, .{ 0, 0 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_move, 450, 350, .{ 300, 220 }, 1, .{});
-    sess.dispatchPointer(backend.hooks(), .pointer_up, 450, 350, .{ 0, 0 }, 1, .{});
+    const app_route = InputRoute{ .backend = backend.hooks() };
+    sess.injectEvent(app_route, .{ .pointer_down = .{ .x = 150, .y = 130, .button = .left, .mods = .{} } });
+    sess.injectEvent(app_route, .{ .pointer_move = .{ .x = 450, .y = 350, .dx = 300, .dy = 220 } });
+    sess.injectEvent(app_route, .{ .pointer_up = .{ .x = 450, .y = 350, .button = .left, .mods = .{} } });
     try std.testing.expectEqual(@as(u32, 0), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 0), backend.vp_moves);
     try std.testing.expectEqual(@as(u32, 0), backend.vp_ups);
@@ -2091,7 +2095,9 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"target\":\"stage.viewport\",\"move_to\":[0.2,0.7]}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "pointer_busy") != null);
-    sess.injectEvent(route, .{ .pointer_up = .{ .x = 300, .y = 200, .button = .left, .mods = .{}, .source = .programmatic } });
+    sess.injectEvent(route, .{ .window_focus = .{ .focused = false } });
+    try std.testing.expectEqual(host_mod.InputSource.programmatic, backend.last_source);
+    try std.testing.expectEqual(@as(usize, 0), sess.pressed_buttons.count());
     sess.dispatchPointer(backend.hooks(), .wheel, 300, 200, .{ 0, 60 }, 0, .{});
     try std.testing.expectEqual(@as(u32, 1), backend.vp_downs);
     try std.testing.expectEqual(@as(u32, 1), backend.vp_ups);

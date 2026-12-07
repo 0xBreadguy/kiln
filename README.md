@@ -52,7 +52,7 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 
 To record an offscreen app, initialize a `HeadlessDriver` with its callbacks and call `try driver.recordFrames(count, writer, script, beforeFrame)`. The optional hook receives the driver and output frame ordinal. The writer receives tightly packed, top-down RGBA8 frames, including the final readback. Agent replies report the session clock cursor. At 60 Hz, a first step renders index 0 and reports frame 1 at 16.67 ms. Track output ordinals separately when commands step the session during recording.
 
-Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route trusted host input with its original source. Agents can hover with `{"op":"act","target":"Canvas","move_to":[0.25,0.5]}`.
+Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route trusted host input with its original source and release pointer capture on focus loss. Agents can hover with `{"op":"act","target":"Canvas","move_to":[0.25,0.5]}`.
 
 For clipped semantic targets, supply `AppCallbacks.scroll_into_view` to adjust app-owned scroll state. Kiln re-resolves the target after layout.
 
