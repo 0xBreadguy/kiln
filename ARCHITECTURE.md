@@ -65,7 +65,8 @@ kiln/
 │   │   ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
 │   │   ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
 │   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
-│   │   └── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   │   ├── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
+│   │   └── gpu_tests.zig            # Headless EGL/CGL GPU `zig test` regressions (`zig build test-headless`)
 │   ├── behaviors/
 │   │   ├── text_edit.zig            # Single-line UTF-8 text editing state machine
 │   │   ├── slider.zig               # Clamped/stepped scalar slider state machine
