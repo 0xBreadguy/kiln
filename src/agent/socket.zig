@@ -294,34 +294,33 @@ pub const LiveSocketServer = struct {
         return false;
     }
 
-    /// Borrow a readiness source for a desktop host on this server's owning thread.
-    pub fn wakeSource(self: *LiveSocketServer) kiln.host.types.WakeSource {
-        return .{ .ctx = self, .wait = waitCb };
-    }
+    /// Descriptors a host blocks on before the next `pollOnce`: the listener, then each client's
+    /// read or pending-write interest. `ready` means a `pollOnce` already has work (a buffered
+    /// request or peer EOF); `timeout_ms` is the time until the earliest stalled-writer deadline.
+    const PollSet = struct { len: u32, timeout_ms: i32, fds: [MAX_CLIENTS + 1]std.c.pollfd, ready: bool };
 
-    fn waitCb(raw: *anyopaque, timeout_ms: i32) bool {
-        const self: *LiveSocketServer = @ptrCast(@alignCast(raw));
-        return self.waitForWork(timeout_ms);
+    fn pollSet(self: *const LiveSocketServer, timeout_ms: i32) PollSet {
+        var set: PollSet = .{ .len = @intCast(self.clients.items.len + 1), .timeout_ms = timeout_ms, .fds = undefined, .ready = false };
+        set.fds[0] = .{ .fd = self.listen_fd, .events = std.posix.POLL.IN, .revents = 0 };
+        for (self.clients.items, set.fds[1..][0..self.clients.items.len]) |*slot, *pfd| {
+            if (!slot.hasPendingOut() and (slot.peer_eof or std.mem.findScalar(u8, slot.in_buf.items, '\n') != null)) set.ready = true;
+            const deadline = slot.deadline();
+            if (deadline != std.math.maxInt(u64)) {
+                const until_expiry = remainingMs(deadline);
+                if (set.timeout_ms < 0 or until_expiry < set.timeout_ms) set.timeout_ms = until_expiry;
+            }
+            pfd.* = slot.pollFd();
+        }
+        return set;
     }
 
     /// Wait for accept, read, writable output, buffered requests or a stalled writer's deadline.
     /// No session handlers run here. A negative timeout waits indefinitely.
     pub fn waitForWork(self: *const LiveSocketServer, timeout_ms: i32) bool {
-        var fds: [MAX_CLIENTS + 1]std.c.pollfd = undefined;
-        fds[0] = .{ .fd = self.listen_fd, .events = std.posix.POLL.IN, .revents = 0 };
-        var deadline: u64 = std.math.maxInt(u64);
-        for (self.clients.items, fds[1..][0..self.clients.items.len]) |*slot, *pfd| {
-            if (!slot.hasPendingOut() and (slot.peer_eof or std.mem.findScalar(u8, slot.in_buf.items, '\n') != null)) return true;
-            deadline = @min(deadline, slot.deadline());
-            pfd.* = slot.pollFd();
-        }
-        var wait_ms = timeout_ms;
-        if (deadline != std.math.maxInt(u64)) {
-            const until_expiry = remainingMs(deadline);
-            if (wait_ms < 0 or until_expiry < wait_ms) wait_ms = until_expiry;
-        }
-        return std.c.poll(&fds, @intCast(self.clients.items.len + 1), wait_ms) != 0 or
-            (deadline != std.math.maxInt(u64) and monotonicNs() >= deadline);
+        var set = self.pollSet(timeout_ms);
+        if (set.ready) return true;
+        // A wait cut short by a stall deadline reports work: `pollOnce` must expire that writer.
+        return std.c.poll(&set.fds, set.len, set.timeout_ms) != 0 or set.timeout_ms != timeout_ms;
     }
 
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
@@ -607,6 +606,74 @@ pub const LiveSocketServer = struct {
                 _ = std.c.close(cfd);
                 continue;
             };
+        }
+    }
+};
+
+/// Wakes an idle host loop when agent work arrives, without the host polling. A background thread
+/// blocks in `poll` on the descriptors the host thread hands it via `arm()` just before the host
+/// sleeps, then calls `wake` once (e.g. `kiln.host.sdl3.pushWakeEvent`) and sleeps until re-armed.
+/// The thread shares no memory with the server: snapshots travel over a pipe and it never reads,
+/// writes or closes the server's sockets. A descriptor closed after `arm()` only causes one
+/// spurious wake.
+pub const Waker = struct {
+    wake: *const fn () void,
+    ctl: [2]std.c.fd_t,
+    thread: std.Thread,
+
+    /// One `arm()` snapshot, written whole (atomic below POSIX `PIPE_BUF`).
+    const Snapshot = extern struct { len: u32, timeout_ms: i32, fds: [MAX_CLIENTS + 1]std.c.pollfd };
+    comptime {
+        std.debug.assert(@sizeOf(Snapshot) <= 512);
+    }
+
+    pub fn start(self: *Waker, wake: *const fn () void) !void {
+        var ctl: [2]std.c.fd_t = undefined;
+        if (std.c.pipe(&ctl) != 0) return error.PipeFailed;
+        errdefer for (ctl) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (ctl) |fd| try setNonBlockAndCloexec(fd); // `arm` must never block the host thread
+        self.* = .{ .wake = wake, .ctl = ctl, .thread = try std.Thread.spawn(.{}, run, .{ ctl[0], wake }) };
+    }
+
+    /// Call on the host thread right before it blocks. Wakes at once when `pollOnce` already has
+    /// work; otherwise wakes on new work or when a stalled writer's deadline expires.
+    pub fn arm(self: *Waker, server: *const LiveSocketServer) void {
+        const set = server.pollSet(-1);
+        if (set.ready) return self.wake();
+        var snap: Snapshot = .{ .len = set.len, .timeout_ms = set.timeout_ms, .fds = set.fds };
+        _ = std.c.write(self.ctl[1], std.mem.asBytes(&snap), @sizeOf(Snapshot));
+    }
+
+    /// Closing the pipe's write end ends the thread at its next read.
+    pub fn deinit(self: *Waker) void {
+        _ = std.c.close(self.ctl[1]);
+        self.thread.join();
+        _ = std.c.close(self.ctl[0]);
+    }
+
+    fn run(ctl: std.c.fd_t, wake: *const fn () void) void {
+        var fds: [MAX_CLIENTS + 2]std.c.pollfd = undefined;
+        fds[0] = .{ .fd = ctl, .events = std.posix.POLL.IN, .revents = 0 };
+        var n: usize = 1;
+        var timeout_ms: i32 = -1;
+        while (true) {
+            const rc = std.c.poll(&fds, @intCast(n), timeout_ms);
+            if (rc < 0) continue; // EINTR
+            if (rc == 0 or fds[0].revents == 0) {
+                wake();
+                n = 1; // sleep until the host re-arms
+                timeout_ms = -1;
+                continue;
+            }
+            var snap: Snapshot = undefined;
+            const got = std.c.read(ctl, std.mem.asBytes(&snap), @sizeOf(Snapshot));
+            if (got == 0) return;
+            if (got != @sizeOf(Snapshot)) continue;
+            n = 1 + snap.len;
+            timeout_ms = snap.timeout_ms;
+            @memcpy(fds[1..n], snap.fds[0..snap.len]);
         }
     }
 };
@@ -2674,4 +2741,63 @@ test "long-path fallback discovery rejects permissive requested dir and permissi
         defer alloc.free(found);
         try std.testing.expectEqualStrings(srv.path(), found);
     }
+}
+
+test "Waker wakes once per arm on connect and on client input" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(dir_abs);
+    var srv = try LiveSocketServer.init(alloc, .{ .app_name = "waker", .dir_override = dir_abs });
+    defer srv.deinit();
+
+    const Wakes = struct {
+        var count = std.atomic.Value(u32).init(0);
+        fn wake() void {
+            _ = count.fetchAdd(1, .acq_rel);
+        }
+        fn nap(ms: c_int) void {
+            var none: [0]std.c.pollfd = .{};
+            _ = std.c.poll(&none, 0, ms);
+        }
+        /// Waits up to ~1 s for `count` to reach `n`.
+        fn reach(n: u32) !void {
+            var spins: usize = 0;
+            while (count.load(.acquire) < n and spins < 1000) : (spins += 1) nap(1);
+            try std.testing.expectEqual(n, count.load(.acquire));
+        }
+    };
+    var waker: Waker = undefined;
+    try waker.start(Wakes.wake);
+    defer waker.deinit();
+
+    // Idle server: an armed waker stays asleep and waitForWork() times out.
+    waker.arm(&srv);
+    try std.testing.expect(!srv.waitForWork(20));
+    try Wakes.reach(0);
+
+    // A connecting client wakes the host once; the wake does not repeat until re-armed.
+    const fd = try connectTestUnixSocket(srv.path());
+    defer _ = std.c.close(fd);
+    try Wakes.reach(1);
+    try std.testing.expect(srv.waitForWork(0));
+    Wakes.nap(20);
+    try Wakes.reach(1);
+
+    // After the host pumps (accepting the client) and re-arms, client input wakes it again.
+    const Noop = struct {
+        fn handle(_: *const u8, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true}\n");
+        }
+    };
+    const ctx: u8 = 0;
+    _ = srv.pollOnceWithHandler(&ctx, Noop.handle);
+    try std.testing.expectEqual(@as(usize, 1), srv.clientCount());
+    waker.arm(&srv);
+    Wakes.nap(20);
+    try Wakes.reach(1);
+    try std.testing.expectEqual(@as(isize, 6), std.c.write(fd, "{\"a\"}\n", 6));
+    try Wakes.reach(2);
+    try std.testing.expectEqual(@as(usize, 1), srv.pollOnceWithHandler(&ctx, Noop.handle));
 }

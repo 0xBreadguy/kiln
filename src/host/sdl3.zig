@@ -82,6 +82,7 @@ pub const sdl = struct {
     pub const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: SDL_EventType = 0x207;
     pub const SDL_EVENT_WINDOW_FOCUS_GAINED: SDL_EventType = 0x20e;
     pub const SDL_EVENT_WINDOW_FOCUS_LOST: SDL_EventType = 0x20f;
+    pub const SDL_EVENT_USER: SDL_EventType = 0x8000;
     pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: SDL_EventType = 0x210;
     pub const SDL_EVENT_KEY_DOWN: SDL_EventType = 0x300;
     pub const SDL_EVENT_KEY_UP: SDL_EventType = 0x301;
@@ -248,7 +249,7 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GL_MakeCurrent(window: ?*SDL_Window, context: SDL_GLContext) bool;
     pub extern "c" fn SDL_GL_SetSwapInterval(interval: c_int) bool;
     pub extern "c" fn SDL_GetWindowFlags(window: ?*SDL_Window) SDL_WindowFlags;
-    pub extern "c" fn SDL_GetTicks() u64;
+    pub extern "c" fn SDL_PushEvent(event: *SDL_Event) bool;
     pub extern "c" fn SDL_GL_SwapWindow(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_GetWindowSize(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
     pub extern "c" fn SDL_GetWindowSizeInPixels(window: ?*SDL_Window, w: ?*c_int, h: ?*c_int) bool;
@@ -436,14 +437,19 @@ pub const DesktopWindow = struct {
         return sdl.SDL_SetClipboardText(z.ptr);
     }
 
-    /// Whether SDL currently considers this window a visible presentation target.
-    pub fn canPresent(self: *const DesktopWindow) bool {
-        const hidden = sdl.SDL_WINDOW_HIDDEN | sdl.SDL_WINDOW_MINIMIZED | sdl.SDL_WINDOW_OCCLUDED;
-        return sdl.SDL_GetWindowFlags(self.window) & hidden == 0;
+    /// True while the window is hidden, minimized, or fully occluded.
+    pub fn isOccluded(self: *const DesktopWindow) bool {
+        return sdl.SDL_GetWindowFlags(self.window) & (sdl.SDL_WINDOW_HIDDEN | sdl.SDL_WINDOW_MINIMIZED | sdl.SDL_WINDOW_OCCLUDED) != 0;
     }
 
+    /// Presents the frame. While `isOccluded()`, skips the vsync swap (which can block for long
+    /// stretches on hidden or locked macOS windows) and waits up to one 60 Hz frame for the next
+    /// event instead, so the loop keeps pumping agents, stays paced, and wakes early on input or
+    /// `pushWakeEvent`.
     pub fn swapBuffers(self: *DesktopWindow) void {
-        if (self.canPresent()) _ = sdl.SDL_GL_SwapWindow(self.window);
+        if (self.isOccluded()) {
+            _ = sdl.SDL_WaitEventTimeout(null, 16);
+        } else _ = sdl.SDL_GL_SwapWindow(self.window);
     }
 
     /// Sets the minimum logical size of the window's client area (`0` removes the
@@ -473,19 +479,6 @@ pub const DesktopWindow = struct {
         var raw: sdl.SDL_Event = undefined;
         const got = if (timeout_ms == 0) sdl.SDL_PollEvent(&raw) else if (timeout_ms < 0) sdl.SDL_WaitEvent(&raw) else sdl.SDL_WaitEventTimeout(&raw, timeout_ms);
         return if (got) self.translate(&raw) else null;
-    }
-
-    /// Returns null on source readiness or timeout. The caller pumps the source after either.
-    /// During idle waits the kernel wakes for socket work; SDL is pumped at least every 16 ms.
-    pub fn nextEventWithWake(self: *DesktopWindow, timeout_ms: i32, source: host.WakeSource) ?host.Event {
-        if (timeout_ms == 0) return self.pollEvent();
-        const deadline = if (timeout_ms < 0) std.math.maxInt(u64) else sdl.SDL_GetTicks() +| @as(u64, @intCast(timeout_ms));
-        while (true) {
-            var raw: sdl.SDL_Event = undefined;
-            if (sdl.SDL_PollEvent(&raw)) return self.translate(&raw);
-            const remaining = deadline -| sdl.SDL_GetTicks();
-            if (remaining == 0 or source.wait(source.ctx, @intCast(@min(remaining, 16)))) return null;
-        }
     }
 
     pub fn pollEvent(self: *DesktopWindow) ?host.Event {
@@ -529,6 +522,14 @@ pub const DesktopWindow = struct {
         };
     }
 };
+
+/// Thread-safe: wakes a `DesktopWindow.nextEvent` wait from any thread (it then returns `null`, as on
+/// timeout). Pass it to `kiln_agent.socket.Waker.start` so agent traffic wakes an idle host loop.
+pub fn pushWakeEvent() void {
+    var ev: sdl.SDL_Event = .{ .padding = @splat(0) };
+    ev.type = sdl.SDL_EVENT_USER;
+    _ = sdl.SDL_PushEvent(&ev);
+}
 
 fn mapButton(b: u8) host.MouseButton {
     return switch (b) {
@@ -628,6 +629,7 @@ test "sdl3 declares audio gain, clipboard, and window minimum size bindings with
         std.debug.assert(@hasDecl(sdl, "SDL_SetClipboardText"));
         std.debug.assert(@hasDecl(DesktopWindow, "getClipboardText"));
         std.debug.assert(@hasDecl(DesktopWindow, "setClipboardText"));
+        std.debug.assert(@TypeOf(pushWakeEvent) == fn () void and @TypeOf(DesktopWindow.isOccluded) == fn (*const DesktopWindow) bool);
         std.debug.assert(@TypeOf(DesktopWindow.setMinimumSize) == fn (*DesktopWindow, i32, i32) bool);
         const get_clip_fn = @typeInfo(@TypeOf(DesktopWindow.getClipboardText)).@"fn";
         std.debug.assert(get_clip_fn.param_types.len == 2);
