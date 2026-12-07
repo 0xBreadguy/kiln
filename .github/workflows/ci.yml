@@ -65,25 +65,32 @@ jobs:
           version: 0.17.1
           use-cache: false
 
-      - name: Build kiln-core wasm smoke (mvp + generic+simd128)
-        run: zig build smoke-core
+      - name: Build kiln-core & kiln-behaviors wasm smoke (mvp + generic+simd128)
+        run: |
+          zig build smoke-core
+          zig build smoke-behaviors
 
       - name: Zero imports + probe() executes for every namespace
         run: |
           node -e '
             const fs = require("fs");
-            for (const f of process.argv.slice(1)) {
+            for (const [f, want] of [
+              ["zig-out/wasm/kiln_core_smoke_mvp.wasm", 0xff],
+              ["zig-out/wasm/kiln_core_smoke_simd128.wasm", 0xff],
+              ["zig-out/wasm/kiln_behaviors_smoke_mvp.wasm", 0x1f],
+              ["zig-out/wasm/kiln_behaviors_smoke_simd128.wasm", 0x1f],
+            ]) {
               const mod = new WebAssembly.Module(fs.readFileSync(f));
               const imports = WebAssembly.Module.imports(mod);
               if (imports.length !== 0) throw new Error(`${f}: unexpected imports ${JSON.stringify(imports)}`);
               const { probe } = new WebAssembly.Instance(mod, {}).exports;
               for (const seed of [0, 1, 7, 12345, 0xffffffff]) {
                 const got = probe(seed) >>> 0;
-                if (got !== 0xff) throw new Error(`${f}: probe(${seed}) = 0x${got.toString(16)}, want 0xff`);
+                if (got !== want) throw new Error(`${f}: probe(${seed}) = 0x${got.toString(16)}, want 0x${want.toString(16)}`);
               }
-              console.log(`${f}: 0 imports, probe() = 0xff`);
+              console.log(`${f}: 0 imports, probe() = 0x${want.toString(16)}`);
             }
-          ' zig-out/wasm/kiln_core_smoke_mvp.wasm zig-out/wasm/kiln_core_smoke_simd128.wasm
+          '
 
   android:
     name: Android NDK (aarch64 + armv7a, API 28)
