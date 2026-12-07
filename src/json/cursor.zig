@@ -184,6 +184,18 @@ fn FieldMap(comptime E: type) type {
 
         const Match = struct { which: E, len: usize };
 
+        fn matchForFirst(comptime first: u8, bytes: []const u8) ?Match {
+            inline for (info.field_names, info.field_values) |cname, cval| {
+                if (comptime cname[0] == first) {
+                    const spelling = cname ++ "\"";
+                    if (bytes.len >= spelling.len and std.mem.eql(u8, bytes[0..spelling.len], spelling)) {
+                        return .{ .which = @fromBackingInt(@as(info.tag_type, cval)), .len = spelling.len };
+                    }
+                }
+            }
+            return null;
+        }
+
         fn match(bytes: []const u8) ?Match {
             if (bytes.len == 0) return null;
             comptime var seen: u256 = 0;
@@ -192,17 +204,7 @@ fn FieldMap(comptime E: type) type {
                 const bit = @as(u256, 1) << first;
                 if (comptime seen & bit == 0) {
                     seen |= bit;
-                    if (bytes[0] == first) {
-                        inline for (info.field_names, info.field_values) |cname, cval| {
-                            if (comptime cname[0] == first) {
-                                const spelling = cname ++ "\"";
-                                if (bytes.len >= spelling.len and std.mem.eql(u8, bytes[0..spelling.len], spelling)) {
-                                    return .{ .which = @fromBackingInt(@as(info.tag_type, cval)), .len = spelling.len };
-                                }
-                            }
-                        }
-                        return null;
-                    }
+                    if (bytes[0] == first) return matchForFirst(first, bytes);
                 }
             }
             return null;

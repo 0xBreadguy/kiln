@@ -79,6 +79,7 @@ kiln/
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
+│   ├── lint.zig                     # Zero-dependency Zig AST static analyzer (`zig build lint`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
 │   ├── behaviors_wasm_smoke.zig     # Zero-import wasm32-freestanding smoke probe (`zig build smoke-behaviors`)
 │   └── android_smoke.zig            # Android NDK PIC static-lib smoke + GPU-path TLS probe (`zig build smoke-android`)

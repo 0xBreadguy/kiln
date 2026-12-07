@@ -148,6 +148,158 @@ inline fn markTested(tested: *[10]i32, tested_len: *usize, b: i32) bool {
     return true;
 }
 
+const BlockContext = struct {
+    pixels: *const [16]u8,
+    targets_s: V16s,
+    zero_mask: V16b,
+    min_px: u8,
+    max_px: u8,
+    min_t: i32,
+    max_t: i32,
+    mean_t: i32,
+    block_span: i32,
+    has_zero: bool,
+    mult_min: i32,
+};
+
+const BestMatch = struct {
+    err: u32 = std.math.maxInt(u32),
+    base: u8 = 0,
+    mult: u4 = 1,
+    table: u4 = 0,
+
+    inline fn update(self: *BestMatch, err: u32, base: i32, mult: i32, table: usize) bool {
+        if (err >= self.err) return false;
+        self.err = err;
+        self.base = @intCast(base);
+        self.mult = @intCast(mult);
+        self.table = @intCast(table);
+        return err <= 512;
+    }
+
+    inline fn pack(self: BestMatch, ctx: BlockContext) [8]u8 {
+        var idx: [16]u3 = undefined;
+        const step: i32 = if (self.mult == 0) 1 else @as(i32, self.mult) * 8;
+        computeIndices(ctx.targets_s, ctx.zero_mask, ctx.has_zero, self.base, step, self.table, &idx);
+        return packBlock(self.base, self.mult, self.table, &idx);
+    }
+};
+
+inline fn searchFastPass(ctx: BlockContext, best: *BestMatch) bool {
+    // Stage 1: Fast 4-table narrow pass over ideal_m +/- 1 with early exit at 11-bit SSE <= 512.
+    for ([_]usize{ 0, 4, 8, 15 }) |ti| {
+        const tbl = MODIFIER_TABLE[ti];
+        const mod_span = tbl[7] - tbl[3];
+        const ideal_m = std.math.clamp(@divTrunc(ctx.block_span + mod_span * 4, mod_span * 8), ctx.mult_min, 15);
+        for ([_]i32{ ideal_m, ideal_m - 1, ideal_m + 1 }) |m| {
+            if (m < ctx.mult_min or m > 15) continue;
+            const step: i32 = if (m == 0) 1 else m * 8;
+            const max_b: i32 = if (ctx.has_zero) std.math.clamp(@divFloor(-tbl[3] * step - 4, 8), 0, 255) else 255;
+            const span_mid = @divTrunc((ctx.min_t - tbl[3] * step) + (ctx.max_t - tbl[7] * step), 2);
+            const b0 = if (ctx.has_zero) max_b else std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_b);
+            if (best.update(evalError16(ctx.targets_s, ctx.has_zero, b0, step, ti), b0, m, ti)) return true;
+            const b1 = if (ctx.has_zero)
+                std.math.clamp(@divTrunc(ctx.max_t - tbl[7] * step - 4, 8), 0, max_b)
+            else
+                std.math.clamp(@divTrunc(ctx.mean_t - 4, 8), 0, max_b);
+            if (b1 != b0 and best.update(evalError16(ctx.targets_s, ctx.has_zero, b1, step, ti), b1, m, ti)) return true;
+        }
+    }
+    return best.err <= 2200;
+}
+
+inline fn pruneLowerBound(ctx: BlockContext, mod_span: i32, max_mod: i32, step: i32, max_base_allowed: i32, best_err: u32) bool {
+    const pal_span = mod_span * step;
+    if (ctx.block_span > pal_span) {
+        const excess: u64 = @intCast(ctx.block_span - pal_span);
+        if (((excess * excess) >> 1) >= best_err) return true;
+    }
+    if (ctx.has_zero) {
+        const max_pal = @min(max_base_allowed * 8 + 4 + max_mod * step, 2047);
+        if (ctx.max_t > max_pal) {
+            const excess: u64 = @intCast(ctx.max_t - max_pal);
+            if (excess * excess >= best_err) return true;
+        }
+    }
+    return false;
+}
+
+inline fn searchTableMult(ctx: BlockContext, table_idx: usize, mult: i32, best: *BestMatch) bool {
+    const table = MODIFIER_TABLE[table_idx];
+    const min_mod = table[3];
+    const max_mod = table[7];
+    const step: i32 = if (mult == 0) 1 else mult * 8;
+    const max_base_allowed: i32 = if (ctx.has_zero) std.math.clamp(@divFloor(-min_mod * step - 4, 8), 0, 255) else 255;
+    if (pruneLowerBound(ctx, max_mod - min_mod, max_mod, step, max_base_allowed, best.err)) return false;
+
+    const span_mid = @divTrunc((ctx.min_t - min_mod * step) + (ctx.max_t - max_mod * step), 2);
+    const seeds = [_]i32{
+        std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_base_allowed),
+        std.math.clamp(@divTrunc(ctx.mean_t - 4, 8), 0, max_base_allowed),
+        std.math.clamp(@divTrunc(ctx.max_t - max_mod * step - 4, 8), 0, max_base_allowed),
+        std.math.clamp(@divTrunc(ctx.min_t - min_mod * step - 4, 8), 0, max_base_allowed),
+        max_base_allowed,
+    };
+    var best_local_err: u32 = std.math.maxInt(u32);
+    var best_local_base: i32 = -1;
+    var tested: [10]i32 = undefined;
+    var tested_len: usize = 0;
+
+    for (seeds) |b| {
+        if (!markTested(&tested, &tested_len, b)) continue;
+        const e = evalError16(ctx.targets_s, ctx.has_zero, b, step, table_idx);
+        if (e < best_local_err) {
+            best_local_err = e;
+            best_local_base = b;
+        }
+    }
+    if (best_local_base < 0) return false;
+    if (best.update(best_local_err, best_local_base, mult, table_idx)) return true;
+    if (best_local_err > best.err *| 2) return false;
+
+    return refineBaseProbes(ctx, table_idx, mult, step, max_base_allowed, best_local_base, &tested, &tested_len, best);
+}
+
+inline fn refineBaseProbes(
+    ctx: BlockContext,
+    table_idx: usize,
+    mult: i32,
+    step: i32,
+    max_base_allowed: i32,
+    best_local_base: i32,
+    tested: *[10]i32,
+    tested_len: *usize,
+    best: *BestMatch,
+) bool {
+    const table = MODIFIER_TABLE[table_idx];
+    var local_idx: [16]u3 = undefined;
+    computeIndices(ctx.targets_s, ctx.zero_mask, ctx.has_zero, best_local_base, step, table_idx, &local_idx);
+    const targets_arr: [16]i16 = ctx.targets_s;
+    var sum_res: i64 = 0;
+    var unclamped: i64 = 0;
+    for (0..16) |i| {
+        if (ctx.pixels[i] == 0 or ctx.pixels[i] == 255) continue;
+        sum_res += @as(i32, targets_arr[i]) - table[local_idx[i]] * step - 4;
+        unclamped += 1;
+    }
+    const refined = if (unclamped > 0)
+        std.math.clamp(@as(i32, @intCast(@divTrunc(sum_res, unclamped * 8))), 0, max_base_allowed)
+    else
+        best_local_base;
+    const probes = [_]i32{
+        refined,
+        std.math.clamp(refined - 1, 0, max_base_allowed),
+        std.math.clamp(refined + 1, 0, max_base_allowed),
+        std.math.clamp(best_local_base - 1, 0, max_base_allowed),
+        std.math.clamp(best_local_base + 1, 0, max_base_allowed),
+    };
+    for (probes) |b| {
+        if (!markTested(tested, tested_len, b)) continue;
+        if (best.update(evalError16(ctx.targets_s, ctx.has_zero, b, step, table_idx), b, mult, table_idx)) return true;
+    }
+    return false;
+}
+
 pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     const px_v: V16u = pixels.*;
     const min_px: u8 = @reduce(.Min, px_v);
@@ -162,193 +314,42 @@ pub fn encodeBlock(pixels: *const [16]u8) [8]u8 {
     const px16: V16s = @intCast(px_v);
     const v7 = px16 * @as(V16s, @splat(7)) + @as(V16s, @splat(127));
     const targets_s: V16s = px16 * @as(V16s, @splat(8)) + ((v7 + @as(V16s, @splat(1)) + (v7 >> @as(V16s, @splat(8)))) >> @as(V16s, @splat(8)));
-    // Max lane is u8To11(255) = 2047; sum <= 16 * 2047 = 32752 fits in i16 without overflow.
     const sum_t: i32 = @reduce(.Add, targets_s);
-    const zero_mask: V16b = px_v == @as(V16u, @splat(0));
-    const mean_t = @divTrunc(sum_t, 16);
     const min_t = u8To11(min_px);
     const max_t = u8To11(max_px);
-    const block_span = max_t - min_t;
     const has_zero = min_px == 0;
+    const ctx = BlockContext{
+        .pixels = pixels,
+        .targets_s = targets_s,
+        .zero_mask = px_v == @as(V16u, @splat(0)),
+        .min_px = min_px,
+        .max_px = max_px,
+        .min_t = min_t,
+        .max_t = max_t,
+        .mean_t = @divTrunc(sum_t, 16),
+        .block_span = max_t - min_t,
+        .has_zero = has_zero,
+        .mult_min = if (!has_zero and (max_px - min_px) <= 6) 0 else 1,
+    };
 
-    var best_err: u32 = std.math.maxInt(u32);
-    var best_base: u8 = 0;
-    var best_mult: u4 = 1;
-    var best_table: u4 = 0;
-    var local_idx: [16]u3 = undefined;
-
-    // Stage 1: Fast 4-table narrow pass with structural SSE escape hatch.
-    // Covers 4 maximally diverse modifier spreads (wide-asym, skewed, sparse-low, uniform) over
-    // ideal_m +/- 1. Any block achieving <= 1.59/255 RMSE (11-bit SSE <= 2600) exits immediately;
-    // harder high-contrast blocks fall through to the full 16-table exact-pruned search below.
-    const fast_tables = [_]usize{ 0, 4, 8, 15 };
-    const fast_mult_min: i32 = if (!has_zero and (max_px - min_px) <= 6) 0 else 1;
-    for (fast_tables) |ti| {
-        const tbl = MODIFIER_TABLE[ti];
-        const mod_span = tbl[7] - tbl[3];
-        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), fast_mult_min, 15);
-        for ([_]i32{ ideal_m, ideal_m - 1, ideal_m + 1 }) |m| {
-            if (m < fast_mult_min or m > 15) continue;
-            const step: i32 = if (m == 0) 1 else m * 8;
-            const max_b: i32 = if (has_zero) std.math.clamp(@divFloor(-tbl[3] * step - 4, 8), 0, 255) else 255;
-            const span_mid = @divTrunc((min_t - tbl[3] * step) + (max_t - tbl[7] * step), 2);
-            const b0 = if (has_zero) max_b else std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_b);
-            const e0 = evalError16(targets_s, has_zero, b0, step, ti);
-            if (e0 < best_err) {
-                best_err = e0;
-                best_base = @intCast(b0);
-                best_mult = @intCast(m);
-                best_table = @intCast(ti);
-                if (best_err <= 512) {
-                    computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
-                    return packBlock(best_base, best_mult, best_table, &local_idx);
-                }
-            }
-            const b1 = if (has_zero)
-                std.math.clamp(@divTrunc(max_t - tbl[7] * step - 4, 8), 0, max_b)
-            else
-                std.math.clamp(@divTrunc(mean_t - 4, 8), 0, max_b);
-            if (b1 != b0) {
-                const e1 = evalError16(targets_s, has_zero, b1, step, ti);
-                if (e1 < best_err) {
-                    best_err = e1;
-                    best_base = @intCast(b1);
-                    best_mult = @intCast(m);
-                    best_table = @intCast(ti);
-                    if (best_err <= 512) {
-                        computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
-                        return packBlock(best_base, best_mult, best_table, &local_idx);
-                    }
-                }
-            }
-        }
-    }
-    if (best_err <= 2200) {
-        const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
-        computeIndices(targets_s, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
-        return packBlock(best_base, best_mult, best_table, &local_idx);
-    }
+    var best = BestMatch{};
+    if (searchFastPass(ctx, &best)) return best.pack(ctx);
 
     for (0..16) |table_idx| {
         const table = MODIFIER_TABLE[table_idx];
-        const min_mod = table[3];
-        const max_mod = table[7];
-        const mod_span = max_mod - min_mod;
-
-        const mult_min: i32 = if (!has_zero and (max_px - min_px) <= 6) 0 else 1;
-        const ideal_m = std.math.clamp(@divTrunc(block_span + mod_span * 4, mod_span * 8), mult_min, 15);
-        const m_lo = @max(mult_min, ideal_m - 4);
+        const mod_span = table[7] - table[3];
+        const ideal_m = std.math.clamp(@divTrunc(ctx.block_span + mod_span * 4, mod_span * 8), ctx.mult_min, 15);
+        const m_lo = @max(ctx.mult_min, ideal_m - 4);
         const m_hi = @min(15, ideal_m + 4);
-
-        // Zigzag outward from ideal_m so best_err drops immediately and tightens exact LB prune
         var delta: i32 = 0;
         while (delta <= 4) : (delta += 1) {
             const cands = if (delta == 0) [_]i32{ ideal_m, -1 } else [_]i32{ ideal_m - delta, ideal_m + delta };
             for (cands) |mult| {
-                if (mult < m_lo or mult > m_hi) continue;
-                const step: i32 = if (mult == 0) 1 else mult * 8;
-                const max_base_allowed: i32 = if (has_zero)
-                    std.math.clamp(@divFloor(-min_mod * step - 4, 8), 0, 255)
-                else
-                    255;
-
-                // Exact mathematical lower-bound pruning (zero quality loss)
-                const pal_span = mod_span * step;
-                if (block_span > pal_span) {
-                    const excess: u64 = @intCast(block_span - pal_span);
-                    const lb = (excess * excess) >> 1;
-                    if (lb >= best_err) continue;
-                }
-                if (has_zero) {
-                    const max_pal = @min(max_base_allowed * 8 + 4 + max_mod * step, 2047);
-                    if (max_t > max_pal) {
-                        const excess: u64 = @intCast(max_t - max_pal);
-                        if (excess * excess >= best_err) continue;
-                    }
-                }
-
-                const span_mid = @divTrunc((min_t - min_mod * step) + (max_t - max_mod * step), 2);
-                const seeds = [_]i32{
-                    std.math.clamp(@divTrunc(span_mid - 4, 8), 0, max_base_allowed),
-                    std.math.clamp(@divTrunc(mean_t - 4, 8), 0, max_base_allowed),
-                    std.math.clamp(@divTrunc(max_t - max_mod * step - 4, 8), 0, max_base_allowed),
-                    std.math.clamp(@divTrunc(min_t - min_mod * step - 4, 8), 0, max_base_allowed),
-                    max_base_allowed,
-                };
-
-                var best_local_err: u32 = std.math.maxInt(u32);
-                var best_local_base: i32 = -1;
-                var tested: [10]i32 = undefined;
-                var tested_len: usize = 0;
-
-                for (seeds) |b| {
-                    if (!markTested(&tested, &tested_len, b)) continue;
-
-                    const e = evalError16(targets_s, has_zero, b, step, table_idx);
-                    if (e < best_local_err) {
-                        best_local_err = e;
-                        best_local_base = b;
-                    }
-                }
-
-                if (best_local_base >= 0) {
-                    if (best_local_err < best_err) {
-                        best_err = best_local_err;
-                        best_base = @intCast(best_local_base);
-                        best_mult = @intCast(mult);
-                        best_table = @intCast(table_idx);
-                        if (best_err <= 512) {
-                            computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
-                            return packBlock(best_base, best_mult, best_table, &local_idx);
-                        }
-                    }
-
-                    // Skip non-competitive (table, mult) pairs (>2x best error) before residual refinement.
-                    if (best_local_err > best_err *| 2) continue;
-
-                    computeIndices(targets_s, zero_mask, has_zero, best_local_base, step, table_idx, &local_idx);
-                    const targets_arr: [16]i16 = targets_s;
-                    var sum_res: i64 = 0;
-                    var unclamped: i64 = 0;
-                    for (0..16) |i| {
-                        if (pixels[i] == 0 or pixels[i] == 255) continue;
-                        sum_res += @as(i32, targets_arr[i]) - table[local_idx[i]] * step - 4;
-                        unclamped += 1;
-                    }
-                    const refined = if (unclamped > 0)
-                        std.math.clamp(@as(i32, @intCast(@divTrunc(sum_res, unclamped * 8))), 0, max_base_allowed)
-                    else
-                        best_local_base;
-                    const probes = [_]i32{
-                        refined,
-                        std.math.clamp(refined - 1, 0, max_base_allowed),
-                        std.math.clamp(refined + 1, 0, max_base_allowed),
-                        std.math.clamp(best_local_base - 1, 0, max_base_allowed),
-                        std.math.clamp(best_local_base + 1, 0, max_base_allowed),
-                    };
-                    for (probes) |b| {
-                        if (!markTested(&tested, &tested_len, b)) continue;
-
-                        const e = evalError16(targets_s, has_zero, b, step, table_idx);
-                        if (e < best_err) {
-                            best_err = e;
-                            best_base = @intCast(b);
-                            best_mult = @intCast(mult);
-                            best_table = @intCast(table_idx);
-                            if (best_err <= 512) {
-                                computeIndices(targets_s, zero_mask, has_zero, best_base, step, best_table, &local_idx);
-                                return packBlock(best_base, best_mult, best_table, &local_idx);
-                            }
-                        }
-                    }
-                }
+                if (mult >= m_lo and mult <= m_hi and searchTableMult(ctx, table_idx, mult, &best)) return best.pack(ctx);
             }
         }
     }
-
-    const best_step: i32 = if (best_mult == 0) 1 else @as(i32, best_mult) * 8;
-    computeIndices(targets_s, zero_mask, has_zero, best_base, best_step, best_table, &local_idx);
-    return packBlock(best_base, best_mult, best_table, &local_idx);
+    return best.pack(ctx);
 }
 
 pub fn decodeBlock(block: *const [8]u8) [16]u8 {

@@ -650,36 +650,36 @@ pub const GlCaps = struct {
         caps.max_texture_size = if (max_tex > 0) max_tex else 2048;
 
         var num_bin_fmt: c.GLint = 0;
-        if (comptime !is_macos) {
-            c.glGetIntegerv(c.GL_NUM_PROGRAM_BINARY_FORMATS, &num_bin_fmt);
-        }
+        if (comptime !is_macos) c.glGetIntegerv(c.GL_NUM_PROGRAM_BINARY_FORMATS, &num_bin_fmt);
         caps.has_program_binary = num_bin_fmt > 0;
 
-        // Probe compressed formats explicitly (handles desktop GL 4.3+ / ARB_ES3_compatibility).
+        probeCompressedFormats(&caps);
+        probeExtensions(&caps);
+        return caps;
+    }
+
+    fn probeCompressedFormats(caps: *GlCaps) void {
         var num_cfmt: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_COMPRESSED_TEXTURE_FORMATS, &num_cfmt);
-        if (num_cfmt > 0 and num_cfmt <= 65536) {
-            var stack_fmts: [128]c.GLint = undefined;
-            const count: usize = @intCast(num_cfmt);
-            const heap_fmts = if (count > stack_fmts.len) std.heap.c_allocator.alloc(c.GLint, count) catch null else null;
-            defer if (heap_fmts) |h| std.heap.c_allocator.free(h);
-            const fmts: ?[]c.GLint = heap_fmts orelse if (count <= stack_fmts.len) stack_fmts[0..count] else null;
-            if (fmts) |list| {
-                c.glGetIntegerv(c.GL_COMPRESSED_TEXTURE_FORMATS, list.ptr);
-                for (list) |fmt| {
-                    if (fmt == @as(c.GLint, @intCast(GL_COMPRESSED_R11_EAC))) caps.has_r11_eac = true;
-                    if (fmt == @as(c.GLint, @intCast(GL_COMPRESSED_RGB8_ETC2))) caps.has_etc2_rgb8 = true;
-                }
-            }
+        if (num_cfmt <= 0 or num_cfmt > 65536) return;
+        var stack_fmts: [128]c.GLint = undefined;
+        const count: usize = @intCast(num_cfmt);
+        const heap_fmts = if (count > stack_fmts.len) std.heap.c_allocator.alloc(c.GLint, count) catch null else null;
+        defer if (heap_fmts) |h| std.heap.c_allocator.free(h);
+        const list: []c.GLint = heap_fmts orelse if (count <= stack_fmts.len) stack_fmts[0..count] else return;
+        c.glGetIntegerv(c.GL_COMPRESSED_TEXTURE_FORMATS, list.ptr);
+        for (list) |fmt| {
+            if (fmt == @as(c.GLint, @intCast(GL_COMPRESSED_R11_EAC))) caps.has_r11_eac = true;
+            if (fmt == @as(c.GLint, @intCast(GL_COMPRESSED_RGB8_ETC2))) caps.has_etc2_rgb8 = true;
         }
+    }
 
-        // Probe extensions (GLES 3.x / Desktop GL 3.0+ glGetStringi).
+    fn probeExtensions(caps: *GlCaps) void {
         var num_ext: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_EXTENSIONS, &num_ext);
         if (num_ext > 0 and num_ext <= 65536) {
             for (0..@intCast(num_ext)) |i| {
-                const ext_ptr = c.glGetStringi(c.GL_EXTENSIONS, @intCast(i));
-                if (ext_ptr == null) continue;
+                const ext_ptr = c.glGetStringi(c.GL_EXTENSIONS, @intCast(i)) orelse continue;
                 const ext = std.mem.span(@as([*:0]const u8, @ptrCast(ext_ptr)));
                 inline for (.{ "GL_EXT_color_buffer_float", "GL_EXT_color_buffer_half_float", "GL_ARB_color_buffer_float" }) |name| {
                     if (std.mem.eql(u8, ext, name)) caps.ext_color_buffer_float = true;
@@ -694,7 +694,6 @@ pub const GlCaps = struct {
             c.glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
             caps.max_anisotropy = if (std.math.isFinite(max_aniso)) @max(1.0, max_aniso) else 1.0;
         }
-        return caps;
     }
 };
 

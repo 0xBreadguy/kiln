@@ -110,6 +110,52 @@ fn literalCost(literals: usize) usize {
     return 1 + literals + (literals + 240) / 255;
 }
 
+const DenseMatch = struct { len: usize, offset: u16 };
+
+inline fn findBestDenseMatch(input: []const u8, i: usize, heads: []u32, chain: []u32) DenseMatch {
+    const word = std.mem.readInt(u32, input[i..][0..4], .little);
+    const hash = (word *% 2654435761) >> 16;
+    var candidate: usize = heads[hash];
+    chain[i & 0xffff] = heads[hash];
+    heads[hash] = @intCast(i);
+    const limit = input.len - i - 5;
+    var len: usize = 3;
+    var offset: u16 = 0;
+    var probes: usize = 0;
+    while (candidate < i and i - candidate <= 65535 and probes < 192) : (probes += 1) {
+        if (input[candidate + len] == input[i + len] and
+            std.mem.readInt(u32, input[candidate..][0..4], .little) == word)
+        {
+            const n = matchLength(input.ptr + candidate, input.ptr + i, limit);
+            if (n > len) {
+                len = n;
+                offset = @intCast(i - candidate);
+                if (len == limit or len >= 512) break;
+            }
+        }
+        candidate = chain[candidate & 0xffff];
+    }
+    return .{ .len = len, .offset = offset };
+}
+
+fn emitDensePath(allocator: std.mem.Allocator, input: []const u8, nodes: []const ParseNode, final_anchor: usize) !std.ArrayList(u8) {
+    var path: std.ArrayList(usize) = .empty;
+    defer path.deinit(allocator);
+    var end = final_anchor;
+    while (end != 0) {
+        try path.append(allocator, end);
+        end = nodes[end].anchor;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    while (path.pop()) |match_end| {
+        const node = nodes[match_end];
+        try sequence(&out, allocator, input[node.anchor..node.match_start], node.offset, match_end - node.match_start - 4);
+    }
+    try sequence(&out, allocator, input[final_anchor..], 0, 0);
+    return out;
+}
+
 pub fn compressDense(allocator: std.mem.Allocator, input: []const u8) !std.ArrayList(u8) {
     if (input.len > MAX_INPUT_LEN) return error.InputTooLarge;
     if (input.len < 12) return compress(allocator, input);
@@ -134,29 +180,8 @@ pub fn compressDense(allocator: std.mem.Allocator, input: []const u8) !std.Array
                 older_anchor = a;
             }
         }
-        const word = std.mem.readInt(u32, input[i..][0..4], .little);
-        const hash = (word *% 2654435761) >> 16;
-        var candidate: usize = heads[hash];
-        chain[i & 0xffff] = heads[hash];
-        heads[hash] = @intCast(i);
-        const limit = input.len - i - 5;
-        var len: usize = 3;
-        var offset: u16 = 0;
-        var probes: usize = 0;
-        while (candidate < i and i - candidate <= 65535 and probes < 192) : (probes += 1) {
-            if (input[candidate + len] == input[i + len] and
-                std.mem.readInt(u32, input[candidate..][0..4], .little) == word)
-            {
-                const n = matchLength(input.ptr + candidate, input.ptr + i, limit);
-                if (n > len) {
-                    len = n;
-                    offset = @intCast(i - candidate);
-                    if (len == limit or len >= 512) break;
-                }
-            }
-            candidate = chain[candidate & 0xffff];
-        }
-        if (offset == 0) continue;
+        const m = findBestDenseMatch(input, i, heads, chain);
+        if (m.offset == 0) continue;
         var anchor = older_anchor;
         var cost: u64 = @as(u64, nodes[anchor].cost) + @as(u64, literalCost(i - anchor));
         for (i - @min(14, i)..i + 1) |recent| {
@@ -168,33 +193,18 @@ pub fn compressDense(allocator: std.mem.Allocator, input: []const u8) !std.Array
             }
         }
         var n: usize = 4;
-        while (n <= len) : (n += 1) {
+        while (n <= m.len) : (n += 1) {
             const match_cost: u64 = cost + 2 + @as(u64, (n + 236) / 255);
             const end = i + n;
             if (match_cost < @as(u64, nodes[end].cost)) {
-                nodes[end] = .{ .cost = @intCast(match_cost), .anchor = @intCast(anchor), .match_start = @intCast(i), .offset = offset };
+                nodes[end] = .{ .cost = @intCast(match_cost), .anchor = @intCast(anchor), .match_start = @intCast(i), .offset = m.offset };
                 if (match_cost + @as(u64, literalCost(input.len - end)) < @as(u64, nodes[final_anchor].cost) + @as(u64, literalCost(input.len - final_anchor)))
                     final_anchor = end;
             }
-            if (n == 64 and len > 64) n = len - 1;
+            if (n == 64 and m.len > 64) n = m.len - 1;
         }
     }
-
-    var path: std.ArrayList(usize) = .empty;
-    defer path.deinit(allocator);
-    var end = final_anchor;
-    while (end != 0) {
-        try path.append(allocator, end);
-        end = nodes[end].anchor;
-    }
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    while (path.pop()) |match_end| {
-        const node = nodes[match_end];
-        try sequence(&out, allocator, input[node.anchor..node.match_start], node.offset, match_end - node.match_start - 4);
-    }
-    try sequence(&out, allocator, input[final_anchor..], 0, 0);
-    return out;
+    return emitDensePath(allocator, input, nodes, final_anchor);
 }
 
 fn readLength(input: []const u8, pos: *usize, base: usize) !usize {

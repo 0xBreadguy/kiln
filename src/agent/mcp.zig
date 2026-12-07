@@ -158,6 +158,113 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     },
 };
 
+const RpcErr = struct { code: i32, msg: []const u8 };
+
+const ParsedRpc = struct {
+    id_raw: ?[]const u8 = null,
+    method: []u8,
+    params_raw: ?[]const u8 = null,
+
+    fn deinit(self: ParsedRpc, a: std.mem.Allocator) void {
+        a.free(self.method);
+    }
+};
+
+const RpcParseOutcome = union(enum) {
+    ok: ParsedRpc,
+    err: struct { id: ?[]const u8 = null, code: i32, msg: []const u8 },
+};
+
+const ParsedCall = struct {
+    name: []u8,
+    args_raw: []const u8,
+
+    fn deinit(self: ParsedCall, a: std.mem.Allocator) void {
+        a.free(self.name);
+    }
+};
+
+const CallParseOutcome = union(enum) {
+    ok: ParsedCall,
+    err: RpcErr,
+};
+
+const McpMethod = enum {
+    initialize,
+    ping,
+    @"tools/list",
+    @"tools/call",
+};
+
+fn parseRpcRequest(allocator: std.mem.Allocator, line: []const u8) error{OutOfMemory}!RpcParseOutcome {
+    var cur = cursor_mod.Cursor{ .a = allocator, .rest = line };
+    cur.space();
+    const is_obj = cur.begin('{') catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+    if (!is_obj) {
+        cur.finish() catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+        return .{ .err = .{ .code = -32600, .msg = "Invalid Request" } };
+    }
+
+    const RpcField = enum { id, method, params };
+    var obj = cursor_mod.Object{};
+    defer obj.deinit(allocator);
+
+    var id_raw: ?[]const u8 = null;
+    var invalid_id = false;
+    var method_owned: ?[]u8 = null;
+    defer if (method_owned) |m| allocator.free(m);
+    var params_raw: ?[]const u8 = null;
+
+    while (cur.field(RpcField, &obj) catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error")) |f| switch (f) {
+        .id => {
+            const raw = captureRawValue(&cur) catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+            if (isValidJsonRpcId(raw)) id_raw = raw else invalid_id = true;
+        },
+        .method => {
+            method_owned = cur.string() catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+        },
+        .params => {
+            params_raw = captureRawValue(&cur) catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+        },
+    };
+    cur.finish() catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
+
+    if (invalid_id) return .{ .err = .{ .code = -32600, .msg = "Invalid Request" } };
+    const method = method_owned orelse return .{ .err = .{ .id = id_raw, .code = -32600, .msg = "Missing method" } };
+    if (method.len == 0) return .{ .err = .{ .id = id_raw, .code = -32600, .msg = "Missing method" } };
+    method_owned = null;
+    return .{ .ok = .{ .id_raw = id_raw, .method = method, .params_raw = params_raw } };
+}
+
+fn parseToolCallParams(allocator: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!CallParseOutcome {
+    var cur = cursor_mod.Cursor{ .a = allocator, .rest = raw };
+    cur.space();
+    const is_obj = cur.begin('{') catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Params must be an object");
+    if (!is_obj) return .{ .err = .{ .code = -32602, .msg = "Params must be an object" } };
+
+    const CallField = enum { name, arguments };
+    var obj = cursor_mod.Object{};
+    defer obj.deinit(allocator);
+
+    var name_owned: ?[]u8 = null;
+    defer if (name_owned) |n| allocator.free(n);
+    var args_raw: []const u8 = "{}";
+
+    while (cur.field(CallField, &obj) catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Invalid params")) |f| switch (f) {
+        .name => name_owned = cur.string() catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Tool name must be string"),
+        .arguments => args_raw = captureRawValue(&cur) catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Invalid arguments"),
+    };
+    const name = name_owned orelse return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
+    if (name.len == 0) return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
+    name_owned = null;
+    return .{ .ok = .{ .name = name, .args_raw = args_raw } };
+}
+
+fn mapCursorErr(comptime Outcome: type, err: anyerror, code: i32, msg: []const u8) error{OutOfMemory}!Outcome {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return .{ .err = .{ .code = code, .msg = msg } };
+}
+
 pub const McpServer = struct {
     allocator: std.mem.Allocator,
     cfg: ServerConfig,
@@ -180,256 +287,96 @@ pub const McpServer = struct {
     /// Notifications (requests without `id`) produce zero output per JSON-RPC 2.0.
     pub fn processLine(self: *McpServer, line: []const u8, writer: *std.Io.Writer) !void {
         const max_line_bytes = try self.validateConfig();
-        if (line.len > max_line_bytes) {
-            try writeJsonRpcError(writer, null, -32700, "Line too long");
-            return;
-        }
-        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
-        cur.space();
-        if (!(cur.begin('{') catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        })) {
-            cur.finish() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    try writeJsonRpcError(writer, null, -32700, "Parse error");
-                    return;
-                },
-            };
-            try writeJsonRpcError(writer, null, -32600, "Invalid Request");
-            return;
-        }
+        if (line.len > max_line_bytes) return writeJsonRpcError(writer, null, -32700, "Line too long");
 
-        const RpcField = enum { id, method, params };
-        var obj = cursor_mod.Object{};
-        defer obj.deinit(self.allocator);
-
-        var has_id = false;
-        var invalid_id = false;
-        var id_raw: []const u8 = "null";
-        var method_owned: ?[]u8 = null;
-        defer if (method_owned) |m| self.allocator.free(m);
-        var params_raw: ?[]const u8 = null;
-
-        while (cur.field(RpcField, &obj) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        }) |f| switch (f) {
-            .id => {
-                const raw = captureRawValue(&cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-                if (isValidJsonRpcId(raw)) {
-                    has_id = true;
-                    id_raw = raw;
-                } else {
-                    invalid_id = true;
-                }
-            },
-            .method => {
-                method_owned = cur.string() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-            },
-            .params => {
-                params_raw = captureRawValue(&cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, null, -32700, "Parse error");
-                        return;
-                    },
-                };
-            },
+        const req = switch (try parseRpcRequest(self.allocator, line)) {
+            .ok => |r| r,
+            .err => |e| return writeJsonRpcError(writer, e.id, e.code, e.msg),
         };
+        defer req.deinit(self.allocator);
 
-        cur.finish() catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, null, -32700, "Parse error");
-                return;
-            },
-        };
-
-        if (invalid_id) {
-            try writeJsonRpcError(writer, null, -32600, "Invalid Request");
-            return;
-        }
-
-        const method = method_owned orelse "";
-        if (method.len == 0) {
-            try writeJsonRpcError(writer, if (has_id) id_raw else null, -32600, "Missing method");
-            return;
-        }
         // JSON-RPC 2.0 notifications omit `id` and must not elicit a response.
-        if (!has_id) return;
+        const id_raw = req.id_raw orelse return;
+        const method = std.meta.stringToEnum(McpMethod, req.method) orelse {
+            return writeJsonRpcError(writer, id_raw, -32601, "Method not found");
+        };
+        switch (method) {
+            .initialize => try self.writeInitialize(id_raw, writer),
+            .ping => try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{id_raw}),
+            .@"tools/list" => try self.writeToolsList(id_raw, writer),
+            .@"tools/call" => try self.handleToolCall(id_raw, req.params_raw, writer),
+        }
+    }
 
-        if (std.mem.eql(u8, method, "initialize")) {
-            try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":", .{ id_raw, PROTOCOL_VERSION });
-            try writeJsonStringUtf8Safe(writer, self.cfg.server_name);
-            try writer.writeAll(",\"version\":");
-            try writeJsonStringUtf8Safe(writer, self.cfg.server_version);
-            try writer.writeByte('}');
-            if (self.cfg.instructions) |instructions| {
-                try writer.writeAll(",\"instructions\":");
-                try writeJsonStringUtf8Safe(writer, instructions);
-            }
-            try writer.writeAll("}}\n");
-            return;
+    fn writeInitialize(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
+        try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":", .{ id_raw, PROTOCOL_VERSION });
+        try writeJsonStringUtf8Safe(writer, self.cfg.server_name);
+        try writer.writeAll(",\"version\":");
+        try writeJsonStringUtf8Safe(writer, self.cfg.server_version);
+        try writer.writeByte('}');
+        if (self.cfg.instructions) |instructions| {
+            try writer.writeAll(",\"instructions\":");
+            try writeJsonStringUtf8Safe(writer, instructions);
         }
-        if (std.mem.eql(u8, method, "ping")) {
-            try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{id_raw});
-            return;
-        }
-        if (std.mem.eql(u8, method, "tools/list")) {
-            try self.writeToolsList(id_raw, writer);
-            return;
-        }
-        if (std.mem.eql(u8, method, "tools/call")) {
-            try self.handleToolCall(id_raw, params_raw, writer);
-            return;
-        }
-        try writeJsonRpcError(writer, id_raw, -32601, "Method not found");
+        try writer.writeAll("}}\n");
     }
 
     fn writeToolsList(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[", .{id_raw});
         var first = true;
-        for (BUILTIN_TOOLS) |t| {
-            if (!first) try writer.writeByte(',');
-            first = false;
-            try writer.writeAll("{\"name\":");
-            try std.json.Stringify.encodeJsonString(t.name, .{}, writer);
-            try writer.writeAll(",\"description\":");
-            try std.json.Stringify.encodeJsonString(t.description, .{}, writer);
-            try writer.print(",\"inputSchema\":{s}}}", .{t.schema});
-        }
-        for (self.cfg.custom_tools) |t| {
-            if (!first) try writer.writeByte(',');
-            first = false;
-            try writer.writeAll("{\"name\":");
-            try writeJsonStringUtf8Safe(writer, t.name);
-            try writer.writeAll(",\"description\":");
-            try writeJsonStringUtf8Safe(writer, t.description);
-            try writer.print(",\"inputSchema\":{s}}}", .{t.input_schema});
-        }
+        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema);
+        for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema);
         try writer.writeAll("]}}\n");
     }
 
     fn handleToolCall(self: *McpServer, id_raw: []const u8, params_raw: ?[]const u8, writer: *std.Io.Writer) !void {
-        const raw = params_raw orelse {
-            try writeJsonRpcError(writer, id_raw, -32602, "Missing params");
-            return;
+        const raw = params_raw orelse return writeJsonRpcError(writer, id_raw, -32602, "Missing params");
+        const call = switch (try parseToolCallParams(self.allocator, raw)) {
+            .ok => |c| c,
+            .err => |e| return writeJsonRpcError(writer, id_raw, e.code, e.msg),
         };
-        var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = raw };
-        cur.space();
-        if (!(cur.begin('{') catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
-                return;
-            },
-        })) {
-            try writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
-            return;
+        defer call.deinit(self.allocator);
+
+        if (findBuiltinTool(call.name)) |bt| {
+            const ndjson_cmd = try buildKilnOpCommand(self.allocator, bt.op, call.args_raw);
+            defer self.allocator.free(ndjson_cmd);
+            const resp = self.dispatchKilnCommand(ndjson_cmd) catch |err| {
+                return writeToolResult(writer, id_raw, @errorName(err), true);
+            };
+            defer self.allocator.free(resp);
+            return self.writeTrimmedToolResult(writer, id_raw, resp);
         }
+        if (self.findCustomTool(call.name)) |ct| return self.runCustomTool(ct, call.args_raw, id_raw, writer);
+        return writeJsonRpcError(writer, id_raw, -32602, "Unknown tool");
+    }
 
-        const CallField = enum { name, arguments };
-        var obj = cursor_mod.Object{};
-        defer obj.deinit(self.allocator);
-
-        var tool_name_owned: ?[]u8 = null;
-        defer if (tool_name_owned) |n| self.allocator.free(n);
-        var args_raw: []const u8 = "{}";
-
-        while (cur.field(CallField, &obj) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                try writeJsonRpcError(writer, id_raw, -32602, "Invalid params");
-                return;
-            },
-        }) |f| switch (f) {
-            .name => {
-                tool_name_owned = cur.string() catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, id_raw, -32602, "Tool name must be string");
-                        return;
-                    },
-                };
-            },
-            .arguments => {
-                args_raw = captureRawValue(&cur) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        try writeJsonRpcError(writer, id_raw, -32602, "Invalid arguments");
-                        return;
-                    },
-                };
-            },
+    fn runCustomTool(self: *McpServer, ct: CustomTool, args_raw: []const u8, id_raw: []const u8, writer: *std.Io.Writer) !void {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer out.deinit();
+        ct.handler(ct.ctx, self.allocator, args_raw, &out.writer) catch |err| {
+            const text = switch (err) {
+                error.OutOfMemory, error.WriteFailed => @errorName(err),
+                else => blk: {
+                    const written = std.mem.trimEnd(u8, out.written(), "\r\n");
+                    break :blk if (try isCompleteJsonObject(self.allocator, written)) written else @errorName(err);
+                },
+            };
+            return writeToolResult(writer, id_raw, text, true);
         };
-        const tool_name = tool_name_owned orelse "";
-        if (tool_name.len == 0) {
-            try writeJsonRpcError(writer, id_raw, -32602, "Missing tool name");
-            return;
-        }
+        return self.writeTrimmedToolResult(writer, id_raw, out.written());
+    }
 
-        // 1. Check built-in Kiln tools
-        for (BUILTIN_TOOLS) |bt| {
-            if (std.mem.eql(u8, tool_name, bt.name)) {
-                const ndjson_cmd = try buildKilnOpCommand(self.allocator, bt.op, args_raw);
-                defer self.allocator.free(ndjson_cmd);
+    fn writeTrimmedToolResult(self: *const McpServer, writer: *std.Io.Writer, id_raw: []const u8, raw: []const u8) !void {
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+        const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
+        try writeToolResult(writer, id_raw, trimmed, is_err);
+    }
 
-                const resp_text = self.dispatchKilnCommand(ndjson_cmd) catch |err| {
-                    try writeToolResult(writer, id_raw, @errorName(err), true);
-                    return;
-                };
-                defer self.allocator.free(resp_text);
-                const trimmed = std.mem.trimEnd(u8, resp_text, "\r\n");
-                const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
-                try writeToolResult(writer, id_raw, trimmed, is_err);
-                return;
-            }
-        }
-
-        // 2. Check consumer-registered custom tools
+    fn findCustomTool(self: *const McpServer, name: []const u8) ?CustomTool {
         for (self.cfg.custom_tools) |ct| {
-            if (std.mem.eql(u8, tool_name, ct.name)) {
-                var out: std.Io.Writer.Allocating = .init(self.allocator);
-                defer out.deinit();
-                ct.handler(ct.ctx, self.allocator, args_raw, &out.writer) catch |err| {
-                    const text = switch (err) {
-                        error.OutOfMemory, error.WriteFailed => @errorName(err),
-                        else => blk: {
-                            const written = std.mem.trimEnd(u8, out.written(), "\r\n");
-                            break :blk if (try isCompleteJsonObject(self.allocator, written)) written else @errorName(err);
-                        },
-                    };
-                    try writeToolResult(writer, id_raw, text, true);
-                    return;
-                };
-                const trimmed = std.mem.trimEnd(u8, out.written(), "\r\n");
-                const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
-                try writeToolResult(writer, id_raw, trimmed, is_err);
-                return;
-            }
+            if (std.mem.eql(u8, name, ct.name)) return ct;
         }
-
-        try writeJsonRpcError(writer, id_raw, -32602, "Unknown tool");
+        return null;
     }
 
     fn dispatchKilnCommand(self: *McpServer, ndjson_cmd: []const u8) ![]u8 {
@@ -503,14 +450,28 @@ pub const McpServer = struct {
     }
 };
 
+fn findBuiltinTool(name: []const u8) ?BuiltinTool {
+    for (BUILTIN_TOOLS) |bt| {
+        if (std.mem.eql(u8, name, bt.name)) return bt;
+    }
+    return null;
+}
+
+fn writeToolEntry(writer: *std.Io.Writer, first: *bool, name: []const u8, description: []const u8, schema: []const u8) !void {
+    if (!first.*) try writer.writeByte(',');
+    first.* = false;
+    try writer.writeAll("{\"name\":");
+    try writeJsonStringUtf8Safe(writer, name);
+    try writer.writeAll(",\"description\":");
+    try writeJsonStringUtf8Safe(writer, description);
+    try writer.print(",\"inputSchema\":{s}}}", .{schema});
+}
+
 fn buildKilnOpCommand(allocator: std.mem.Allocator, op: []const u8, args_raw: []const u8) ![]u8 {
     const trimmed = std.mem.trim(u8, args_raw, " \t\r\n");
     if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
         const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-        if (inner.len == 0) {
-            return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
-        }
-        return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ op, inner });
+        if (inner.len > 0) return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ op, inner });
     }
     return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
 }
@@ -540,24 +501,16 @@ fn jsonPayloadHasOkFalse(allocator: std.mem.Allocator, text: []const u8) error{O
     var cur = cursor_mod.Cursor{ .a = allocator, .rest = text };
     cur.space();
     if (cur.rest.len == 0 or cur.rest[0] != '{') return false;
-    if (!(cur.begin('{') catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    })) return false;
+    const opened = cur.begin('{') catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    if (!opened) return false;
 
     const OkField = enum { ok };
     var obj = cursor_mod.Object{};
     defer obj.deinit(allocator);
 
-    while (cur.field(OkField, &obj) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    }) |f| switch (f) {
+    while (cur.field(OkField, &obj) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false) |f| switch (f) {
         .ok => {
-            const val = cur.boolean() catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
-            };
+            const val = cur.boolean() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
             return val == false;
         },
     };
@@ -569,14 +522,8 @@ fn isCompleteJsonObject(allocator: std.mem.Allocator, text: []const u8) error{Ou
     var cur = cursor_mod.Cursor{ .a = allocator, .rest = text };
     cur.space();
     if (cur.rest.len == 0 or cur.rest[0] != '{') return false;
-    cur.skip() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    cur.finish() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+    cur.skip() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    cur.finish() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
     return true;
 }
 
@@ -584,26 +531,13 @@ fn isCompleteJsonObject(allocator: std.mem.Allocator, text: []const u8) error{Ou
 /// Uses `std.json.Stringify.encodeJsonString` directly on valid UTF-8 and replaces
 /// any ill-formed byte sequences with U+FFFD so strict JSON parsers never reject output.
 fn writeJsonStringUtf8Safe(writer: *std.Io.Writer, s: []const u8) !void {
-    if (std.unicode.utf8ValidateSlice(s)) {
-        try std.json.Stringify.encodeJsonString(s, .{}, writer);
-        return;
-    }
+    if (std.unicode.utf8ValidateSlice(s)) return std.json.Stringify.encodeJsonString(s, .{}, writer);
     try writer.writeByte('"');
     var i: usize = 0;
     while (i < s.len) {
         const b = s[i];
         if (b < 0x80) {
-            switch (b) {
-                '"' => try writer.writeAll("\\\""),
-                '\\' => try writer.writeAll("\\\\"),
-                '\x08' => try writer.writeAll("\\b"),
-                '\x0c' => try writer.writeAll("\\f"),
-                '\n' => try writer.writeAll("\\n"),
-                '\r' => try writer.writeAll("\\r"),
-                '\t' => try writer.writeAll("\\t"),
-                0x00...0x07, 0x0b, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{b}),
-                else => try writer.writeByte(b),
-            }
+            try writeEscapedAsciiByte(writer, b);
             i += 1;
         } else if (std.unicode.utf8ByteSequenceLength(b)) |seq_len| {
             if (i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
@@ -619,6 +553,20 @@ fn writeJsonStringUtf8Safe(writer: *std.Io.Writer, s: []const u8) !void {
         }
     }
     try writer.writeByte('"');
+}
+
+fn writeEscapedAsciiByte(writer: *std.Io.Writer, b: u8) !void {
+    switch (b) {
+        '"' => try writer.writeAll("\\\""),
+        '\\' => try writer.writeAll("\\\\"),
+        '\x08' => try writer.writeAll("\\b"),
+        '\x0c' => try writer.writeAll("\\f"),
+        '\n' => try writer.writeAll("\\n"),
+        '\r' => try writer.writeAll("\\r"),
+        '\t' => try writer.writeAll("\\t"),
+        0x00...0x07, 0x0b, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{b}),
+        else => try writer.writeByte(b),
+    }
 }
 
 fn writeToolResult(writer: *std.Io.Writer, id_raw: []const u8, text: []const u8, is_error: bool) !void {

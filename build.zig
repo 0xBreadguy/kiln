@@ -295,6 +295,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_controls_inspector_tests.step);
     test_step.dependOn(&sdl3_sema_obj.step);
 
+    const linter = b.addExecutable(.{
+        .name = "kiln-lint",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/lint.zig"),
+            .target = b.graph.host,
+            .optimize = .fast,
+        }),
+    });
+    const run_lint = b.addRunArtifact(linter);
+    run_lint.addPassthruArgs();
+    const lint_step = b.step("lint", "Run Kiln AST static analyzer on src/ (pass -- --stats to print summary)");
+    lint_step.dependOn(&run_lint.step);
+
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
     // -------------------------------------------------------------------------
