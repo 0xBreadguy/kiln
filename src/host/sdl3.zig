@@ -425,9 +425,9 @@ pub const DesktopWindow = struct {
         return try allocator.dupe(u8, slice);
     }
 
-    /// Writes `text` to the OS clipboard.
+    /// Writes UTF-8 `text` to the OS clipboard (truncated at the first embedded NUL byte by SDL).
     pub fn setClipboardText(_: *const DesktopWindow, allocator: std.mem.Allocator, text: []const u8) !bool {
-        const z = try allocator.dupeZ(u8, text);
+        const z = try allocator.dupeSentinel(u8, text, 0);
         defer allocator.free(z);
         return sdl.SDL_SetClipboardText(z.ptr);
     }
@@ -593,12 +593,29 @@ test "sdl3 event layout, key/button/mod mapping" {
     try std.testing.expectEqual(host.Key.browser_back, mapKey(sdl.SDLK_AC_BACK));
 }
 
-test "sdl3 declares audio gain and window minimum size bindings without forcing link refs" {
+test "sdl3 declares audio gain, clipboard, and window minimum size bindings without forcing link refs" {
     // Use `@hasDecl` for `extern "c"` symbols so ELF `.debug_info` in non-SDL test
     // binaries (`zig build test`) never emits undefined SDL3 symbol relocations.
+    // Full-body Zig Sema coverage of every `DesktopWindow` method runs via the
+    // compile-only `kiln-sdl3-sema-check` object step in `build.zig`.
     comptime {
         std.debug.assert(@hasDecl(sdl, "SDL_SetAudioStreamGain"));
         std.debug.assert(@hasDecl(sdl, "SDL_SetWindowMinimumSize"));
+        std.debug.assert(@hasDecl(sdl, "SDL_GetClipboardText"));
+        std.debug.assert(@hasDecl(sdl, "SDL_SetClipboardText"));
+        std.debug.assert(@hasDecl(DesktopWindow, "getClipboardText"));
+        std.debug.assert(@hasDecl(DesktopWindow, "setClipboardText"));
         std.debug.assert(@TypeOf(DesktopWindow.setMinimumSize) == fn (*DesktopWindow, i32, i32) bool);
+        const get_clip_fn = @typeInfo(@TypeOf(DesktopWindow.getClipboardText)).@"fn";
+        std.debug.assert(get_clip_fn.param_types.len == 2);
+        std.debug.assert(get_clip_fn.param_types[0].? == *const DesktopWindow);
+        std.debug.assert(get_clip_fn.param_types[1].? == std.mem.Allocator);
+        std.debug.assert(@typeInfo(get_clip_fn.return_type.?).error_union.payload == ?[]u8);
+        const set_clip_fn = @typeInfo(@TypeOf(DesktopWindow.setClipboardText)).@"fn";
+        std.debug.assert(set_clip_fn.param_types.len == 3);
+        std.debug.assert(set_clip_fn.param_types[0].? == *const DesktopWindow);
+        std.debug.assert(set_clip_fn.param_types[1].? == std.mem.Allocator);
+        std.debug.assert(set_clip_fn.param_types[2].? == []const u8);
+        std.debug.assert(@typeInfo(set_clip_fn.return_type.?).error_union.payload == bool);
     }
 }
