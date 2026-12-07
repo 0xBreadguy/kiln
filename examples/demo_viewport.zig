@@ -874,10 +874,83 @@ fn verifyHeadlessOverlayPointerRouting(allocator: std.mem.Allocator) !void {
     if (stk.bot.downs != 0) return error.DisabledViewportReceivedRawClick;
 }
 
+fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !void {
+    const BrightSecretApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const sec_id = clay_mod.id("gpu.secret");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = sec_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(64), .height = clay_mod.sizingFixed(64) } } });
+            sem.annotate(sec_id, .{ .id = "gpu.secret", .role = .input, .label = "Secret", .value = "topsecret", .privacy = .secret });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+    };
+
+    var app = BrightSecretApp{};
+    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
+        .width = 64,
+        .height = 64,
+        .dpr = 1.0,
+        .clear_color = .{ 1.0, 0.0, 0.0, 1.0 },
+        .output_dir = "zig-out",
+    }, null, .{
+        .ctx = &app,
+        .update = BrightSecretApp.update,
+        .layout = BrightSecretApp.layout,
+    });
+    defer driver.deinit();
+
+    // Force deterministic OOM inside SemanticTree using a zero-byte FixedBufferAllocator.
+    var zero_buf: [0]u8 = .{};
+    var oom_fba = std.heap.FixedBufferAllocator.init(&zero_buf);
+    driver.session.semantics.deinit();
+    driver.session.semantics = semantics_mod.SemanticTree.init(oom_fba.allocator());
+
+    driver.stepOne();
+    if (!driver.semantics().truncated) return error.ExpectedTruncatedSemantics;
+
+    // Direct capturePng must fail closed with error.SemanticTreeTruncated and write no file.
+    const leak_name = "verify_truncated_must_not_exist.png";
+    driver.output_dir_fd.deleteFile(io, leak_name) catch {};
+    if (driver.capturePng(leak_name)) |_| {
+        return error.TruncatedCaptureDidNotFailClosed;
+    } else |err| {
+        if (err != error.SemanticTreeTruncated) return error.UnexpectedTruncatedCaptureError;
+    }
+    if (driver.output_dir_fd.openFile(io, leak_name, .{})) |f| {
+        f.close(io);
+        return error.TruncatedCaptureWroteFile;
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+    }
+
+    // Direct probePixel must fail closed (hatched redaction, never bright red clear color 255,0,0,255).
+    const px = driver.probePixel(10, 10);
+    if (px[0] > 0x40 or px[3] != 0xff) return error.TruncatedProbeLeakedPixels;
+
+    // NDJSON snapshot with png / probe and export_frame must fail closed without writing a file.
+    var resp: std.Io.Writer.Allocating = .init(allocator);
+    defer resp.deinit();
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotPngNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"probe\":[[10,10]]}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotProbeNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":128,\"height\":128,\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedExportNotBlocked);
+    if (driver.egl.width != 64 or driver.egl.height != 64) return error.TruncatedExportDidNotRestoreSize;
+    if (driver.output_dir_fd.openFile(io, leak_name, .{})) |f| {
+        f.close(io);
+        return error.TruncatedNdjsonWroteFile;
+    } else |err| {
+        if (err != error.FileNotFound) return err;
+    }
+}
+
 fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     try gpu_checks_renderer.verifyRendererExtensions(allocator, DEMO_ATLAS);
     try verifyHeadlessMaxElements(allocator);
     try verifyHeadlessOverlayPointerRouting(allocator);
+    try verifyHeadlessTruncatedFailClosed(allocator, io);
     var app = DemoApp{};
     var caps: gl_mod.GlCaps = .{};
 

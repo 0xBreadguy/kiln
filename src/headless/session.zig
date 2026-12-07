@@ -251,6 +251,7 @@ fn nodePhysicalRect(n: semantics_mod.ResolvedNode, width: i32, height: i32, dpr:
 
 /// Applies deterministic readback-time privacy masking over `.secret` (hatched redaction)
 /// and `.hidden` (background fill) semantic rects in a top-row-first RGBA8 framebuffer copy.
+/// Fails closed by redacting the entire framebuffer when `sem.truncated` is true.
 /// Zero cost during interactive rendering.
 pub fn maskPrivatePixels(
     rgba_top_down: []u8,
@@ -260,10 +261,42 @@ pub fn maskPrivatePixels(
     sem: *const semantics_mod.SemanticTree,
     clear_color: [4]f32,
 ) void {
+    if (sem.truncated) {
+        if (width <= 0 or height <= 0) {
+            @memset(rgba_top_down, 0);
+            return;
+        }
+        const uw: usize = @intCast(width);
+        const uh: usize = @intCast(height);
+        const px_count = std.math.mul(usize, uw, uh) catch {
+            @memset(rgba_top_down, 0);
+            return;
+        };
+        const byte_count = std.math.mul(usize, px_count, 4) catch {
+            @memset(rgba_top_down, 0);
+            return;
+        };
+        if (rgba_top_down.len < byte_count) {
+            @memset(rgba_top_down, 0);
+            return;
+        }
+        for (0..uh) |py| {
+            const row_off = py * uw * 4;
+            for (0..uw) |px| {
+                const col = secretHatchPixel(px, py);
+                @memcpy(rgba_top_down[row_off + px * 4 ..][0..4], &col);
+            }
+        }
+        return;
+    }
+
     if (width <= 0 or height <= 0) return;
     const uw: usize = @intCast(width);
     const uh: usize = @intCast(height);
-    if (rgba_top_down.len < uw * uh * 4) return;
+    const px_count = std.math.mul(usize, uw, uh) catch return;
+    const byte_count = std.math.mul(usize, px_count, 4) catch return;
+    if (rgba_top_down.len < byte_count) return;
+
     const bg = colorToRgba8(clear_color);
 
     for (sem.nodes.items) |n| {
@@ -281,6 +314,8 @@ pub fn maskPrivatePixels(
 
 /// If physical top-left pixel `(x, y)` lies inside a visible `.secret` or `.hidden` node,
 /// returns the masked RGBA8 value without exposing underlying framebuffer pixels.
+/// Fails closed by returning the hatched redaction pixel for every in-bounds coordinate
+/// when `sem.truncated` is true.
 pub fn maskedPixelAt(
     x: i32,
     y: i32,
@@ -293,6 +328,7 @@ pub fn maskedPixelAt(
     if (x < 0 or y < 0 or x >= width or y >= height) return null;
     const ux: usize = @intCast(x);
     const uy: usize = @intCast(y);
+    if (sem.truncated) return secretHatchPixel(ux, uy);
     var i = sem.nodes.items.len;
     while (i > 0) {
         i -= 1;
@@ -370,8 +406,9 @@ pub const AgentSession = struct {
 
     pub fn settle(self: *AgentSession, backend: BackendHooks, max_frames: u64) u64 {
         var steps: u64 = 0;
-        while (steps < max_frames) : (steps += 1) {
+        while (steps < max_frames) {
             self.stepOne(backend);
+            steps += 1;
             if (self.settled) break;
         }
         return steps;
@@ -460,6 +497,7 @@ pub const AgentSession = struct {
             .{ self.clock.frame_index, self.clock.timeMs(), vp.width, vp.height, vp.dpr, self.settled, vp.draws, vp.vram_bytes },
         );
         if (self.semantics.publicFocusId()) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
         if (png_path) |p| {
             try writer.writeAll(",\"png\":");
             try std.json.Stringify.encodeJsonString(p, .{}, writer);
@@ -499,6 +537,7 @@ pub const AgentSession = struct {
     }
 
     fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+        if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
         const Builtin = enum { click, drag, wheel, key, text, focus, adjust };
         const maybe_builtin = std.meta.stringToEnum(Builtin, step.action);
 
@@ -744,7 +783,12 @@ pub const AgentSession = struct {
         }
         const had_pressed = self.pressed_buttons.count() > 0;
         const was_first_press = (kind == .pointer_down) and (!had_pressed or self.pointer_capture == .none);
-        const raw_allow = if (backend.viewport_input_gated) true else self.semantics.canRouteToViewport(x, y);
+        const raw_allow = if (self.semantics.truncated)
+            false
+        else if (backend.viewport_input_gated)
+            true
+        else
+            self.semantics.canRouteToViewport(x, y);
 
         var owned_by_viewport = false;
         const try_viewport: bool = switch (kind) {
@@ -943,6 +987,9 @@ pub const AgentSession = struct {
         switch (std.meta.stringToEnum(enum { snapshot, seek, resize, export_frame, act }, req.op) orelse return writeErr(writer, "unknown_op")) {
             .snapshot => {
                 if (self.clock.frame_index == 0) self.stepOne(backend);
+                if (self.semantics.truncated and (req.png_path != null or req.probes.items.len > 0)) {
+                    return writeErr(writer, "semantic_tree_truncated");
+                }
                 if (req.png_path) |p| {
                     const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
                     try cap(backend.ctx, p, &self.semantics);
@@ -961,7 +1008,9 @@ pub const AgentSession = struct {
                     steps_taken = n;
                 }
                 if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
-                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}}}\n", .{ self.clock.frame_index, self.clock.timeMs(), self.settled, steps_taken });
+                try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.clock.timeMs(), self.settled, steps_taken });
+                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+                try writer.writeAll("}\n");
             },
             .resize => {
                 const nw = req.width orelse return writeErr(writer, "missing_dimensions");
@@ -969,7 +1018,9 @@ pub const AgentSession = struct {
                 try backend.resize(backend.ctx, nw, nh, req.dpr);
                 self.stepOne(backend);
                 const vp = backend.viewport_info(backend.ctx);
-                try writer.print("{{\"ok\":true,\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}}}}\n", .{ vp.width, vp.height, vp.dpr });
+                try writer.print("{{\"ok\":true,\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}}", .{ vp.width, vp.height, vp.dpr });
+                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+                try writer.writeAll("}\n");
             },
             .export_frame => {
                 const p = req.png_path orelse return writeErr(writer, "missing_png_path");
@@ -987,6 +1038,11 @@ pub const AgentSession = struct {
                 if (req.time_ms) |ms| self.clock.seekTimeMs(ms);
                 self.stepOne(backend);
                 const exported_frame = self.clock.frame_index;
+                if (self.semantics.truncated) {
+                    restored = true;
+                    try self.restoreExportState(backend, prev_vp, prev_frame, req.time_ms != null);
+                    return writeErr(writer, "semantic_tree_truncated");
+                }
                 try cap(backend.ctx, p, &self.semantics);
                 const end_ns = tmp_name.monotonicNs();
                 const render_ms = loop_mod.FrameTelemetry.nsToMs(end_ns -| start_ns);
@@ -1029,7 +1085,9 @@ pub const AgentSession = struct {
                     try writer.writeAll("{\"ok\":false,\"error\":");
                     try std.json.Stringify.encodeJsonString(ec, .{}, writer);
                     if (failed_step_idx) |idx| try writer.print(",\"failed_step\":{d}", .{idx});
-                    try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{},\"changes\":", .{ steps_executed, self.clock.frame_index, self.settled });
+                    try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{ steps_executed, self.clock.frame_index, self.settled });
+                    if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+                    try writer.writeAll(",\"changes\":");
                     try diff.writeChangesJson(&self.semantics, writer);
                     if (req.include_snapshot) {
                         try writer.writeAll(",\"snapshot\":");
@@ -1040,7 +1098,9 @@ pub const AgentSession = struct {
                     try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
                     if (last_hit) |hp| try writer.print(",\"hit_pos\":[{d:.1},{d:.1}]", .{ hp[0], hp[1] });
                     if (req.has_batch) try writer.print(",\"steps_executed\":{d}", .{steps_executed});
-                    try writer.print(",\"settled\":{},\"changes\":", .{self.settled});
+                    try writer.print(",\"settled\":{}", .{self.settled});
+                    if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+                    try writer.writeAll(",\"changes\":");
                     try diff.writeChangesJson(&self.semantics, writer);
                     if (req.include_snapshot) {
                         try writer.writeAll(",\"snapshot\":");
@@ -1086,6 +1146,330 @@ test "maskPrivatePixels and maskedPixelAt redact secret and hide hidden regions"
     const hid_off = (1 * 16 + 9) * 4;
     try std.testing.expectEqual([4]u8{ 10, 20, 30, 255 }, fb[hid_off..][0..4].*);
     try std.testing.expectEqual([4]u8{ 10, 20, 30, 255 }, maskedPixelAt(9, 1, 16, 16, 1.0, &tree, clear).?);
+}
+
+test "maskPrivatePixels and maskedPixelAt fail closed when SemanticTree is truncated" {
+    var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var tree = semantics_mod.SemanticTree.init(fa.allocator());
+    defer tree.deinit();
+
+    var w = semantics_mod.SemanticWriter{
+        .tree = &tree,
+        .clip_bounds = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+    };
+    w.emit(.{ .id = "sec", .role = .input, .value = "1234", .privacy = .secret }, .{ .x = 4, .y = 0, .w = 4, .h = 4 });
+    try std.testing.expect(tree.truncated);
+    try std.testing.expectEqual(@as(usize, 0), tree.nodes.items.len);
+
+    var fb: [16 * 16 * 4]u8 = @splat(0xEE);
+    const clear = [4]f32{ 10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 1.0 };
+    maskPrivatePixels(&fb, 16, 16, 1.0, &tree, clear);
+
+    for (0..16) |py| {
+        for (0..16) |px| {
+            const off = (py * 16 + px) * 4;
+            try std.testing.expectEqual(secretHatchPixel(px, py), fb[off..][0..4].*);
+            try std.testing.expectEqual(
+                secretHatchPixel(px, py),
+                maskedPixelAt(@intCast(px), @intCast(py), 16, 16, 1.0, &tree, clear).?,
+            );
+        }
+    }
+    try std.testing.expect(maskedPixelAt(-1, 0, 16, 16, 1.0, &tree, clear) == null);
+    try std.testing.expect(maskedPixelAt(16, 0, 16, 16, 1.0, &tree, clear) == null);
+    try std.testing.expect(maskedPixelAt(0, -1, 16, 16, 1.0, &tree, clear) == null);
+    try std.testing.expect(maskedPixelAt(0, 16, 16, 16, 1.0, &tree, clear) == null);
+
+    // Even if a caller passes a short or mismatched buffer when truncated, fail closed by zeroing it.
+    var short_fb: [12]u8 = @splat(0xEE);
+    maskPrivatePixels(&short_fb, 16, 16, 1.0, &tree, clear);
+    try std.testing.expectEqual([12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, short_fb);
+}
+
+test "AgentSession.settle reports exact steps taken matching VirtualClock across boundary cases" {
+    const SettleApp = struct {
+        moving_frames: u64 = 0,
+        update_calls: u64 = 0,
+
+        fn update(raw: *anyopaque, _: f32, _: f64, _: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.update_calls += 1;
+            if (self.moving_frames > 0) {
+                self.moving_frames -= 1;
+                return true;
+            }
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, _: *semantics_mod.SemanticTree) void {
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.closeElement();
+        }
+    };
+    const NullBackend = struct {
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 320, .height = 240, .dpr = 1.0 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        fn hooks(b: *@This()) BackendHooks {
+            return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
+        }
+    };
+    const measure = struct {
+        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = 16, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var app = SettleApp{};
+    var backend = NullBackend{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = SettleApp.update,
+        .layout = SettleApp.layout,
+    });
+    defer sess.deinit();
+
+    // 1. max_frames == 0 -> 0 steps taken, clock does not advance.
+    try std.testing.expectEqual(@as(u64, 0), sess.settle(backend.hooks(), 0));
+    try std.testing.expectEqual(@as(u64, 0), sess.clock.frame_index);
+    try std.testing.expectEqual(@as(u64, 0), app.update_calls);
+
+    // 2. Settles on the very first step -> returns 1 and advances clock by 1.
+    app.moving_frames = 0;
+    try std.testing.expectEqual(@as(u64, 1), sess.settle(backend.hooks(), 10));
+    try std.testing.expect(sess.settled);
+    try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
+    try std.testing.expectEqual(@as(u64, 1), app.update_calls);
+
+    // 3. Settles on step k < max_frames (3 moving + 1 settling = 4 steps).
+    app.moving_frames = 3;
+    const before_k = sess.clock.frame_index;
+    try std.testing.expectEqual(@as(u64, 4), sess.settle(backend.hooks(), 10));
+    try std.testing.expect(sess.settled);
+    try std.testing.expectEqual(before_k + 4, sess.clock.frame_index);
+
+    // 4. Settles on exact max_frames boundary (2 moving + 1 settling = 3 steps == max_frames).
+    app.moving_frames = 2;
+    const before_exact = sess.clock.frame_index;
+    try std.testing.expectEqual(@as(u64, 3), sess.settle(backend.hooks(), 3));
+    try std.testing.expect(sess.settled);
+    try std.testing.expectEqual(before_exact + 3, sess.clock.frame_index);
+
+    // 5. Never settles within max_frames -> returns max_frames, settled == false.
+    app.moving_frames = 100;
+    const before_cap = sess.clock.frame_index;
+    try std.testing.expectEqual(@as(u64, 5), sess.settle(backend.hooks(), 5));
+    try std.testing.expect(!sess.settled);
+    try std.testing.expectEqual(before_cap + 5, sess.clock.frame_index);
+
+    // 6. NDJSON `seek` with `settle: true`: both max_frames=0 and 1-step settle match VirtualClock.
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    app.moving_frames = 0;
+    const before_ndjson_zero = sess.clock.frame_index;
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"seek\",\"settle\":true,\"max_frames\":0}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"steps_taken\":0") != null);
+    try std.testing.expectEqual(before_ndjson_zero, sess.clock.frame_index);
+
+    out.clearRetainingCapacity();
+    const before_ndjson_one = sess.clock.frame_index;
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"seek\",\"settle\":true,\"max_frames\":10}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"settled\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"steps_taken\":1") != null);
+    try std.testing.expectEqual(before_ndjson_one + 1, sess.clock.frame_index);
+}
+
+test "AgentSession fails closed on snapshot png/probe and export_frame when SemanticTree is truncated by OOM" {
+    const SecretApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const sec_id = clay_mod.id("sec.pin");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = sec_id, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(120), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(sec_id, .{
+                .id = "sec.pin",
+                .role = .input,
+                .label = "PIN",
+                .value = "9999",
+                .privacy = .secret,
+                .meta_json = "{\"secret\":true}",
+                .actions = .{ .text = true },
+            });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+    };
+    const SpyBackend = struct {
+        dir: std.Io.Dir,
+        w: i32 = 400,
+        h: i32 = 300,
+        dpr: f32 = 1.0,
+        capture_calls: usize = 0,
+        probe_calls: usize = 0,
+
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(raw: *anyopaque) ViewportInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .width = self.w, .height = self.h, .dpr = self.dpr };
+        }
+        fn resize(raw: *anyopaque, nw: i32, nh: i32, ndpr: f32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.w = nw;
+            self.h = nh;
+            self.dpr = ndpr;
+        }
+        fn capturePng(raw: *anyopaque, rel_path: []const u8, _: *const semantics_mod.SemanticTree) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.capture_calls += 1;
+            try self.dir.writeFile(std.testing.io, .{ .sub_path = rel_path, .data = "PNG" });
+        }
+        fn probePixel(raw: *anyopaque, _: i32, _: i32, _: *const semantics_mod.SemanticTree) [4]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.probe_calls += 1;
+            return .{ 0xDE, 0xAD, 0xBE, 0xEF };
+        }
+        fn hooks(self: *@This()) BackendHooks {
+            return .{
+                .ctx = self,
+                .render_frame = render,
+                .viewport_info = vp,
+                .resize = resize,
+                .capture_png = capturePng,
+                .probe_pixel = probePixel,
+            };
+        }
+    };
+    const measure = struct {
+        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+            return .{ .width = 16, .height = @floatFromInt(sz) };
+        }
+    }.call;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    defer layout_ctx.deinit();
+
+    var sem_fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var app = SecretApp{};
+    var backend = SpyBackend{ .dir = tmp.dir };
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = SecretApp.update,
+        .layout = SecretApp.layout,
+    });
+    defer sess.deinit();
+    sess.semantics.deinit();
+    sess.semantics = semantics_mod.SemanticTree.init(sem_fa.allocator());
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Trigger OOM on initial frame.
+    sess.stepOne(backend.hooks());
+    try std.testing.expect(sem_fa.has_induced_failure);
+    try std.testing.expect(sess.semantics.truncated);
+
+    // 2. snapshot with png ONLY must fail closed and write NO file.
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"png\":\"leak_png.png\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    try std.testing.expectEqual(@as(usize, 0), backend.capture_calls);
+    try std.testing.expectEqual(@as(usize, 0), backend.probe_calls);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "leak_png.png", .{}));
+
+    // 3. snapshot with probe ONLY must fail closed and call NO probe_pixel.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"probe\":[[10,10],[20,20]]}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    try std.testing.expectEqual(@as(usize, 0), backend.probe_calls);
+    try std.testing.expect(std.mem.find(u8, out.written(), "222") == null);
+
+    // 4. snapshot with BOTH png and probe must fail closed without touching either callback.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"png\":\"leak_both.png\",\"probe\":[[10,10]]}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    try std.testing.expectEqual(@as(usize, 0), backend.capture_calls);
+    try std.testing.expectEqual(@as(usize, 0), backend.probe_calls);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "leak_both.png", .{}));
+
+    // 5. Semantic-only snapshot (no png, no probe) succeeds with `"truncated":true` and valid JSON.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+    var parsed_trunc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    parsed_trunc.deinit();
+    try std.testing.expectEqual(@as(usize, 0), backend.capture_calls);
+    try std.testing.expectEqual(@as(usize, 0), backend.probe_calls);
+
+    // 6. export_frame with resize + time_ms fails closed, writes NO file, and restores viewport + clock.
+    const frame_before_export = sess.clock.frame_index;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(
+        backend.hooks(),
+        "{\"op\":\"export_frame\",\"width\":640,\"height\":480,\"dpr\":2.0,\"time_ms\":500.0,\"png\":\"leak_export.png\"}",
+        &out.writer,
+    );
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    try std.testing.expectEqual(@as(usize, 0), backend.capture_calls);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "leak_export.png", .{}));
+    try std.testing.expectEqual(@as(i32, 400), backend.w);
+    try std.testing.expectEqual(@as(i32, 300), backend.h);
+    try std.testing.expectEqual(@as(f32, 1.0), backend.dpr);
+    try std.testing.expectEqual(frame_before_export, sess.clock.frame_index);
+
+    // 7. export_frame without resize/time_ms also fails closed and restores clock.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"png\":\"leak_export2.png\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    try std.testing.expectEqual(@as(usize, 0), backend.capture_calls);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "leak_export2.png", .{}));
+    try std.testing.expectEqual(frame_before_export, sess.clock.frame_index);
+
+    // 7b. act, seek, resize, and raw viewport pointer routing also fail closed / surface truncated.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"text\",\"target\":\"sec.pin\",\"text\":\"0000\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"error\":\"semantic_tree_truncated\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"seek\",\"frames\":1}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"resize\",\"width\":400,\"height\":300,\"dpr\":1.0}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+
+    // 8. Once OOM recovers on the next frame, truncated clears, "truncated" is omitted, and capture/probe succeed.
+    sem_fa.fail_index = std.math.maxInt(usize);
+    sess.stepOne(backend.hooks());
+    try std.testing.expect(!sess.semantics.truncated);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"png\":\"ok_snap.png\",\"probe\":[[10,10]]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\"") == null);
+    try std.testing.expectEqual(@as(usize, 1), backend.capture_calls);
+    try std.testing.expectEqual(@as(usize, 1), backend.probe_calls);
+    var ok_snap = try tmp.dir.openFile(std.testing.io, "ok_snap.png", .{});
+    ok_snap.close(std.testing.io);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"width\":640,\"height\":480,\"png\":\"ok_export.png\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(usize, 2), backend.capture_calls);
+    var ok_exp = try tmp.dir.openFile(std.testing.io, "ok_export.png", .{});
+    ok_exp.close(std.testing.io);
 }
 
 test "AgentSession executes batched steps, semantic actions, policy gates, and diffs without EGL" {
