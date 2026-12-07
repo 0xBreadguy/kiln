@@ -81,7 +81,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
    - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
 3. **Live interactive apps (`kiln-agent`):**
    - Call `server.pollOnce(&session, backend)` once per frame in your SDL3 event loop — strictly non-blocking (`0o700` per-user dir, `0o600` per-PID `.sock`, automatic stale-PID cleanup).
-   - Expose your app to MCP clients by embedding `kiln_agent.mcp.McpServer` over stdio with `Transport.unix_socket` or `Transport.in_process`, plus optional domain `CustomTool` handlers.
+   - Expose your app to MCP clients by embedding `kiln_agent.mcp.McpServer` over stdio with `Transport.unix_socket` or `Transport.in_process`, optional `ServerConfig.instructions`, configurable `max_line_bytes` (`1..=16 MiB`, default `1 MiB`), and optional domain `CustomTool` handlers.
 
 ## 6. Target Purity Guardrails
 

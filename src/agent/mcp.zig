@@ -9,9 +9,20 @@ const kiln = @import("kiln");
 const cursor_mod = kiln.json.cursor;
 const socket_mod = @import("socket.zig");
 
-pub const MAX_LINE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_LINE_BYTES: usize = socket_mod.DEFAULT_MAX_LINE_BYTES;
+pub const HARD_MAX_LINE_BYTES: usize = socket_mod.HARD_MAX_LINE_BYTES;
+/// Backwards-compatible alias for `DEFAULT_MAX_LINE_BYTES`.
+pub const MAX_LINE_BYTES: usize = DEFAULT_MAX_LINE_BYTES;
 pub const PROTOCOL_VERSION: []const u8 = "2024-11-05";
 
+/// Handler callback for consumer-registered MCP tools.
+///
+/// Write the tool's response text (typically UTF-8 JSON) to `out`.
+/// `McpServer` sets MCP `isError: true` when either:
+/// - the handler returns normally with a JSON object whose top-level `"ok"` field is `false`, or
+/// - the handler returns a Zig error (preserving `out` if it contains a complete JSON object and
+///   the error is not `error.OutOfMemory` / `error.WriteFailed`, otherwise falling back to
+///   `@errorName(err)` so partial/aborted writes are never leaked).
 pub const CustomToolHandler = *const fn (
     ctx: ?*anyopaque,
     allocator: std.mem.Allocator,
@@ -38,12 +49,21 @@ pub const Transport = union(enum) {
     unix_socket: struct {
         socket_path: []const u8,
         timeout_ms: i32 = socket_mod.DEFAULT_TIMEOUT_MS,
+        /// Optional per-transport response line limit in bytes (`1..=HARD_MAX_LINE_BYTES`).
+        /// When `null`, inherits `ServerConfig.max_line_bytes`.
+        max_line_bytes: ?usize = null,
     },
 };
 
 pub const ServerConfig = struct {
     server_name: []const u8 = "kiln-mcp",
     server_version: []const u8 = "1.0.0",
+    /// Optional top-level MCP `initialize` `result.instructions` guidance string.
+    /// Omitted from the `initialize` response when `null`.
+    instructions: ?[]const u8 = null,
+    /// Maximum JSON-RPC request line length (and default `unix_socket` response line limit)
+    /// in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
     transport: Transport,
     custom_tools: []const CustomTool = &.{},
 };
@@ -146,9 +166,24 @@ pub const McpServer = struct {
         return .{ .allocator = allocator, .cfg = cfg };
     }
 
+    fn validateConfig(self: *const McpServer) error{InvalidConfig}!usize {
+        const max_line_bytes = try socket_mod.validateMaxLineBytes(self.cfg.max_line_bytes);
+        if (self.cfg.transport == .unix_socket) {
+            if (self.cfg.transport.unix_socket.max_line_bytes) |us_max| {
+                _ = try socket_mod.validateMaxLineBytes(us_max);
+            }
+        }
+        return max_line_bytes;
+    }
+
     /// Processes a single JSON-RPC 2.0 request line, writing the response line to `writer`.
     /// Notifications (requests without `id`) produce zero output per JSON-RPC 2.0.
     pub fn processLine(self: *McpServer, line: []const u8, writer: *std.Io.Writer) !void {
+        const max_line_bytes = try self.validateConfig();
+        if (line.len > max_line_bytes) {
+            try writeJsonRpcError(writer, null, -32700, "Line too long");
+            return;
+        }
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
         cur.space();
         if (!(cur.begin('{') catch |err| switch (err) {
@@ -248,7 +283,12 @@ pub const McpServer = struct {
             try writeJsonStringUtf8Safe(writer, self.cfg.server_name);
             try writer.writeAll(",\"version\":");
             try writeJsonStringUtf8Safe(writer, self.cfg.server_version);
-            try writer.writeAll("}}}\n");
+            try writer.writeByte('}');
+            if (self.cfg.instructions) |instructions| {
+                try writer.writeAll(",\"instructions\":");
+                try writeJsonStringUtf8Safe(writer, instructions);
+            }
+            try writer.writeAll("}}\n");
             return;
         }
         if (std.mem.eql(u8, method, "ping")) {
@@ -359,8 +399,9 @@ pub const McpServer = struct {
                     return;
                 };
                 defer self.allocator.free(resp_text);
-                const is_err = std.mem.find(u8, resp_text, "\"ok\":false") != null;
-                try writeToolResult(writer, id_raw, std.mem.trimEnd(u8, resp_text, "\r\n"), is_err);
+                const trimmed = std.mem.trimEnd(u8, resp_text, "\r\n");
+                const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
+                try writeToolResult(writer, id_raw, trimmed, is_err);
                 return;
             }
         }
@@ -371,10 +412,19 @@ pub const McpServer = struct {
                 var out: std.Io.Writer.Allocating = .init(self.allocator);
                 defer out.deinit();
                 ct.handler(ct.ctx, self.allocator, args_raw, &out.writer) catch |err| {
-                    try writeToolResult(writer, id_raw, @errorName(err), true);
+                    const text = switch (err) {
+                        error.OutOfMemory, error.WriteFailed => @errorName(err),
+                        else => blk: {
+                            const written = std.mem.trimEnd(u8, out.written(), "\r\n");
+                            break :blk if (try isCompleteJsonObject(self.allocator, written)) written else @errorName(err);
+                        },
+                    };
+                    try writeToolResult(writer, id_raw, text, true);
                     return;
                 };
-                try writeToolResult(writer, id_raw, std.mem.trimEnd(u8, out.written(), "\r\n"), false);
+                const trimmed = std.mem.trimEnd(u8, out.written(), "\r\n");
+                const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
+                try writeToolResult(writer, id_raw, trimmed, is_err);
                 return;
             }
         }
@@ -391,7 +441,11 @@ pub const McpServer = struct {
                 return try out.toOwnedSlice();
             },
             .unix_socket => |us| {
-                return try socket_mod.sendLine(self.allocator, us.socket_path, ndjson_cmd, us.timeout_ms);
+                const max_line_bytes = try socket_mod.validateMaxLineBytes(us.max_line_bytes orelse self.cfg.max_line_bytes);
+                return try socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
+                    .timeout_ms = us.timeout_ms,
+                    .max_line_bytes = max_line_bytes,
+                });
             },
         }
     }
@@ -407,21 +461,30 @@ pub const McpServer = struct {
     }
 
     pub fn runStream(self: *McpServer, stdin: *std.Io.Reader, stdout: *std.Io.Writer) !void {
+        const max_line_bytes = try self.validateConfig();
         var line_w: std.Io.Writer.Allocating = .init(self.allocator);
         defer line_w.deinit();
         while (true) {
             line_w.clearRetainingCapacity();
             var eof = false;
-            if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(MAX_LINE_BYTES + 1))) |_| {
+            // Allow one extra byte before '\n' so a `max_line_bytes` CRLF line (`...\r\n`) is accepted.
+            if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(max_line_bytes + 2))) |_| {
                 _ = stdin.takeByte() catch |err| switch (err) {
                     error.EndOfStream => eof = true,
                     error.ReadFailed => return error.ReadFailed,
                 };
                 if (eof and line_w.written().len == 0) break;
-                const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
-                if (trimmed.len > 0) {
-                    try self.processLine(trimmed, stdout);
+                const raw = line_w.written();
+                const logical_len = if (!eof and raw.len > 0 and raw[raw.len - 1] == '\r') raw.len - 1 else raw.len;
+                if (logical_len > max_line_bytes) {
+                    try writeJsonRpcError(stdout, null, -32700, "Line too long");
                     try stdout.flush();
+                } else {
+                    const trimmed = std.mem.trim(u8, raw[0..logical_len], " \t\r\n");
+                    if (trimmed.len > 0) {
+                        try self.processLine(trimmed, stdout);
+                        try stdout.flush();
+                    }
                 }
             } else |err| switch (err) {
                 error.StreamTooLong => {
@@ -466,6 +529,55 @@ fn captureRawValue(cur: *cursor_mod.Cursor) ![]const u8 {
     const start = cur.rest;
     try cur.skip();
     return start[0 .. start.len - cur.rest.len];
+}
+
+/// Returns `true` iff `text` starts with a JSON object whose top-level `"ok"` field
+/// is boolean `false`. Ignores nested `"ok":false` fields and string literals containing
+/// `"ok":false`, and short-circuits as soon as top-level `"ok"` is parsed so both
+/// `"ok":true` snapshots stay O(1) and `"ok":false` errors fail closed even if a later
+/// field contains ill-formed UTF-8 or duplicate keys.
+fn jsonPayloadHasOkFalse(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    var cur = cursor_mod.Cursor{ .a = allocator, .rest = text };
+    cur.space();
+    if (cur.rest.len == 0 or cur.rest[0] != '{') return false;
+    if (!(cur.begin('{') catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    })) return false;
+
+    const OkField = enum { ok };
+    var obj = cursor_mod.Object{};
+    defer obj.deinit(allocator);
+
+    while (cur.field(OkField, &obj) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    }) |f| switch (f) {
+        .ok => {
+            const val = cur.boolean() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+            return val == false;
+        },
+    };
+    return false;
+}
+
+/// Returns `true` iff `text` is a single complete, valid JSON object.
+fn isCompleteJsonObject(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
+    var cur = cursor_mod.Cursor{ .a = allocator, .rest = text };
+    cur.space();
+    if (cur.rest.len == 0 or cur.rest[0] != '{') return false;
+    cur.skip() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    cur.finish() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
 }
 
 /// Encodes `s` as a strictly valid UTF-8 JSON string literal.
@@ -1367,5 +1479,493 @@ test "McpServer emits strictly valid JSON-RPC for all error codes, id forms, and
             }
         }
         try std.testing.expectEqual(@as(usize, 4), idx);
+    }
+}
+
+test "McpServer initialize instructions omission, escaping, and UTF-8 sanitization" {
+    const Dummy = struct {
+        fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) anyerror!void {}
+    };
+    var dummy: u8 = 0;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 1. Default null instructions -> key omitted from initialize result.
+    {
+        var mcp = McpServer.init(std.testing.allocator, .{
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(res.get("instructions") == null);
+    }
+
+    // 2. Non-null instructions with quotes, backslashes, newlines, tabs, control chars, and UTF-8.
+    {
+        const instr = "Call \"kiln_snapshot\" before acting.\nUse \\\\ paths\r\tctl:\x00\x1f 🍞";
+        var mcp = McpServer.init(std.testing.allocator, .{
+            .instructions = instr,
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings(instr, res.get("instructions").?.string);
+    }
+
+    // 3. Explicit empty string instructions is preserved (non-null).
+    {
+        var mcp = McpServer.init(std.testing.allocator, .{
+            .instructions = "",
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqualStrings("", res.get("instructions").?.string);
+    }
+
+    // 4. Ill-formed UTF-8 bytes in instructions are sanitized so output stays strictly valid JSON.
+    {
+        var mcp = McpServer.init(std.testing.allocator, .{
+            .instructions = "bad:\xff\xfe\"ok\n",
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        const got = res.get("instructions").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(got));
+        try std.testing.expectEqualStrings("bad:\u{FFFD}\u{FFFD}\"ok\n", got);
+    }
+}
+
+test "McpServer detects top-level ok:false without false positives and preserves structured CustomTool errors" {
+    const Backend = struct {
+        response: []const u8 = "{\"ok\":true}",
+        fn handle(raw: *anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try w.writeAll(self.response);
+            try w.writeByte('\n');
+        }
+        fn customRefusal(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":false,\"error\":\"action_refused\",\"detail\":\"locked\"}\n");
+        }
+        fn customReorderedEscaped(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("  { \"error\": \"policy_gate\", \"\\u006fk\" : false } \r\n");
+        }
+        fn customFalsePositiveString(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true,\"note\":\"contains \\\"ok\\\":false inside string\"}\n");
+        }
+        fn customNestedOkFalse(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"note\":\"contains \\\"ok\\\":false\",\"nested\":{\"ok\":false}}\n");
+        }
+        fn customNonBoolOk(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":\"false\"}\n");
+        }
+        fn customTrailingGarbage(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":false} trailing\n");
+        }
+        fn customOkFalseBadUtf8(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":false,\"raw\":\"bad:\xff\"}\n");
+        }
+        fn customOkFalseNestedDup(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":false,\"snapshot\":{\"k\":1,\"k\":2}}\n");
+        }
+        fn customStructuredZigError(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"error\":\"policy_blocked\",\"code\":403}\n");
+            return error.ActionRefused;
+        }
+        fn customPartialDomainError(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"partial\":");
+            return error.ActionRefused;
+        }
+        fn customOomPartial(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"partial\":");
+            return error.OutOfMemory;
+        }
+    };
+
+    var backend = Backend{};
+    const custom_tools = [_]CustomTool{
+        .{ .name = "t_refusal", .description = "refusal", .handler = Backend.customRefusal },
+        .{ .name = "t_reordered", .description = "reordered", .handler = Backend.customReorderedEscaped },
+        .{ .name = "t_fp_str", .description = "fp str", .handler = Backend.customFalsePositiveString },
+        .{ .name = "t_nested", .description = "nested", .handler = Backend.customNestedOkFalse },
+        .{ .name = "t_nonbool", .description = "nonbool", .handler = Backend.customNonBoolOk },
+        .{ .name = "t_trailing", .description = "trailing", .handler = Backend.customTrailingGarbage },
+        .{ .name = "t_bad_utf8_err", .description = "bad utf8 err", .handler = Backend.customOkFalseBadUtf8 },
+        .{ .name = "t_nested_dup_err", .description = "nested dup err", .handler = Backend.customOkFalseNestedDup },
+        .{ .name = "t_zig_struct", .description = "zig struct", .handler = Backend.customStructuredZigError },
+        .{ .name = "t_partial_domain", .description = "partial domain", .handler = Backend.customPartialDomainError },
+        .{ .name = "t_oom_partial", .description = "oom partial", .handler = Backend.customOomPartial },
+    };
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &backend, .handle = Backend.handle } },
+        .custom_tools = &custom_tools,
+    });
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    const CustomCase = struct {
+        tool: []const u8,
+        expected_is_error: bool,
+        expected_text: []const u8,
+    };
+    const cases = [_]CustomCase{
+        .{
+            .tool = "t_refusal",
+            .expected_is_error = true,
+            .expected_text = "{\"ok\":false,\"error\":\"action_refused\",\"detail\":\"locked\"}",
+        },
+        .{
+            .tool = "t_reordered",
+            .expected_is_error = true,
+            .expected_text = "  { \"error\": \"policy_gate\", \"\\u006fk\" : false } ",
+        },
+        .{
+            .tool = "t_fp_str",
+            .expected_is_error = false,
+            .expected_text = "{\"ok\":true,\"note\":\"contains \\\"ok\\\":false inside string\"}",
+        },
+        .{
+            .tool = "t_nested",
+            .expected_is_error = false,
+            .expected_text = "{\"note\":\"contains \\\"ok\\\":false\",\"nested\":{\"ok\":false}}",
+        },
+        .{
+            .tool = "t_nonbool",
+            .expected_is_error = false,
+            .expected_text = "{\"ok\":\"false\"}",
+        },
+        .{
+            .tool = "t_trailing",
+            .expected_is_error = true,
+            .expected_text = "{\"ok\":false} trailing",
+        },
+        .{
+            .tool = "t_bad_utf8_err",
+            .expected_is_error = true,
+            .expected_text = "{\"ok\":false,\"raw\":\"bad:\u{FFFD}\"}",
+        },
+        .{
+            .tool = "t_nested_dup_err",
+            .expected_is_error = true,
+            .expected_text = "{\"ok\":false,\"snapshot\":{\"k\":1,\"k\":2}}",
+        },
+        .{
+            .tool = "t_zig_struct",
+            .expected_is_error = true,
+            .expected_text = "{\"error\":\"policy_blocked\",\"code\":403}",
+        },
+        .{
+            .tool = "t_partial_domain",
+            .expected_is_error = true,
+            .expected_text = "ActionRefused",
+        },
+        .{
+            .tool = "t_oom_partial",
+            .expected_is_error = true,
+            .expected_text = "OutOfMemory",
+        },
+    };
+
+    for (cases, 0..) |tc, idx| {
+        out.clearRetainingCapacity();
+        var req_buf: [256]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{{}}}}}}",
+            .{ idx + 1, tc.tool },
+        );
+        try mcp.processLine(req, &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqual(tc.expected_is_error, res.get("isError").?.bool);
+        try std.testing.expectEqualStrings(tc.expected_text, res.get("content").?.array.items[0].object.get("text").?.string);
+    }
+
+    // Built-in kiln_snapshot must also avoid false positives when a node label contains `"ok":false`.
+    backend.response = "{\"ok\":true,\"nodes\":[{\"label\":\"contains \\\"ok\\\":false\"}]}";
+    out.clearRetainingCapacity();
+    try mcp.processLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}",
+        &out.writer,
+    );
+    {
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+    }
+
+    // Built-in kiln_snapshot with whitespace around `"ok" : false` must set isError: true.
+    backend.response = "{ \"error\": \"denied\", \"ok\" : false }";
+    out.clearRetainingCapacity();
+    try mcp.processLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}",
+        &out.writer,
+    );
+    {
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(res.get("isError").?.bool);
+    }
+
+    // Built-in kiln_act failure with ill-formed UTF-8 in a later snapshot field must still fail closed (isError: true).
+    backend.response = "{\"ok\":false,\"error\":\"action_refused\",\"snapshot\":{\"label\":\"bad:\xff\"}}";
+    out.clearRetainingCapacity();
+    try mcp.processLine(
+        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{}}}",
+        &out.writer,
+    );
+    {
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(res.get("isError").?.bool);
+    }
+
+    // In-process backend returning consumer-defined `error.InvalidConfig` must yield isError:true, not abort runStream.
+    {
+        const ErrBackend = struct {
+            fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) anyerror!void {
+                return error.InvalidConfig;
+            }
+        };
+        var eb: u8 = 0;
+        var err_mcp = McpServer.init(std.testing.allocator, .{
+            .transport = .{ .in_process = .{ .ctx = &eb, .handle = ErrBackend.handle } },
+        });
+        out.clearRetainingCapacity();
+        var reader: std.Io.Reader = .fixed(
+            "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}\n" ++
+                "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"ping\"}\n",
+        );
+        try err_mcp.runStream(&reader, &out.writer);
+        var it = std.mem.splitScalar(u8, out.written()[0 .. out.written().len - 1], '\n');
+        var p0 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, it.next().?, .{});
+        defer p0.deinit();
+        const r0 = p0.value.object.get("result").?.object;
+        try std.testing.expect(r0.get("isError").?.bool);
+        try std.testing.expectEqualStrings("InvalidConfig", r0.get("content").?.array.items[0].object.get("text").?.string);
+        var p1 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, it.next().?, .{});
+        defer p1.deinit();
+        try std.testing.expectEqual(@as(i64, 202), p1.value.object.get("id").?.integer);
+        try std.testing.expect(it.next() == null);
+    }
+}
+
+test "McpServer configurable max_line_bytes validation, enforcement, and >256 KiB unix_socket round-trip" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Dummy = struct {
+        fn handle(_: *anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true}\n");
+        }
+    };
+    var dummy: u8 = 0;
+
+    // 1. Invalid max_line_bytes configs fail fast with error.InvalidConfig.
+    inline for (.{ 0, HARD_MAX_LINE_BYTES + 1, std.math.maxInt(usize) }) |bad_lim| {
+        var bad = McpServer.init(alloc, .{
+            .max_line_bytes = bad_lim,
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try std.testing.expectError(error.InvalidConfig, bad.processLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", &out.writer));
+        var reader: std.Io.Reader = .fixed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n");
+        try std.testing.expectError(error.InvalidConfig, bad.runStream(&reader, &out.writer));
+    }
+    {
+        var bad_us = McpServer.init(alloc, .{
+            .transport = .{ .unix_socket = .{ .socket_path = "/tmp/unused.sock", .max_line_bytes = 0 } },
+        });
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try std.testing.expectError(error.InvalidConfig, bad_us.processLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", &out.writer));
+    }
+
+    // 2. Custom small max_line_bytes enforces LF and CRLF boundaries in both processLine and runStream.
+    {
+        const exact_ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        var mcp = McpServer.init(alloc, .{
+            .max_line_bytes = exact_ping.len,
+            .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Dummy.handle } },
+        });
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+
+        // Exact max_line_bytes passes with LF, CRLF, and EOF without newline; max_line_bytes + 1 fails with LF and CRLF.
+        const over_one = exact_ping ++ " ";
+        try mcp.processLine(over_one, &out.writer);
+        var p = try parseTestJsonRpcLine(out.written());
+        defer p.deinit();
+        try std.testing.expectEqual(@as(i64, -32700), p.value.object.get("error").?.object.get("code").?.integer);
+        try std.testing.expectEqualStrings("Line too long", p.value.object.get("error").?.object.get("message").?.string);
+
+        out.clearRetainingCapacity();
+        var reader: std.Io.Reader = .fixed(
+            exact_ping ++ "\n" ++
+                exact_ping ++ "\r\n" ++
+                over_one ++ "\n" ++
+                over_one ++ "\r\n" ++
+                exact_ping,
+        );
+        try mcp.runStream(&reader, &out.writer);
+        var it = std.mem.splitScalar(u8, out.written()[0 .. out.written().len - 1], '\n');
+        inline for (.{ true, true, false, false, true }) |expect_ok| {
+            var pi = try std.json.parseFromSlice(std.json.Value, alloc, it.next().?, .{});
+            defer pi.deinit();
+            if (expect_ok) {
+                try std.testing.expect(pi.value.object.get("result") != null);
+            } else {
+                try std.testing.expectEqual(@as(i64, -32700), pi.value.object.get("error").?.object.get("code").?.integer);
+            }
+        }
+        try std.testing.expect(it.next() == null);
+    }
+
+    // 3. End-to-end >256 KiB (350 KiB) request & response across LiveSocketServer + McpServer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+
+    var srv = try socket_mod.LiveSocketServer.init(alloc, .{
+        .app_name = "mcpbig",
+        .dir_override = dir_abs,
+        .max_line_bytes = 512 * 1024,
+    });
+    defer srv.deinit();
+
+    const BigBackend = struct {
+        blob: [350 * 1024]u8 = @splat('S'),
+        fn handle(self: *@This(), _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true,\"blob\":\"");
+            try w.writeAll(&self.blob);
+            try w.writeAll("\"}\n");
+        }
+    };
+    var big_backend = BigBackend{};
+
+    // Build a >256 KiB JSON-RPC tools/call request (with a 300 KiB extra argument field).
+    const pad_arg = try alloc.alloc(u8, 300 * 1024);
+    defer alloc.free(pad_arg);
+    @memset(pad_arg, 'A');
+    const big_rpc_req = try std.fmt.allocPrint(
+        alloc,
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"name\":\"kiln_snapshot\",\"arguments\":{{\"pad\":\"{s}\"}}}}}}\n",
+        .{pad_arg},
+    );
+    defer alloc.free(big_rpc_req);
+    try std.testing.expect(big_rpc_req.len > 256 * 1024);
+
+    const McpJob = struct {
+        sock_path: []const u8,
+        input: []const u8,
+        server_max_line: usize,
+        socket_max_line: ?usize = null,
+        output: ?[]u8 = null,
+        err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            var mcp = McpServer.init(std.testing.allocator, .{
+                .max_line_bytes = self.server_max_line,
+                .transport = .{ .unix_socket = .{
+                    .socket_path = self.sock_path,
+                    .timeout_ms = 5_000,
+                    .max_line_bytes = self.socket_max_line,
+                } },
+            });
+            var reader: std.Io.Reader = .fixed(self.input);
+            var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer out.deinit();
+            mcp.runStream(&reader, &out.writer) catch |e| {
+                self.err = e;
+                return;
+            };
+            self.output = out.toOwnedSlice() catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    // 3a. Succeeds end-to-end when McpServer max_line_bytes = 512 KiB (inherited by unix_socket transport).
+    {
+        var job = McpJob{
+            .sock_path = srv.path(),
+            .input = big_rpc_req,
+            .server_max_line = 512 * 1024,
+        };
+        var thr = try std.Thread.spawn(.{}, McpJob.run, .{&job});
+        var spins: usize = 0;
+        while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
+            _ = srv.pollOnceWithHandler(&big_backend, BigBackend.handle);
+            if (!job.done.load(.acquire)) {
+                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, 2);
+            }
+        }
+        thr.join();
+        try std.testing.expect(job.err == null);
+        const resp_line = job.output.?;
+        defer alloc.free(resp_line);
+
+        var rpc = try parseTestJsonRpcLine(resp_line);
+        defer rpc.deinit();
+        try std.testing.expectEqual(@as(i64, 7), rpc.value.object.get("id").?.integer);
+        const res = rpc.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        const payload_str = res.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(payload_str.len > 350 * 1024);
+        var payload = try std.json.parseFromSlice(std.json.Value, alloc, payload_str, .{});
+        defer payload.deinit();
+        try std.testing.expect(payload.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(usize, 350 * 1024), payload.value.object.get("blob").?.string.len);
+    }
+
+    // 3b. Transport-level max_line_bytes override rejects oversized socket response with isError:true ("ResponseTooLong").
+    {
+        var job = McpJob{
+            .sock_path = srv.path(),
+            .input = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}\n",
+            .server_max_line = 512 * 1024,
+            .socket_max_line = 128 * 1024,
+        };
+        var thr = try std.Thread.spawn(.{}, McpJob.run, .{&job});
+        var spins: usize = 0;
+        while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
+            _ = srv.pollOnceWithHandler(&big_backend, BigBackend.handle);
+            if (!job.done.load(.acquire)) {
+                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, 2);
+            }
+        }
+        thr.join();
+        try std.testing.expect(job.err == null);
+        const resp_line = job.output.?;
+        defer alloc.free(resp_line);
+
+        var rpc = try parseTestJsonRpcLine(resp_line);
+        defer rpc.deinit();
+        try std.testing.expectEqual(@as(i64, 8), rpc.value.object.get("id").?.integer);
+        const res = rpc.value.object.get("result").?.object;
+        try std.testing.expect(res.get("isError").?.bool);
+        try std.testing.expectEqualStrings("ResponseTooLong", res.get("content").?.array.items[0].object.get("text").?.string);
     }
 }
