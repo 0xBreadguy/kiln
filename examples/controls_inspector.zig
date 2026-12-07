@@ -126,6 +126,13 @@ const InspectorApp = struct {
         clay.closeElement();
     }
 
+    fn reveal(raw: *anyopaque, node: *const semantics.ResolvedNode) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const suffix = std.mem.cutPrefix(u8, node.id, "item.") orelse return false;
+        const index = std.fmt.parseInt(u8, suffix, 10) catch return false;
+        return self.scroll.ensureVisibleY(@as(f32, @floatFromInt(index)) * 40, 34, 0);
+    }
+
     fn onEvent(raw: *anyopaque, ev: host.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
         switch (ev) {
@@ -185,6 +192,7 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
         .update = InspectorApp.update,
         .layout = InspectorApp.layout,
         .on_event = InspectorApp.onEvent,
+        .scroll_into_view = InspectorApp.reveal,
         .on_action = InspectorApp.onAction,
     });
     defer drv.deinit();
@@ -209,6 +217,10 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
 
     // Bottom row starts clipped outside the 120px scroll panel
     try std.testing.expect(!drv.find("item.7").?.visible);
+    const clicked = try drv.click("Layer 7");
+    defer allocator.free(clicked);
+    try std.testing.expect(std.mem.find(u8, clicked, "\"ok\":true") != null);
+    try std.testing.expect(drv.find("item.7").?.visible);
     // Settle the spring deterministically
     _ = drv.settle(180);
     try std.testing.expectApproxEqAbs(@as(f32, 70.0), app.gain_smooth.value, 0.25);

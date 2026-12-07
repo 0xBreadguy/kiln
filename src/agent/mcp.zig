@@ -111,7 +111,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_act",
         .op = "act",
-        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. Targets must be visible: clipped or off-screen controls fail with target_clipped. Batches stop at the first failure without undoing earlier steps.",
+        .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. The host can reveal clipped controls. A target still outside the visible area fails with target_clipped. Batches stop at the first failure without undoing earlier steps.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             ACT_STEP_COMMON_PROPERTIES ++
             ",\"steps\":{\"description\":\"Integer drag interpolation steps (1..120) for a single drag, or an ordered batch array of step objects (1..64; ignores top-level action/target fields).\"," ++

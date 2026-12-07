@@ -53,6 +53,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 - Every `clay.openElement(...)` must pair with `clay.closeElement()`.
 - Pass `clay.id("stable.name")` (or `clay.idIndexed("row", index)`) to every interactive or annotated element.
 - Annotate interactive/inspectable elements right inside the open element with `sem.annotate(elem_id, .{ ... })`:
+  - Use `AppCallbacks.scroll_into_view` to reveal fully clipped targets. Return true after changing scroll state synchronously. The borrowed node expires after the callback. See the inspector example for `ScrollState.ensureVisibleY`.
   - Set `actions` accurately (`.click`, `.adjust`, `.drag`, `.focus`, `.text`) so `AgentSession` enforces capability checks (`wheel` scrolls any visible, unoccluded, non-disabled target without a separate `ActionFlags` bit).
   - Set `.modal = true` on modal overlays/dialogs so `SemanticTree` automatically marks covered background nodes `occluded = true`.
   - Set `.privacy = .secret` (masks value + blacks out pixels in PNG/probes) or `.privacy = .hidden` (omits from non-hidden snapshots + blacks out pixels) on sensitive fields.

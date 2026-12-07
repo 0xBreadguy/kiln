@@ -89,6 +89,9 @@ pub const AppCallbacks = struct {
     /// Optional hook invoked once after a non-empty batched `{"op":"act","steps":[...]}` request finishes or fails,
     /// strictly before response / `include_snapshot` serialization.
     on_batch_end: ?*const fn (ctx: *anyopaque, batch: BatchEnd) void = null,
+    /// Reveal a fully clipped target using app-owned scroll state. Return true to re-layout once.
+    /// The resolved node and its strings are borrowed for the duration of this callback.
+    scroll_into_view: ?*const fn (ctx: *anyopaque, node: *const semantics_mod.ResolvedNode) bool = null,
     /// Optional live-host monotonic clock returning elapsed seconds (`>= 0`). When set,
     /// `AgentSession` monotonically syncs its clock floor before stepping frames so live
     /// interactive hosts do not rewind `time_secs` to `0.0` (explicit `seek`/`export_frame`
@@ -621,24 +624,50 @@ pub const AgentSession = struct {
 
     fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
-        const Builtin = enum { click, drag, wheel, key, text, focus, adjust };
-        const maybe_builtin = std.meta.stringToEnum(Builtin, step.action);
+        const Kind = enum { click, drag, wheel, key, text, focus, adjust, custom };
+        const kind = std.meta.stringToEnum(Kind, step.action) orelse .custom;
+        switch (kind) {
+            .key => if (step.key_name == null) return .{ .err_code = "missing_key" },
+            .text => if (step.text == null and step.value == null) return .{ .err_code = "missing_text" },
+            .custom => if (step.action.len == 0 or self.app.on_action == null) return .{ .err_code = "unknown_action" },
+            else => if (step.target == null) return .{ .err_code = "missing_target" },
+        }
 
-        if (maybe_builtin) |kind| switch (kind) {
-            .click, .drag, .wheel => {
-                const tid = step.target orelse return .{ .err_code = "missing_target" };
-                const node = switch (self.semantics.resolveTarget(tid)) {
+        var revealed_id: ?[]u8 = null;
+        defer if (revealed_id) |id| self.allocator.free(id);
+        const target: ?*const semantics_mod.ResolvedNode = if (step.target) |query| resolve: {
+            while (true) {
+                const node = switch (self.semantics.resolveTarget(query)) {
                     .found => |n| n,
                     .not_found => return .{ .err_code = "target_not_found" },
                     .ambiguous => return .{ .err_code = "target_ambiguous" },
                 };
-                if (!node.visible) return .{ .err_code = "target_clipped" };
+                if (revealed_id) |id| if (!std.mem.eql(u8, id, node.id)) return .{ .err_code = "target_not_found" };
+                if (!node.visible and (revealed_id != null or self.app.scroll_into_view == null)) return .{ .err_code = "target_clipped" };
                 if (node.occluded) return .{ .err_code = "target_occluded" };
                 if (node.disabled) return .{ .err_code = "target_disabled" };
-                if (kind == .click and !node.actions.click) return .{ .err_code = "action_not_supported" };
-                if (kind == .drag and !node.actions.drag) return .{ .err_code = "action_not_supported" };
+                const supported = switch (kind) {
+                    .click => node.actions.click,
+                    .drag => node.actions.drag,
+                    .text => node.actions.text,
+                    .focus => node.actions.focus,
+                    .adjust => node.actions.adjust,
+                    else => true,
+                };
+                if (!supported) return .{ .err_code = "action_not_supported" };
+                if (node.visible) break :resolve node;
                 if (!self.checkPolicy(node, step)) return .{ .err_code = "action_refused" };
+                revealed_id = self.allocator.dupe(u8, node.id) catch return .{ .err_code = "out_of_memory" };
+                if (!self.app.scroll_into_view.?(self.app.ctx, node)) return .{ .err_code = "target_clipped" };
+                self.renderCurrent(backend);
+                if (self.semantics.truncated) return .{ .err_code = "semantic_tree_truncated" };
+            }
+        } else null;
+        if (!self.checkPolicy(target, step)) return .{ .err_code = "action_refused" };
 
+        switch (kind) {
+            .click, .drag, .wheel => {
+                const node = target.?;
                 const hit_box = node.visible_bounds;
                 const start_x = hit_box.x + hit_box.w * step.from_uv[0];
                 const start_y = hit_box.y + hit_box.h * step.from_uv[1];
@@ -680,21 +709,7 @@ pub const AgentSession = struct {
                 return .{ .hit_pos = .{ start_x, start_y } };
             },
             .key => {
-                const kname = step.key_name orelse return .{ .err_code = "missing_key" };
-                var target_node: ?*const semantics_mod.ResolvedNode = null;
-                if (step.target) |tid| {
-                    target_node = switch (self.semantics.resolveTarget(tid)) {
-                        .found => |n| n,
-                        .not_found => return .{ .err_code = "target_not_found" },
-                        .ambiguous => return .{ .err_code = "target_ambiguous" },
-                    };
-                    if (!target_node.?.visible) return .{ .err_code = "target_clipped" };
-                    if (target_node.?.occluded) return .{ .err_code = "target_occluded" };
-                    if (target_node.?.disabled) return .{ .err_code = "target_disabled" };
-                }
-                if (!self.checkPolicy(target_node, step)) return .{ .err_code = "action_refused" };
-
-                const chord = host_mod.KeyShortcut.parse(kname);
+                const chord = host_mod.KeyShortcut.parse(step.key_name.?);
                 const mods = host_mod.Modifiers{
                     .shift = chord.mods.shift or step.mods.shift,
                     .ctrl = chord.mods.ctrl or step.mods.ctrl,
@@ -709,37 +724,9 @@ pub const AgentSession = struct {
                 return .{};
             },
             .text => {
-                const txt = step.text orelse step.value orelse return .{ .err_code = "missing_text" };
-                var target_node: ?*const semantics_mod.ResolvedNode = null;
-                if (step.target) |tid| {
-                    target_node = switch (self.semantics.resolveTarget(tid)) {
-                        .found => |n| n,
-                        .not_found => return .{ .err_code = "target_not_found" },
-                        .ambiguous => return .{ .err_code = "target_ambiguous" },
-                    };
-                    if (!target_node.?.visible) return .{ .err_code = "target_clipped" };
-                    if (target_node.?.occluded) return .{ .err_code = "target_occluded" };
-                    if (target_node.?.disabled) return .{ .err_code = "target_disabled" };
-                    if (!target_node.?.actions.text) return .{ .err_code = "action_not_supported" };
-                }
-                if (!self.checkPolicy(target_node, step)) return .{ .err_code = "action_refused" };
-
-                if (target_node) |tn| {
-                    if (self.app.on_action) |cb| {
-                        switch (cb(self.app.ctx, .{
-                            .target = tn.id,
-                            .action = "text",
-                            .value = txt,
-                            .args = step.args.items,
-                            .source = .agent,
-                        })) {
-                            .ok => {
-                                self.stepOne(backend);
-                                return .{};
-                            },
-                            .err => |msg| return .{ .err_code = msg },
-                        }
-                    }
+                const txt = step.text orelse step.value.?;
+                if (target != null and self.app.on_action != null) {
+                    return self.semanticAction(backend, step, target, txt, null);
                 }
                 if (self.app.on_event) |cb| {
                     cb(self.app.ctx, .{ .text_input = .{ .text = txt, .source = .agent } });
@@ -747,61 +734,19 @@ pub const AgentSession = struct {
                 self.stepOne(backend);
                 return .{};
             },
-            .focus, .adjust => {
-                const tid = step.target orelse return .{ .err_code = "missing_target" };
-                const node = switch (self.semantics.resolveTarget(tid)) {
-                    .found => |n| n,
-                    .not_found => return .{ .err_code = "target_not_found" },
-                    .ambiguous => return .{ .err_code = "target_ambiguous" },
-                };
-                if (!node.visible) return .{ .err_code = "target_clipped" };
-                if (node.occluded) return .{ .err_code = "target_occluded" };
-                if (node.disabled) return .{ .err_code = "target_disabled" };
-                if (kind == .focus and !node.actions.focus) return .{ .err_code = "action_not_supported" };
-                if (kind == .adjust and !node.actions.adjust) return .{ .err_code = "action_not_supported" };
-                if (!self.checkPolicy(node, step)) return .{ .err_code = "action_refused" };
-
-                const cb = self.app.on_action orelse return .{ .err_code = "action_not_handled" };
-                switch (cb(self.app.ctx, .{
-                    .target = node.id,
-                    .action = step.action,
-                    .value = step.value,
-                    .delta = step.delta,
-                    .args = step.args.items,
-                    .source = .agent,
-                })) {
-                    .ok => {
-                        self.stepOne(backend);
-                        return .{};
-                    },
-                    .err => |msg| return .{ .err_code = msg },
-                }
-            },
-        };
-
-        // Custom consumer-defined semantic action (requires `on_action`).
-        if (step.action.len == 0) return .{ .err_code = "unknown_action" };
-        const cb = self.app.on_action orelse return .{ .err_code = "unknown_action" };
-        var target_node: ?*const semantics_mod.ResolvedNode = null;
-        if (step.target) |tid| {
-            target_node = switch (self.semantics.resolveTarget(tid)) {
-                .found => |n| n,
-                .not_found => return .{ .err_code = "target_not_found" },
-                .ambiguous => return .{ .err_code = "target_ambiguous" },
-            };
-            if (!target_node.?.visible) return .{ .err_code = "target_clipped" };
-            if (target_node.?.occluded) return .{ .err_code = "target_occluded" };
-            if (target_node.?.disabled) return .{ .err_code = "target_disabled" };
+            .focus, .adjust => return self.semanticAction(backend, step, target, step.value, step.delta),
+            .custom => return self.semanticAction(backend, step, target, step.value orelse step.text, step.delta),
         }
-        if (!self.checkPolicy(target_node, step)) return .{ .err_code = "action_refused" };
+    }
 
+    fn semanticAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, target: ?*const semantics_mod.ResolvedNode, value: ?[]const u8, delta: ?f32) StepOutcome {
+        const cb = self.app.on_action orelse return .{ .err_code = "action_not_handled" };
         switch (cb(self.app.ctx, .{
-            .target = if (target_node) |n| n.id else "",
+            .target = if (target) |n| n.id else "",
             .action = step.action,
-            .value = step.value orelse step.text,
-            .delta = step.delta,
+            .value = value,
+            .delta = delta,
             .args = step.args.items,
-            .source = .agent,
         })) {
             .ok => {
                 self.stepOne(backend);
