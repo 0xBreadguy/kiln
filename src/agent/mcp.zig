@@ -151,10 +151,20 @@ pub const McpServer = struct {
     pub fn processLine(self: *McpServer, line: []const u8, writer: *std.Io.Writer) !void {
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
         cur.space();
-        if (!(cur.begin('{') catch {
-            try writeJsonRpcError(writer, null, -32700, "Parse error");
-            return;
+        if (!(cur.begin('{') catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try writeJsonRpcError(writer, null, -32700, "Parse error");
+                return;
+            },
         })) {
+            cur.finish() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    try writeJsonRpcError(writer, null, -32700, "Parse error");
+                    return;
+                },
+            };
             try writeJsonRpcError(writer, null, -32600, "Invalid Request");
             return;
         }
@@ -164,35 +174,66 @@ pub const McpServer = struct {
         defer obj.deinit(self.allocator);
 
         var has_id = false;
+        var invalid_id = false;
         var id_raw: []const u8 = "null";
         var method_owned: ?[]u8 = null;
         defer if (method_owned) |m| self.allocator.free(m);
         var params_raw: ?[]const u8 = null;
 
-        while (cur.field(RpcField, &obj) catch {
-            try writeJsonRpcError(writer, null, -32700, "Parse error");
-            return;
+        while (cur.field(RpcField, &obj) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try writeJsonRpcError(writer, null, -32700, "Parse error");
+                return;
+            },
         }) |f| switch (f) {
             .id => {
-                has_id = true;
-                id_raw = captureRawValue(&cur) catch {
-                    try writeJsonRpcError(writer, null, -32700, "Parse error");
-                    return;
+                const raw = captureRawValue(&cur) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try writeJsonRpcError(writer, null, -32700, "Parse error");
+                        return;
+                    },
                 };
+                if (isValidJsonRpcId(raw)) {
+                    has_id = true;
+                    id_raw = raw;
+                } else {
+                    invalid_id = true;
+                }
             },
             .method => {
-                method_owned = cur.string() catch {
-                    try writeJsonRpcError(writer, if (has_id) id_raw else null, -32600, "Invalid Request");
-                    return;
+                method_owned = cur.string() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try writeJsonRpcError(writer, null, -32700, "Parse error");
+                        return;
+                    },
                 };
             },
             .params => {
-                params_raw = captureRawValue(&cur) catch {
-                    try writeJsonRpcError(writer, if (has_id) id_raw else null, -32700, "Parse error");
-                    return;
+                params_raw = captureRawValue(&cur) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try writeJsonRpcError(writer, null, -32700, "Parse error");
+                        return;
+                    },
                 };
             },
         };
+
+        cur.finish() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try writeJsonRpcError(writer, null, -32700, "Parse error");
+                return;
+            },
+        };
+
+        if (invalid_id) {
+            try writeJsonRpcError(writer, null, -32600, "Invalid Request");
+            return;
+        }
 
         const method = method_owned orelse "";
         if (method.len == 0) {
@@ -204,9 +245,9 @@ pub const McpServer = struct {
 
         if (std.mem.eql(u8, method, "initialize")) {
             try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"{s}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":", .{ id_raw, PROTOCOL_VERSION });
-            try std.json.Stringify.encodeJsonString(self.cfg.server_name, .{}, writer);
+            try writeJsonStringUtf8Safe(writer, self.cfg.server_name);
             try writer.writeAll(",\"version\":");
-            try std.json.Stringify.encodeJsonString(self.cfg.server_version, .{}, writer);
+            try writeJsonStringUtf8Safe(writer, self.cfg.server_version);
             try writer.writeAll("}}}\n");
             return;
         }
@@ -241,9 +282,9 @@ pub const McpServer = struct {
             if (!first) try writer.writeByte(',');
             first = false;
             try writer.writeAll("{\"name\":");
-            try std.json.Stringify.encodeJsonString(t.name, .{}, writer);
+            try writeJsonStringUtf8Safe(writer, t.name);
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.encodeJsonString(t.description, .{}, writer);
+            try writeJsonStringUtf8Safe(writer, t.description);
             try writer.print(",\"inputSchema\":{s}}}", .{t.input_schema});
         }
         try writer.writeAll("]}}\n");
@@ -256,9 +297,12 @@ pub const McpServer = struct {
         };
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = raw };
         cur.space();
-        if (!(cur.begin('{') catch {
-            try writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
-            return;
+        if (!(cur.begin('{') catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
+                return;
+            },
         })) {
             try writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
             return;
@@ -272,20 +316,29 @@ pub const McpServer = struct {
         defer if (tool_name_owned) |n| self.allocator.free(n);
         var args_raw: []const u8 = "{}";
 
-        while (cur.field(CallField, &obj) catch {
-            try writeJsonRpcError(writer, id_raw, -32602, "Invalid params");
-            return;
+        while (cur.field(CallField, &obj) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try writeJsonRpcError(writer, id_raw, -32602, "Invalid params");
+                return;
+            },
         }) |f| switch (f) {
             .name => {
-                tool_name_owned = cur.string() catch {
-                    try writeJsonRpcError(writer, id_raw, -32602, "Tool name must be string");
-                    return;
+                tool_name_owned = cur.string() catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try writeJsonRpcError(writer, id_raw, -32602, "Tool name must be string");
+                        return;
+                    },
                 };
             },
             .arguments => {
-                args_raw = captureRawValue(&cur) catch {
-                    try writeJsonRpcError(writer, id_raw, -32602, "Invalid arguments");
-                    return;
+                args_raw = captureRawValue(&cur) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        try writeJsonRpcError(writer, id_raw, -32602, "Invalid arguments");
+                        return;
+                    },
                 };
             },
         };
@@ -399,6 +452,15 @@ fn buildKilnOpCommand(allocator: std.mem.Allocator, op: []const u8, args_raw: []
     return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
 }
 
+fn isValidJsonRpcId(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    return switch (raw[0]) {
+        '"', '-', '0'...'9' => true,
+        'n' => std.mem.eql(u8, raw, "null"),
+        else => false,
+    };
+}
+
 fn captureRawValue(cur: *cursor_mod.Cursor) ![]const u8 {
     cur.space();
     const start = cur.rest;
@@ -406,16 +468,69 @@ fn captureRawValue(cur: *cursor_mod.Cursor) ![]const u8 {
     return start[0 .. start.len - cur.rest.len];
 }
 
+/// Encodes `s` as a strictly valid UTF-8 JSON string literal.
+/// Uses `std.json.Stringify.encodeJsonString` directly on valid UTF-8 and replaces
+/// any ill-formed byte sequences with U+FFFD so strict JSON parsers never reject output.
+fn writeJsonStringUtf8Safe(writer: *std.Io.Writer, s: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(s)) {
+        try std.json.Stringify.encodeJsonString(s, .{}, writer);
+        return;
+    }
+    try writer.writeByte('"');
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b < 0x80) {
+            switch (b) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\x08' => try writer.writeAll("\\b"),
+                '\x0c' => try writer.writeAll("\\f"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                0x00...0x07, 0x0b, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{b}),
+                else => try writer.writeByte(b),
+            }
+            i += 1;
+        } else if (std.unicode.utf8ByteSequenceLength(b)) |seq_len| {
+            if (i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                try writer.writeAll(s[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try writer.writeAll("\u{FFFD}");
+                i += 1;
+            }
+        } else |_| {
+            try writer.writeAll("\u{FFFD}");
+            i += 1;
+        }
+    }
+    try writer.writeByte('"');
+}
+
 fn writeToolResult(writer: *std.Io.Writer, id_raw: []const u8, text: []const u8, is_error: bool) !void {
     try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":", .{id_raw});
-    try std.json.Stringify.encodeJsonString(text, .{}, writer);
+    try writeJsonStringUtf8Safe(writer, text);
     try writer.print("}}],\"isError\":{}}}}}\n", .{is_error});
 }
 
 fn writeJsonRpcError(writer: *std.Io.Writer, id_raw: ?[]const u8, code: i32, message: []const u8) !void {
     try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":", .{ id_raw orelse "null", code });
-    try std.json.Stringify.encodeJsonString(message, .{}, writer);
-    try writer.writeAll("}}}\n");
+    try writeJsonStringUtf8Safe(writer, message);
+    try writer.writeAll("}}\n");
+}
+
+fn parseTestJsonRpcLine(raw: []const u8) !std.json.Parsed(std.json.Value) {
+    try std.testing.expect(raw.len > 0);
+    try std.testing.expectEqual(@as(u8, '\n'), raw[raw.len - 1]);
+    const body = raw[0 .. raw.len - 1];
+    try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    errdefer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+    try std.testing.expectEqualStrings("2.0", parsed.value.object.get("jsonrpc").?.string);
+    return parsed;
 }
 
 test "McpServer handles initialize, notifications, tools/list, built-in kiln tools, and custom tools" {
@@ -484,18 +599,57 @@ test "McpServer handles initialize, notifications, tools/list, built-in kiln too
     try mcp.runStream(&reader, &out.writer);
 
     const written = out.written();
-    // Notification produced no extra line -> exactly 5 JSON-RPC response lines
-    var lines: usize = 0;
-    var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, written, "\n"), '\n');
-    while (it.next()) |_| lines += 1;
-    try std.testing.expectEqual(@as(usize, 5), lines);
-
-    try std.testing.expect(std.mem.find(u8, written, "\"protocolVersion\":\"2024-11-05\"") != null);
-    try std.testing.expect(std.mem.find(u8, written, "\"name\":\"kiln_snapshot\"") != null);
-    try std.testing.expect(std.mem.find(u8, written, "\"name\":\"app_echo\"") != null);
-    try std.testing.expect(std.mem.find(u8, written, "\"isError\":false") != null);
-    try std.testing.expect(std.mem.find(u8, written, "echo:{\\\"x\\\":7}") != null);
-    try std.testing.expect(std.mem.find(u8, written, "\"code\":-32601") != null);
+    try std.testing.expect(written.len > 0 and written[written.len - 1] == '\n');
+    // Notification produced no extra line -> exactly 5 JSON-RPC response lines,
+    // and every single line must be strictly valid JSON.
+    var line_idx: usize = 0;
+    var it = std.mem.splitScalar(u8, written[0 .. written.len - 1], '\n');
+    while (it.next()) |line| : (line_idx += 1) {
+        try std.testing.expect(std.mem.findScalar(u8, line, '\r') == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+        switch (line_idx) {
+            0 => {
+                try std.testing.expectEqual(@as(i64, 1), obj.get("id").?.integer);
+                const res = obj.get("result").?.object;
+                try std.testing.expectEqualStrings(PROTOCOL_VERSION, res.get("protocolVersion").?.string);
+                try std.testing.expectEqualStrings("test-kiln", res.get("serverInfo").?.object.get("name").?.string);
+            },
+            1 => {
+                try std.testing.expectEqual(@as(i64, 2), obj.get("id").?.integer);
+                const tools = obj.get("result").?.object.get("tools").?.array.items;
+                try std.testing.expectEqual(@as(usize, BUILTIN_TOOLS.len + 1), tools.len);
+                try std.testing.expectEqualStrings("kiln_snapshot", tools[0].object.get("name").?.string);
+                try std.testing.expectEqualStrings("app_echo", tools[BUILTIN_TOOLS.len].object.get("name").?.string);
+            },
+            2 => {
+                try std.testing.expectEqual(@as(i64, 3), obj.get("id").?.integer);
+                const res = obj.get("result").?.object;
+                try std.testing.expect(!res.get("isError").?.bool);
+                const payload_str = res.get("content").?.array.items[0].object.get("text").?.string;
+                var payload = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload_str, .{});
+                defer payload.deinit();
+                try std.testing.expect(payload.value.object.get("ok").?.bool);
+            },
+            3 => {
+                try std.testing.expectEqualStrings("c4", obj.get("id").?.string);
+                const res = obj.get("result").?.object;
+                try std.testing.expect(!res.get("isError").?.bool);
+                try std.testing.expectEqualStrings("echo:{\"x\":7}", res.get("content").?.array.items[0].object.get("text").?.string);
+            },
+            4 => {
+                try std.testing.expectEqual(@as(i64, 5), obj.get("id").?.integer);
+                try std.testing.expect(obj.get("result") == null);
+                const err_obj = obj.get("error").?.object;
+                try std.testing.expectEqual(@as(i64, -32601), err_obj.get("code").?.integer);
+                try std.testing.expectEqualStrings("Method not found", err_obj.get("message").?.string);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 5), line_idx);
     try std.testing.expect(app.toggled);
 }
 
@@ -513,7 +667,7 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
     defer out.deinit();
     try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", &out.writer);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trimEnd(u8, out.written(), "\r\n"), .{});
+    var parsed = try parseTestJsonRpcLine(out.written());
     defer parsed.deinit();
 
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
@@ -803,7 +957,7 @@ test "McpServer forwards kiln_snapshot probes, kiln_export_frame overrides, and 
         try std.testing.expectEqual([2]i32{ 10, 20 }, backend.probed_coords[0]);
         try std.testing.expectEqual([2]i32{ 30, 40 }, backend.probed_coords[1]);
 
-        var rpc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trimEnd(u8, out.written(), "\r\n"), .{});
+        var rpc = try parseTestJsonRpcLine(out.written());
         defer rpc.deinit();
         const res = rpc.value.object.get("result").?.object;
         try std.testing.expect(!res.get("isError").?.bool);
@@ -847,7 +1001,7 @@ test "McpServer forwards kiln_snapshot probes, kiln_export_frame overrides, and 
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), backend.dpr, 1e-4);
         try std.testing.expectEqual(frame_before, sess.clock.frame_index);
 
-        var rpc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, std.mem.trimEnd(u8, out.written(), "\r\n"), .{});
+        var rpc = try parseTestJsonRpcLine(out.written());
         defer rpc.deinit();
         const res = rpc.value.object.get("result").?.object;
         try std.testing.expect(!res.get("isError").?.bool);
@@ -868,7 +1022,17 @@ test "McpServer forwards kiln_snapshot probes, kiln_export_frame overrides, and 
             "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"drag\",\"target\":\"box.canvas\",\"from\":[0.25,0.5],\"dx\":40,\"dy\":0,\"steps\":4}}}",
             &out.writer,
         );
-        try std.testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+        {
+            var rpc = try parseTestJsonRpcLine(out.written());
+            defer rpc.deinit();
+            try std.testing.expectEqual(@as(i64, 3), rpc.value.object.get("id").?.integer);
+            const res = rpc.value.object.get("result").?.object;
+            try std.testing.expect(!res.get("isError").?.bool);
+            const payload_str = res.get("content").?.array.items[0].object.get("text").?.string;
+            var payload = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload_str, .{});
+            defer payload.deinit();
+            try std.testing.expect(payload.value.object.get("ok").?.bool);
+        }
         try std.testing.expectEqual(@as(u32, 4), app.drag_moves);
 
         out.clearRetainingCapacity();
@@ -876,9 +1040,332 @@ test "McpServer forwards kiln_snapshot probes, kiln_export_frame overrides, and 
             "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"include_snapshot\":true,\"include_hidden\":true,\"steps\":[{\"action\":\"wheel\",\"target\":\"Canvas\",\"dy\":-24,\"mods\":[\"ctrl\",\"shift\"]},{\"action\":\"tag\",\"args\":[\"alpha\"]}]}}}",
             &out.writer,
         );
-        try std.testing.expect(std.mem.find(u8, out.written(), "\"isError\":false") != null);
+        {
+            var rpc = try parseTestJsonRpcLine(out.written());
+            defer rpc.deinit();
+            try std.testing.expectEqual(@as(i64, 4), rpc.value.object.get("id").?.integer);
+            const res = rpc.value.object.get("result").?.object;
+            try std.testing.expect(!res.get("isError").?.bool);
+            const payload_str = res.get("content").?.array.items[0].object.get("text").?.string;
+            var payload = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload_str, .{});
+            defer payload.deinit();
+            try std.testing.expect(payload.value.object.get("ok").?.bool);
+        }
         try std.testing.expectApproxEqAbs(@as(f32, -24.0), app.wheel_dy, 1e-4);
         try std.testing.expect(app.wheel_mods.ctrl and app.wheel_mods.shift);
         try std.testing.expectEqualStrings("alpha", app.last_arg[0..app.last_arg_len]);
+    }
+}
+
+test "McpServer emits strictly valid JSON-RPC for all error codes, id forms, and special characters" {
+    const Backend = struct {
+        mode: enum { ok, json_err, transport_err } = .ok,
+        fn handle(raw: *anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (self.mode) {
+                .ok => try w.writeAll("{\"ok\":true,\"note\":\"line1\\n\\\"quoted\\\"\"}\n"),
+                .json_err => try w.writeAll("{\"ok\":false,\"error\":\"bad \\\"arg\\\"\\t\\\\path\"}\n"),
+                .transport_err => return error.BrokenPipe,
+            }
+        }
+        fn customRich(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("quote:\" slash:\\ nl:\n cr:\r tab:\t ctl:\x00\x1f utf8:🍞\r\n");
+        }
+        fn customFail(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) anyerror!void {
+            return error.CustomBoom;
+        }
+        fn customBadUtf8(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("bad:\xff\xfe\xc3\xed\xa0\x80\"ok\n");
+        }
+    };
+
+    // 1. Direct writeJsonRpcError check with null/int/string ids and special characters in message.
+    {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+
+        const tricky_msg = "Unknown \"tool\" \\ path\nline2\r\t\x00\x1f 🍞";
+        try writeJsonRpcError(&out.writer, "9", -32602, tricky_msg);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 9), parsed.value.object.get("id").?.integer);
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+        try std.testing.expectEqualStrings(tricky_msg, err_obj.get("message").?.string);
+
+        out.clearRetainingCapacity();
+        try writeJsonRpcError(&out.writer, null, -32700, "Parse error");
+        var parsed_null = try parseTestJsonRpcLine(out.written());
+        defer parsed_null.deinit();
+        try std.testing.expect(parsed_null.value.object.get("id").? == .null);
+        try std.testing.expectEqual(@as(i64, -32700), parsed_null.value.object.get("error").?.object.get("code").?.integer);
+
+        out.clearRetainingCapacity();
+        try writeJsonRpcError(&out.writer, "\"u8\"", -32603, "raw:\xff\xc3\xed\xa0\x80\x00\"\\");
+        var parsed_u8 = try parseTestJsonRpcLine(out.written());
+        defer parsed_u8.deinit();
+        try std.testing.expectEqualStrings("u8", parsed_u8.value.object.get("id").?.string);
+        try std.testing.expect(std.mem.find(u8, parsed_u8.value.object.get("error").?.object.get("message").?.string, "\u{FFFD}") != null);
+    }
+
+    var backend = Backend{};
+    const custom_tools = [_]CustomTool{
+        .{
+            .name = "rich\"tool\\name",
+            .description = "Line 1\nLine 2 \"quoted\" \\ 🍞",
+            .input_schema = "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+            .handler = Backend.customRich,
+        },
+        .{
+            .name = "failing_tool",
+            .description = "Always returns a Zig error",
+            .handler = Backend.customFail,
+        },
+        .{
+            .name = "bad_utf8_tool",
+            .description = "Emits ill-formed UTF-8 bytes",
+            .handler = Backend.customBadUtf8,
+        },
+    };
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .server_name = "kiln-\"mcp\"\\v1\n🍞",
+        .server_version = "1.0.0-\"rc\"\t\\1",
+        .transport = .{ .in_process = .{ .ctx = &backend, .handle = Backend.handle } },
+        .custom_tools = &custom_tools,
+    });
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    // 2. All JSON-RPC error codes (-32700, -32600, -32601, -32602) must parse strictly.
+    const ErrorCase = struct {
+        input: []const u8,
+        expected_code: i64,
+        expected_id: enum { null_id, int_id, str_id },
+        int_val: i64 = 0,
+        str_val: []const u8 = "",
+    };
+    const error_cases = [_]ErrorCase{
+        // -32700 Parse error
+        .{ .input = "", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{bad", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "not json", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":bad,\"method\":\"ping\"}", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unterminated", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{bad}", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} trailing", .expected_code = -32700, .expected_id = .null_id },
+        .{ .input = "123 trailing", .expected_code = -32700, .expected_id = .null_id },
+        // -32600 Invalid Request
+        .{ .input = "[1,2,3]", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "42", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "\"hello\"", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "true", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "null", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":7}", .expected_code = -32600, .expected_id = .int_id, .int_val = 7 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":\"m1\",\"method\":\"\"}", .expected_code = -32600, .expected_id = .str_id, .str_val = "m1" },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":123}", .expected_code = -32600, .expected_id = .int_id, .int_val = 8 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"method\":5}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":false,\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":[\n1\n],\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        // -32601 Method not found
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":-5,\"method\":\"nope\"}", .expected_code = -32601, .expected_id = .int_id, .int_val = -5 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"nope\"}", .expected_code = -32601, .expected_id = .null_id },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":\"q\\\"s\\\\n\\n\",\"method\":\"nope\"}", .expected_code = -32601, .expected_id = .str_id, .str_val = "q\"s\\n\n" },
+        // -32602 Invalid params
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\"}", .expected_code = -32602, .expected_id = .int_id, .int_val = 10 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":null}", .expected_code = -32602, .expected_id = .int_id, .int_val = 11 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":[]}", .expected_code = -32602, .expected_id = .int_id, .int_val = 12 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}", .expected_code = -32602, .expected_id = .int_id, .int_val = 13 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"\"}}", .expected_code = -32602, .expected_id = .int_id, .int_val = 14 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":42}}", .expected_code = -32602, .expected_id = .int_id, .int_val = 15 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\"}}", .expected_code = -32602, .expected_id = .int_id, .int_val = 9 },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":\"err-str\",\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\"}}", .expected_code = -32602, .expected_id = .str_id, .str_val = "err-str" },
+        .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\"}}", .expected_code = -32602, .expected_id = .null_id },
+    };
+
+    for (error_cases) |tc| {
+        out.clearRetainingCapacity();
+        try mcp.processLine(tc.input, &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("result") == null);
+        const err_obj = obj.get("error").?.object;
+        try std.testing.expectEqual(tc.expected_code, err_obj.get("code").?.integer);
+        try std.testing.expect(err_obj.get("message").?.string.len > 0);
+        const id_val = obj.get("id").?;
+        switch (tc.expected_id) {
+            .null_id => try std.testing.expect(id_val == .null),
+            .int_id => try std.testing.expectEqual(tc.int_val, id_val.integer),
+            .str_id => try std.testing.expectEqualStrings(tc.str_val, id_val.string),
+        }
+    }
+
+    // 3. Notifications (omitted id) must emit zero bytes.
+    inline for (.{
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"unknown/notification\"}",
+    }) |notif| {
+        out.clearRetainingCapacity();
+        try mcp.processLine(notif, &out.writer);
+        try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    }
+
+    // 4. Special characters in initialize, ping (all valid id forms), tools/list, and tools/call.
+    {
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("id").?.integer);
+        const info = parsed.value.object.get("result").?.object.get("serverInfo").?.object;
+        try std.testing.expectEqualStrings("kiln-\"mcp\"\\v1\n🍞", info.get("name").?.string);
+        try std.testing.expectEqualStrings("1.0.0-\"rc\"\t\\1", info.get("version").?.string);
+    }
+    inline for (.{ "0", "-42", "1.5", "\"\"", "\"a\\\"b\\\\c\\n\\t\\u0000\"", "null" }) |id_lit| {
+        out.clearRetainingCapacity();
+        const req = "{\"jsonrpc\":\"2.0\",\"id\":" ++ id_lit ++ ",\"method\":\"ping\"}";
+        try mcp.processLine(req, &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("result").? == .object);
+    }
+    {
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":\"list-1\",\"method\":\"tools/list\"}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("list-1", parsed.value.object.get("id").?.string);
+        const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+        try std.testing.expectEqual(@as(usize, BUILTIN_TOOLS.len + 3), tools.len);
+        try std.testing.expectEqualStrings("rich\"tool\\name", tools[BUILTIN_TOOLS.len].object.get("name").?.string);
+        try std.testing.expectEqualStrings("Line 1\nLine 2 \"quoted\" \\ 🍞", tools[BUILTIN_TOOLS.len].object.get("description").?.string);
+    }
+
+    // Built-in tool: ok, {"ok":false}, and transport error
+    inline for (.{
+        .{ .mode = .ok, .is_err = false },
+        .{ .mode = .json_err, .is_err = true },
+        .{ .mode = .transport_err, .is_err = true },
+    }) |tc| {
+        backend.mode = tc.mode;
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{}}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expectEqual(tc.is_err, res.get("isError").?.bool);
+        try std.testing.expect(res.get("content").?.array.items[0].object.get("text").?.string.len > 0);
+    }
+
+    // Custom tool: rich special characters + error return
+    {
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"rich\\\"tool\\\\name\",\"arguments\":{}}}", &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        const res = parsed.value.object.get("result").?.object;
+        try std.testing.expect(!res.get("isError").?.bool);
+        try std.testing.expectEqualStrings("quote:\" slash:\\ nl:\n cr:\r tab:\t ctl:\x00\x1f utf8:🍞", res.get("content").?.array.items[0].object.get("text").?.string);
+
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"failing_tool\"}}", &out.writer);
+        var parsed_err = try parseTestJsonRpcLine(out.written());
+        defer parsed_err.deinit();
+        const res_err = parsed_err.value.object.get("result").?.object;
+        try std.testing.expect(res_err.get("isError").?.bool);
+        try std.testing.expectEqualStrings("CustomBoom", res_err.get("content").?.array.items[0].object.get("text").?.string);
+
+        out.clearRetainingCapacity();
+        try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"bad_utf8_tool\"}}", &out.writer);
+        var parsed_bad_u8 = try parseTestJsonRpcLine(out.written());
+        defer parsed_bad_u8.deinit();
+        const res_u8 = parsed_bad_u8.value.object.get("result").?.object;
+        try std.testing.expect(!res_u8.get("isError").?.bool);
+        const u8_text = res_u8.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expect(std.unicode.utf8ValidateSlice(u8_text));
+        try std.testing.expectEqualStrings("bad:\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\"ok", u8_text);
+    }
+
+    // 5. runStream oversized line, CRLF/blank lines, mid-stream error, and EOF without trailing newline.
+    {
+        const overlong = try std.testing.allocator.alloc(u8, MAX_LINE_BYTES + 64);
+        defer std.testing.allocator.free(overlong);
+        @memset(overlong, 'a');
+        const tail = "\n{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n";
+        @memcpy(overlong[overlong.len - tail.len ..], tail);
+
+        var reader: std.Io.Reader = .fixed(overlong);
+        out.clearRetainingCapacity();
+        try mcp.runStream(&reader, &out.writer);
+
+        const written = out.written();
+        try std.testing.expect(written.len > 0 and written[written.len - 1] == '\n');
+        var it = std.mem.splitScalar(u8, written[0 .. written.len - 1], '\n');
+
+        const line0 = it.next().?;
+        try std.testing.expect(std.mem.findScalar(u8, line0, '\r') == null);
+        var p0 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line0, .{});
+        defer p0.deinit();
+        try std.testing.expect(p0.value.object.get("id").? == .null);
+        try std.testing.expectEqual(@as(i64, -32700), p0.value.object.get("error").?.object.get("code").?.integer);
+        try std.testing.expectEqualStrings("Line too long", p0.value.object.get("error").?.object.get("message").?.string);
+
+        const line1 = it.next().?;
+        try std.testing.expect(std.mem.findScalar(u8, line1, '\r') == null);
+        var p1 = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line1, .{});
+        defer p1.deinit();
+        try std.testing.expectEqual(@as(i64, 99), p1.value.object.get("id").?.integer);
+        try std.testing.expect(p1.value.object.get("result").? == .object);
+        try std.testing.expect(it.next() == null);
+    }
+    {
+        const stream_input =
+            "\r\n   \t  \r\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"missing\"}}\r\n" ++
+            "{not valid json}\n" ++
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}"; // no trailing newline
+        var reader: std.Io.Reader = .fixed(stream_input);
+        out.clearRetainingCapacity();
+        try mcp.runStream(&reader, &out.writer);
+
+        const written = out.written();
+        try std.testing.expect(written.len > 0 and written[written.len - 1] == '\n');
+        var idx: usize = 0;
+        var it = std.mem.splitScalar(u8, written[0 .. written.len - 1], '\n');
+        while (it.next()) |line| : (idx += 1) {
+            try std.testing.expect(std.mem.findScalar(u8, line, '\r') == null);
+            var p = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+            defer p.deinit();
+            const obj = p.value.object;
+            try std.testing.expectEqualStrings("2.0", obj.get("jsonrpc").?.string);
+            switch (idx) {
+                0 => {
+                    try std.testing.expectEqual(@as(i64, 1), obj.get("id").?.integer);
+                    try std.testing.expect(obj.get("result").? == .object);
+                },
+                1 => {
+                    try std.testing.expectEqual(@as(i64, 2), obj.get("id").?.integer);
+                    try std.testing.expectEqual(@as(i64, -32602), obj.get("error").?.object.get("code").?.integer);
+                },
+                2 => {
+                    try std.testing.expect(obj.get("id").? == .null);
+                    try std.testing.expectEqual(@as(i64, -32700), obj.get("error").?.object.get("code").?.integer);
+                },
+                3 => {
+                    try std.testing.expectEqual(@as(i64, 4), obj.get("id").?.integer);
+                    try std.testing.expect(obj.get("result").? == .object);
+                },
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 4), idx);
     }
 }
