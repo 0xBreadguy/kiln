@@ -303,8 +303,22 @@ pub fn build(b: *std.Build) void {
 
     const run_verify = b.addRunArtifact(headless_verify);
     run_verify.addArg("--verify-headless");
-    const verify_step = b.step("test-headless", "Run end-to-end headless EGL/CGL GPU, multi-pass viewport, semantic act/seek, and 4K PBO checks");
+
+    const headless_gpu_tests = b.addTest(.{
+        .name = "kiln-headless-gpu-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/headless/gpu_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+        }),
+    });
+    linkHeadless(headless_gpu_tests, target);
+    const run_headless_gpu_tests = b.addRunArtifact(headless_gpu_tests);
+
+    const verify_step = b.step("test-headless", "Run headless EGL/CGL GPU checks (kiln-headless-verify + zig test GlCaps live-probe suite)");
     verify_step.dependOn(&run_verify.step);
+    verify_step.dependOn(&run_headless_gpu_tests.step);
 
     // -------------------------------------------------------------------------
     // 5. `kiln-demo` — Interactive SDL3 + Headless Multi-Pass RGBA16F Viewport Demo

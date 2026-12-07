@@ -613,33 +613,34 @@ pub const GlCaps = struct {
     has_program_binary: bool = false,
 
     /// Probes the currently active GL / GLES context once at renderer startup.
+    /// Returns default `GlCaps{}` when no GL context is current (`glGetString(GL_VERSION) == null`).
     pub fn probe() GlCaps {
         var caps = GlCaps{};
-        if (comptime builtin.is_test) return caps;
+        const ver_str = getString(c.GL_VERSION);
+        if (ver_str.len == 0) return caps;
 
         var major: c.GLint = 0;
         var minor: c.GLint = 0;
         c.glGetIntegerv(c.GL_MAJOR_VERSION, &major);
         c.glGetIntegerv(c.GL_MINOR_VERSION, &minor);
-        caps.gl_major = major;
-        caps.gl_minor = minor;
+        caps.gl_major = @max(major, 0);
+        caps.gl_minor = if (major > 0) @max(minor, 0) else 0;
 
-        const ver_str = getString(c.GL_VERSION);
         caps.is_gles = std.mem.find(u8, ver_str, "OpenGL ES") != null;
 
         if (caps.is_gles) {
-            caps.separate_vertex_bindings = (major > 3) or (major == 3 and minor >= 1);
+            caps.separate_vertex_bindings = (caps.gl_major > 3) or (caps.gl_major == 3 and caps.gl_minor >= 1);
             // Core GLES 3.0 mandates both R11_EAC and ETC2_RGB8.
-            caps.has_r11_eac = major >= 3;
-            caps.has_etc2_rgb8 = major >= 3;
+            caps.has_r11_eac = caps.gl_major >= 3;
+            caps.has_etc2_rgb8 = caps.gl_major >= 3;
         } else {
-            caps.separate_vertex_bindings = (major > 4) or (major == 4 and minor >= 3);
-            caps.ext_color_buffer_float = major >= 3;
+            caps.separate_vertex_bindings = (caps.gl_major > 4) or (caps.gl_major == 4 and caps.gl_minor >= 3);
+            caps.ext_color_buffer_float = caps.gl_major >= 3;
         }
 
         var max_tex: c.GLint = 2048;
         c.glGetIntegerv(c.GL_MAX_TEXTURE_SIZE, &max_tex);
-        caps.max_texture_size = max_tex;
+        caps.max_texture_size = if (max_tex > 0) max_tex else 2048;
 
         var num_bin_fmt: c.GLint = 0;
         if (comptime !is_macos) {
@@ -650,7 +651,7 @@ pub const GlCaps = struct {
         // Probe compressed formats explicitly (handles desktop GL 4.3+ / ARB_ES3_compatibility).
         var num_cfmt: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_COMPRESSED_TEXTURE_FORMATS, &num_cfmt);
-        if (num_cfmt > 0) {
+        if (num_cfmt > 0 and num_cfmt <= 65536) {
             var stack_fmts: [128]c.GLint = undefined;
             const count: usize = @intCast(num_cfmt);
             const heap_fmts = if (count > stack_fmts.len) std.heap.c_allocator.alloc(c.GLint, count) catch null else null;
@@ -668,7 +669,7 @@ pub const GlCaps = struct {
         // Probe extensions (GLES 3.x / Desktop GL 3.0+ glGetStringi).
         var num_ext: c.GLint = 0;
         c.glGetIntegerv(c.GL_NUM_EXTENSIONS, &num_ext);
-        if (num_ext > 0) {
+        if (num_ext > 0 and num_ext <= 65536) {
             for (0..@intCast(num_ext)) |i| {
                 const ext_ptr = c.glGetStringi(c.GL_EXTENSIONS, @intCast(i));
                 if (ext_ptr == null) continue;
@@ -684,13 +685,22 @@ pub const GlCaps = struct {
         if (caps.ext_texture_filter_anisotropic) {
             var max_aniso: c.GLfloat = 1.0;
             c.glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
-            caps.max_anisotropy = @max(1.0, max_aniso);
+            caps.max_anisotropy = if (std.math.isFinite(max_aniso)) @max(1.0, max_aniso) else 1.0;
         }
         return caps;
     }
 };
 
+const macos_cgl = if (is_macos) struct {
+    extern "c" fn CGLGetCurrentContext() ?*anyopaque;
+} else struct {};
+
 pub fn getString(name: c.GLenum) []const u8 {
+    if (comptime is_macos) {
+        // Apple's libGL.dylib dereferences a null GLIContext (SIGSEGV) if glGetString
+        // is called on a thread before any CGL context has been made current.
+        if (macos_cgl.CGLGetCurrentContext() == null) return "";
+    }
     const p = c.glGetString(name);
     if (p == null) return "";
     return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
