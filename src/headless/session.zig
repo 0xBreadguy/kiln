@@ -132,6 +132,7 @@ pub const InputRoute = union(enum) {
 pub const StepSpec = struct {
     action_buf: [32]u8 = undefined,
     action: []const u8 = "",
+    decoded_action: ?[]u8 = null,
     target: ?[]u8 = null,
     key_name: ?[]u8 = null,
     text: ?[]u8 = null,
@@ -146,7 +147,7 @@ pub const StepSpec = struct {
     args: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *StepSpec, a: std.mem.Allocator) void {
-        inline for (.{ self.target, self.key_name, self.text, self.value }) |s| if (s) |p| a.free(p);
+        inline for (.{ self.decoded_action, self.target, self.key_name, self.text, self.value }) |s| if (s) |p| a.free(p);
         for (self.args.items) |arg| a.free(arg);
         self.args.deinit(a);
     }
@@ -544,22 +545,28 @@ pub const AgentSession = struct {
         while (try cur.nextElement(&arr)) {
             if (out.items.len >= MAX_ACTION_ARGS) return error.TooManyArgs;
             if (try cur.optString()) |s| {
+                errdefer allocator.free(s);
                 try out.append(allocator, s);
             }
         }
     }
 
-    fn parseStepObject(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor) !StepSpec {
-        const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, move_to, args };
-        var spec: StepSpec = .{};
-        errdefer spec.deinit(allocator);
-        var obj = cursor_mod.Object{};
-        defer obj.deinit(allocator);
-        while (try cur.field(StepField, &obj)) |f| switch (f) {
-            .action => spec.action = try (try cur.text()).view(&spec.action_buf),
+    const StepField = enum { action, target, ref, key, text, value, delta, mods, dx, dy, steps, from, move_to, args };
+
+    fn parseStepField(spec: *StepSpec, cur: *cursor_mod.Cursor, field: StepField) !void {
+        const allocator = cur.a;
+        switch (field) {
+            .action => {
+                const name = try cur.text();
+                const view = try name.view(&spec.action_buf);
+                // Batch entries move when the list grows. Keep escaped names out of its inline buffer.
+                if (name.raw.len != name.len) spec.decoded_action = try allocator.dupe(u8, view);
+                spec.action = spec.decoded_action orelse view;
+            },
             .target, .ref => {
+                const target = try cur.optString();
                 if (spec.target) |old| allocator.free(old);
-                spec.target = try cur.optString();
+                spec.target = target;
             },
             .key => spec.key_name = try cur.optString(),
             .text => spec.text = try cur.optString(),
@@ -574,8 +581,7 @@ pub const AgentSession = struct {
                 spec.from_uv = uv;
             },
             .args => try parseArgsArray(allocator, cur, &spec.args),
-        };
-        return spec;
+        }
     }
 
     fn writeSnapshotObject(
@@ -973,17 +979,6 @@ pub const AgentSession = struct {
                     try req.probes.append(self.allocator, pt);
                 }
             },
-            .action => req.single.action = try (try cur.text()).view(&req.single.action_buf),
-            .target, .ref => {
-                if (req.single.target) |old| self.allocator.free(old);
-                req.single.target = try cur.optString();
-            },
-            .key => req.single.key_name = try cur.optString(),
-            .text => req.single.text = try cur.optString(),
-            .value => req.single.value = try cur.optString(),
-            .delta => req.single.delta = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
-            .mods => req.single.mods = try parseModsArray(&cur),
-            .args => try parseArgsArray(self.allocator, &cur, &req.single.args),
             .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
             .time_ms => req.time_ms = try cur.real(),
             .settle => req.do_settle = (try cur.boolean()) orelse false,
@@ -991,8 +986,6 @@ pub const AgentSession = struct {
             .width => req.width = try cur.signed(i32),
             .height => req.height = try cur.signed(i32),
             .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
-            .dx => req.single.dx = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
-            .dy => req.single.dy = std.math.clamp((try cur.real32()) orelse return error.InvalidActionParam, -MAX_ACTION_DELTA, MAX_ACTION_DELTA),
             .steps => {
                 // `"steps"` is overloaded cleanly: integer for drag steps, array for multi-step batched `act`.
                 if (cur.rest.len > 0 and cur.rest[0] == '[') {
@@ -1002,17 +995,17 @@ pub const AgentSession = struct {
                     while (try cur.nextElement(&arr)) {
                         if (req.batch.items.len >= MAX_BATCH_STEPS) return error.TooManySteps;
                         if (!try cur.begin('{')) return error.InvalidActionParam;
-                        const s = try parseStepObject(self.allocator, &cur);
-                        try req.batch.append(self.allocator, s);
+                        const step = try req.batch.addOne(self.allocator);
+                        step.* = .{};
+                        var fields = cursor_mod.Object{};
+                        defer fields.deinit(self.allocator);
+                        while (try cur.field(StepField, &fields)) |field| try parseStepField(step, &cur, field);
                     }
                 } else {
-                    req.single.steps = @max(1, (try cur.uint(u32, MAX_DRAG_STEPS)) orelse 1);
+                    try parseStepField(&req.single, &cur, .steps);
                 }
             },
-            .move_to => req.single.move_to = try readPair(&cur, f32, .{ 0.5, 0.5 }),
-            .from => if (try readPair(&cur, f32, req.single.from_uv)) |uv| {
-                req.single.from_uv = uv;
-            },
+            inline else => |field| try parseStepField(&req.single, &cur, @field(StepField, @tagName(field))),
         };
 
         switch (std.meta.stringToEnum(enum { snapshot, seek, resize, export_frame, act }, req.op) orelse return writeErr(writer, "unknown_op")) {
@@ -1143,28 +1136,20 @@ pub const AgentSession = struct {
                     try std.json.Stringify.encodeJsonString(ec, .{}, writer);
                     if (failed_step_idx) |idx| try writer.print(",\"failed_step\":{d}", .{idx});
                     try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{ steps_executed, self.clock.frame_index, self.settled });
-                    if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
-                    try writer.writeAll(",\"changes\":");
-                    try diff.writeChangesJson(&self.semantics, writer);
-                    if (req.include_snapshot) {
-                        try writer.writeAll(",\"snapshot\":");
-                        try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
-                    }
-                    try writer.writeAll("}\n");
                 } else {
                     try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
                     if (last_hit) |hp| try writer.print(",\"hit_pos\":[{d:.1},{d:.1}]", .{ hp[0], hp[1] });
                     if (req.has_batch) try writer.print(",\"steps_executed\":{d}", .{steps_executed});
                     try writer.print(",\"settled\":{}", .{self.settled});
-                    if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
-                    try writer.writeAll(",\"changes\":");
-                    try diff.writeChangesJson(&self.semantics, writer);
-                    if (req.include_snapshot) {
-                        try writer.writeAll(",\"snapshot\":");
-                        try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
-                    }
-                    try writer.writeAll("}\n");
                 }
+                if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+                try writer.writeAll(",\"changes\":");
+                try diff.writeChangesJson(&self.semantics, writer);
+                if (req.include_snapshot) {
+                    try writer.writeAll(",\"snapshot\":");
+                    try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
+                }
+                try writer.writeAll("}\n");
             },
         }
     }
@@ -1172,6 +1157,14 @@ pub const AgentSession = struct {
 
 pub fn writeErr(writer: *std.Io.Writer, code: []const u8) !void {
     try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{code});
+}
+
+fn testMeasureText(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+    return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
+}
+
+fn testMeasureFixed(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
+    return .{ .width = 16, .height = @floatFromInt(sz) };
 }
 
 test "maskPrivatePixels and maskedPixelAt redact secret and hide hidden regions" {
@@ -1272,13 +1265,8 @@ test "AgentSession.settle reports exact steps taken matching VirtualClock across
             return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var app = SettleApp{};
@@ -1403,16 +1391,11 @@ test "AgentSession fails closed on snapshot png/probe and export_frame when Sema
             };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var sem_fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
@@ -1658,13 +1641,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = MockApp{};
@@ -1684,7 +1661,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     // Multi-step batch: focus -> text -> adjust -> wheel -> key with chord -> custom action + inline snapshot
     try sess.handleCommandJson(
         backend.hooks(),
-        "{\"op\":\"act\",\"include_snapshot\":true,\"steps\":[{\"action\":\"focus\",\"target\":\"Search\"},{\"action\":\"text\",\"target\":\"inp.search\",\"text\":\"dune\"},{\"action\":\"adjust\",\"target\":\"Aperture\",\"delta\":0.6},{\"action\":\"wheel\",\"target\":\"btn.go\",\"dy\":-60},{\"action\":\"key\",\"key\":\"ctrl+shift+k\"},{\"action\":\"apply_preset\",\"args\":[\"macro\"]}]}",
+        "{\"op\":\"act\",\"include_snapshot\":true,\"steps\":[{\"action\":\"fo\\u0063us\",\"target\":\"Search\"},{\"action\":\"text\",\"target\":\"inp.search\",\"text\":\"dune\"},{\"action\":\"adjust\",\"target\":\"Aperture\",\"delta\":0.6},{\"action\":\"wheel\",\"target\":\"btn.go\",\"dy\":-60},{\"action\":\"key\",\"key\":\"ctrl+shift+k\"},{\"action\":\"apply_preset\",\"args\":[\"macro\"]}]}",
         &out.writer,
     );
     const r1 = out.written();
@@ -1761,13 +1738,7 @@ test "AgentSession parses overloaded top-level act steps as drag count or batch 
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = DragApp{};
@@ -1978,13 +1949,7 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
         }
     };
 
-    const measure = struct {
-        fn call(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = @as(f32, @floatFromInt(s.len * sz)) * 0.5, .height = @floatFromInt(sz) };
-        }
-    }.call;
-
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 600, .height = 400 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 600, .height = 400 }, testMeasureText, null);
     defer layout_ctx.deinit();
 
     var app = OverlayApp{};
@@ -2256,13 +2221,8 @@ test "AgentSession pairs on_batch_begin and on_batch_end across success, error, 
             return .{ .ctx = b, .render_frame = render, .viewport_info = vp, .resize = resize };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var app = TraceApp{};
@@ -2509,13 +2469,8 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
             };
         }
     };
-    const measure = struct {
-        fn call(_: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
-            return .{ .width = 16, .height = @floatFromInt(sz) };
-        }
-    }.call;
 
-    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, measure, null);
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240 }, testMeasureFixed, null);
     defer layout_ctx.deinit();
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);

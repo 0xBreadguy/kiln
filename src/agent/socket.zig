@@ -47,7 +47,7 @@ pub const ServerConfig = struct {
     /// Maximum time (ms) unsent outbound response bytes may stall without forward write progress
     /// before disconnecting the client. Enforced non-blockingly across `pollOnce` ticks (a hard
     /// total-flush cap of `10 * write_timeout_ms`, capped at 30s, also bounds trickle readers).
-    /// Values `<= 0` drop a client immediately if a write cannot complete without blocking.
+    /// Values `<= 0` disable queuing. The response must fit both the pump's budget and the socket buffer.
     write_timeout_ms: i32 = 500,
     /// Maximum response bytes sent per client per pump. Each pump also caps non-blocking send attempts.
     write_budget_bytes: usize = 512 * 1024,
@@ -208,17 +208,12 @@ pub const LiveSocketServer = struct {
         defer allocator.free(sock_name_z);
         const sock_path = try joinPathAlloc(allocator, dir_path, sock_name_z);
         errdefer allocator.free(sock_path);
-        if (sock_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+        const addr = try unixAddress(sock_path);
 
         _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
 
         const fd = try createNonBlockUnixSocket();
         errdefer _ = std.c.close(fd);
-
-        var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-        addr.family = std.posix.AF.UNIX;
-        @memcpy(addr.path[0..sock_path.len], sock_path);
-        addr.path[sock_path.len] = 0;
 
         const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
         if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;
@@ -320,7 +315,11 @@ pub const LiveSocketServer = struct {
             deadline = @min(deadline, slot.deadline());
             pfd.* = slot.pollFd();
         }
-        const wait_ms = if (deadline == std.math.maxInt(u64)) timeout_ms else @min(if (timeout_ms < 0) std.math.maxInt(i32) else timeout_ms, remainingMs(deadline));
+        var wait_ms = timeout_ms;
+        if (deadline != std.math.maxInt(u64)) {
+            const until_expiry = remainingMs(deadline);
+            if (wait_ms < 0 or until_expiry < wait_ms) wait_ms = until_expiry;
+        }
         return std.c.poll(&fds, @intCast(self.clients.items.len + 1), wait_ms) != 0 or
             (deadline != std.math.maxInt(u64) and monotonicNs() >= deadline);
     }
@@ -548,7 +547,13 @@ pub const LiveSocketServer = struct {
             const rc = sendNoSigpipe(slot.fd, data[sent..limit]);
             if (rc > 0) {
                 sent += @intCast(rc);
-            } else if (rc == 0 or (std.c.errno(rc) != .AGAIN and std.c.errno(rc) != .INTR)) return null;
+                continue;
+            }
+            if (rc == 0) return null;
+            switch (std.c.errno(rc)) {
+                .AGAIN, .INTR => continue,
+                else => return null,
+            }
         }
         slot.write_left -= sent;
         return sent;
@@ -620,7 +625,15 @@ pub fn sendLine(
     });
 }
 
-fn connectError(err: std.c.E) anyerror {
+fn unixAddress(path: []const u8) !std.c.sockaddr.un {
+    if (path.len == 0 or path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+    var addr = std.mem.zeroes(std.c.sockaddr.un);
+    addr.family = std.posix.AF.UNIX;
+    @memcpy(addr.path[0..path.len], path);
+    return addr;
+}
+
+fn connectError(err: std.c.E) error{ SocketNotFound, ConnectionRefused, ConnectTimeout, ConnectFailed } {
     return switch (err) {
         .NOENT => error.SocketNotFound,
         .CONNREFUSED => error.ConnectionRefused,
@@ -640,17 +653,12 @@ pub fn sendLineWithOptions(
         return error.UnsupportedPlatform;
     }
     const max_line_bytes = try validateMaxLineBytes(opts.max_line_bytes);
-    if (socket_path.len == 0 or socket_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+    const addr = try unixAddress(socket_path);
     try verifySocketPath(allocator, socket_path);
 
     const fd = try createNonBlockUnixSocket();
     defer _ = std.c.close(fd);
     configureNoSigpipe(fd);
-
-    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..socket_path.len], socket_path);
-    addr.path[socket_path.len] = 0;
 
     const deadline_ns: ?u64 = if (opts.timeout_ms < 0)
         null
@@ -1488,10 +1496,7 @@ fn connectTestUnixSocket(socket_path: []const u8) !std.c.fd_t {
     errdefer _ = std.c.close(fd);
     configureNoSigpipe(fd);
 
-    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..socket_path.len], socket_path);
-    addr.path[socket_path.len] = 0;
+    const addr = try unixAddress(socket_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.connect(fd, @ptrCast(&addr), addr_len) != 0) {
@@ -1507,10 +1512,7 @@ fn bindAndCloseStaleSocket(sock_path: []const u8) !void {
     const fd = try createNonBlockUnixSocket();
     defer _ = std.c.close(fd);
 
-    var addr: std.c.sockaddr.un = std.mem.zeroes(std.c.sockaddr.un);
-    addr.family = std.posix.AF.UNIX;
-    @memcpy(addr.path[0..sock_path.len], sock_path);
-    addr.path[sock_path.len] = 0;
+    const addr = try unixAddress(sock_path);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;

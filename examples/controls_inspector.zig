@@ -217,12 +217,26 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
 
     // Bottom row starts clipped outside the 120px scroll panel
     try std.testing.expect(!drv.find("item.7").?.visible);
+    const deny = struct {
+        fn allow(_: ?*anyopaque, _: session_mod.PolicyAction) bool {
+            return false;
+        }
+    }.allow;
+    drv.setPolicyGate(deny, null);
+    const refused = try drv.click("Layer 7");
+    defer allocator.free(refused);
+    try std.testing.expect(std.mem.find(u8, refused, "action_refused") != null);
+    try std.testing.expectEqual(@as(f32, 0), app.scroll.offset[1]);
+    drv.setPolicyGate(null, null);
     const clicked = try drv.click("Layer 7");
     defer allocator.free(clicked);
     try std.testing.expect(std.mem.find(u8, clicked, "\"ok\":true") != null);
     try std.testing.expect(drv.find("item.7").?.visible);
+    const frame_before = drv.session.clock.frame_index;
     const pointed = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"target\":\"Layer 7\",\"move_to\":[0.25,0.5]}");
     defer allocator.free(pointed);
+    try std.testing.expect(std.mem.find(u8, pointed, "\"ok\":true") != null);
+    try std.testing.expectEqual(frame_before + 1, drv.session.clock.frame_index);
     const box = drv.find("item.7").?.visible_bounds;
     try std.testing.expectEqual(box.x + 0.25 * box.w, drv.session.last_pointer_pos[0]);
     try std.testing.expectEqual(@as(usize, 0), drv.session.pressed_buttons.count());
