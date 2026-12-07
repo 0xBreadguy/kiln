@@ -16,8 +16,14 @@ const kiln = @import("kiln");
 const session_mod = kiln.headless.session;
 
 pub const MAX_CLIENTS: usize = 8;
-pub const MAX_LINE_BYTES: usize = 256 * 1024;
-pub const MAX_OUTBUF_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Backwards-compatible alias for `DEFAULT_MAX_LINE_BYTES`.
+pub const MAX_LINE_BYTES: usize = DEFAULT_MAX_LINE_BYTES;
+pub const DEFAULT_MAX_OUTBUF_BYTES: usize = 2 * 1024 * 1024;
+/// Backwards-compatible alias for `DEFAULT_MAX_OUTBUF_BYTES`.
+pub const MAX_OUTBUF_BYTES: usize = DEFAULT_MAX_OUTBUF_BYTES;
+pub const HARD_MAX_OUTBUF_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT_MS: i32 = 5_000;
 
 const MAX_READ_BYTES_PER_POLL: usize = 64 * 1024;
@@ -37,9 +43,42 @@ pub const ServerConfig = struct {
     /// total-flush cap of `10 * write_timeout_ms`, capped at 30s, also bounds trickle readers).
     /// Values `<= 0` drop a client immediately if a write cannot complete without blocking.
     write_timeout_ms: i32 = 500,
+    /// Maximum inbound NDJSON line length in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    /// Longer lines are discarded and answered with `{"ok":false,"error":"line_too_long"}`.
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
     /// Maximum queued unsent outbound bytes buffered per client before disconnecting it.
-    max_outbuf_bytes: usize = MAX_OUTBUF_BYTES,
+    /// When `null`, scales automatically to `@min(@max(DEFAULT_MAX_OUTBUF_BYTES, max_line_bytes *| 2), HARD_MAX_OUTBUF_BYTES)`.
+    /// Explicit values must be in `1..=HARD_MAX_OUTBUF_BYTES` (use `write_timeout_ms = 0` to disable buffering).
+    max_outbuf_bytes: ?usize = null,
 };
+
+pub const SendOptions = struct {
+    /// Total connect/write/read deadline in milliseconds (`< 0` waits indefinitely; `0` times out immediately).
+    timeout_ms: i32 = DEFAULT_TIMEOUT_MS,
+    /// Maximum accepted response line length in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
+};
+
+pub fn validateMaxLineBytes(limit: usize) error{InvalidConfig}!usize {
+    if (limit == 0 or limit > HARD_MAX_LINE_BYTES) return error.InvalidConfig;
+    return limit;
+}
+
+fn resolveMaxOutbufBytes(max_line_bytes: usize, override: ?usize) error{InvalidConfig}!usize {
+    if (override) |explicit| {
+        if (explicit == 0 or explicit > HARD_MAX_OUTBUF_BYTES) return error.InvalidConfig;
+        return explicit;
+    }
+    return @min(@max(DEFAULT_MAX_OUTBUF_BYTES, max_line_bytes *| 2), HARD_MAX_OUTBUF_BYTES);
+}
+
+/// Returns `true` when an unterminated line buffer of `prefix_len + chunk.len` bytes
+/// already exceeds `max_line_bytes` even if its final byte is a `\r` preceding `\n`.
+fn unterminatedExceedsLimit(prefix_len: usize, chunk: []const u8, max_line_bytes: usize) bool {
+    const trailing_cr: usize = @intFromBool(chunk.len > 0 and chunk[chunk.len - 1] == '\r');
+    const allowed = max_line_bytes + trailing_cr;
+    return prefix_len > allowed or chunk.len > allowed - prefix_len;
+}
 
 const ClientSlot = struct {
     fd: std.c.fd_t,
@@ -93,6 +132,7 @@ pub const LiveSocketServer = struct {
     dir_path: []u8,
     socket_path: []u8,
     write_timeout_ms: i32,
+    max_line_bytes: usize,
     max_outbuf_bytes: usize,
     clients: std.ArrayList(ClientSlot) = .empty,
 
@@ -100,6 +140,8 @@ pub const LiveSocketServer = struct {
         if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) {
             return error.UnsupportedPlatform;
         }
+        const max_line_bytes = try validateMaxLineBytes(cfg.max_line_bytes);
+        const max_outbuf_bytes = try resolveMaxOutbufBytes(max_line_bytes, cfg.max_outbuf_bytes);
 
         var safe_name_buf: [32]u8 = undefined;
         const safe_name = sanitizeAppName(cfg.app_name, &safe_name_buf);
@@ -160,7 +202,8 @@ pub const LiveSocketServer = struct {
             .dir_path = dir_path,
             .socket_path = sock_path,
             .write_timeout_ms = cfg.write_timeout_ms,
-            .max_outbuf_bytes = cfg.max_outbuf_bytes,
+            .max_line_bytes = max_line_bytes,
+            .max_outbuf_bytes = max_outbuf_bytes,
         };
     }
 
@@ -298,10 +341,14 @@ pub const LiveSocketServer = struct {
                                     client_cmds += 1;
                                     const rem = chunk[nl + 1 ..];
                                     if (rem.len > 0) {
-                                        slot.in_buf.appendSlice(self.allocator, rem) catch {
-                                            close_client = true;
-                                            break;
-                                        };
+                                        if (std.mem.findScalar(u8, rem, '\n') == null and unterminatedExceedsLimit(0, rem, self.max_line_bytes)) {
+                                            slot.oversized = true;
+                                        } else {
+                                            slot.in_buf.appendSlice(self.allocator, rem) catch {
+                                                close_client = true;
+                                                break;
+                                            };
+                                        }
                                     }
                                     if (!slot.hasPendingOut()) {
                                         if (!self.drainBufferedLines(slot, ctx, handle, &out_scratch, &handled, &client_cmds)) {
@@ -311,9 +358,15 @@ pub const LiveSocketServer = struct {
                                     }
                                 }
                             } else {
-                                if (std.mem.findScalar(u8, chunk, '\n') == null and slot.in_buf.items.len + chunk.len > MAX_LINE_BYTES) {
+                                if (std.mem.findScalar(u8, chunk, '\n') == null and
+                                    unterminatedExceedsLimit(slot.in_buf.items.len, chunk, self.max_line_bytes))
+                                {
                                     slot.oversized = true;
-                                    slot.in_buf.clearRetainingCapacity();
+                                    if (slot.in_buf.capacity > OUTBUF_SHRINK_THRESHOLD) {
+                                        slot.in_buf.clearAndFree(self.allocator);
+                                    } else {
+                                        slot.in_buf.clearRetainingCapacity();
+                                    }
                                 } else {
                                     slot.in_buf.appendSlice(self.allocator, chunk) catch {
                                         close_client = true;
@@ -365,9 +418,23 @@ pub const LiveSocketServer = struct {
         client_cmds: *usize,
     ) bool {
         while (!slot.hasPendingOut() and client_cmds.* < MAX_COMMANDS_PER_POLL and handled.* < MAX_TOTAL_COMMANDS_PER_POLL) {
-            const nl = std.mem.findScalar(u8, slot.in_buf.items, '\n') orelse break;
-            if (nl > MAX_LINE_BYTES) {
+            const nl = std.mem.findScalar(u8, slot.in_buf.items, '\n') orelse {
+                if (unterminatedExceedsLimit(0, slot.in_buf.items, self.max_line_bytes)) {
+                    slot.oversized = true;
+                    if (slot.in_buf.capacity > OUTBUF_SHRINK_THRESHOLD) {
+                        slot.in_buf.clearAndFree(self.allocator);
+                    } else {
+                        slot.in_buf.clearRetainingCapacity();
+                    }
+                }
+                break;
+            };
+            const logical_len = if (nl > 0 and slot.in_buf.items[nl - 1] == '\r') nl - 1 else nl;
+            if (logical_len > self.max_line_bytes) {
                 consumePrefix(&slot.in_buf, nl + 1);
+                if (slot.in_buf.items.len == 0 and slot.in_buf.capacity > OUTBUF_SHRINK_THRESHOLD) {
+                    slot.in_buf.clearAndFree(self.allocator);
+                }
                 if (!self.queueResponse(slot, "{\"ok\":false,\"error\":\"line_too_long\"}\n")) {
                     return false;
                 }
@@ -515,9 +582,22 @@ pub fn sendLine(
     line: []const u8,
     timeout_ms: i32,
 ) ![]u8 {
+    return sendLineWithOptions(allocator, socket_path, line, .{
+        .timeout_ms = timeout_ms,
+    });
+}
+
+/// Same as `sendLine`, with configurable `timeout_ms` and `max_line_bytes`.
+pub fn sendLineWithOptions(
+    allocator: std.mem.Allocator,
+    socket_path: []const u8,
+    line: []const u8,
+    opts: SendOptions,
+) ![]u8 {
     if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) {
         return error.UnsupportedPlatform;
     }
+    const max_line_bytes = try validateMaxLineBytes(opts.max_line_bytes);
     if (socket_path.len == 0 or socket_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
 
     const fd = try createNonBlockUnixSocket();
@@ -529,10 +609,10 @@ pub fn sendLine(
     @memcpy(addr.path[0..socket_path.len], socket_path);
     addr.path[socket_path.len] = 0;
 
-    const deadline_ns: ?u64 = if (timeout_ms < 0)
+    const deadline_ns: ?u64 = if (opts.timeout_ms < 0)
         null
     else
-        deadlineFromTimeoutMs(monotonicNs(), timeout_ms);
+        deadlineFromTimeoutMs(monotonicNs(), opts.timeout_ms);
 
     const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
     while (true) {
@@ -590,12 +670,15 @@ pub fn sendLine(
         if (n > 0) {
             const chunk = buf[0..@intCast(n)];
             if (std.mem.findScalar(u8, chunk, '\n')) |nl| {
-                if (resp.items.len + nl > MAX_LINE_BYTES) return error.ResponseTooLong;
+                const has_cr: usize = @intFromBool((nl > 0 and chunk[nl - 1] == '\r') or
+                    (nl == 0 and resp.items.len > 0 and resp.items[resp.items.len - 1] == '\r'));
+                const allowed = max_line_bytes + has_cr;
+                if (resp.items.len > allowed or nl > allowed - resp.items.len) return error.ResponseTooLong;
                 try resp.appendSlice(allocator, chunk[0..nl]);
                 got_newline = true;
                 break;
             }
-            if (resp.items.len + chunk.len > MAX_LINE_BYTES) return error.ResponseTooLong;
+            if (unterminatedExceedsLimit(resp.items.len, chunk, max_line_bytes)) return error.ResponseTooLong;
             try resp.appendSlice(allocator, chunk);
         } else if (n == 0) {
             if (resp.items.len == 0 and !got_newline) return error.UnexpectedEof;
@@ -1848,4 +1931,239 @@ test "oversized input line returns line_too_long and preserves subsequent comman
     defer alloc.free(r2);
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}", r1);
     try std.testing.expectEqualStrings("{\"ok\":true,\"echo\":\"after\"}", r2);
+}
+
+test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max_outbuf_bytes, and round-trip >256 KiB payloads" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(dir_abs);
+
+    // 1. Fail-fast config validation (zero leaks, zero invalid allocations).
+    try std.testing.expectError(error.InvalidConfig, LiveSocketServer.init(alloc, .{
+        .app_name = "badcfg",
+        .dir_override = dir_abs,
+        .max_line_bytes = 0,
+    }));
+    try std.testing.expectError(error.InvalidConfig, LiveSocketServer.init(alloc, .{
+        .app_name = "badcfg",
+        .dir_override = dir_abs,
+        .max_line_bytes = HARD_MAX_LINE_BYTES + 1,
+    }));
+    try std.testing.expectError(error.InvalidConfig, LiveSocketServer.init(alloc, .{
+        .app_name = "badcfg",
+        .dir_override = dir_abs,
+        .max_line_bytes = std.math.maxInt(usize),
+    }));
+    try std.testing.expectError(error.InvalidConfig, LiveSocketServer.init(alloc, .{
+        .app_name = "badcfg",
+        .dir_override = dir_abs,
+        .max_outbuf_bytes = 0,
+    }));
+    try std.testing.expectError(error.InvalidConfig, LiveSocketServer.init(alloc, .{
+        .app_name = "badcfg",
+        .dir_override = dir_abs,
+        .max_outbuf_bytes = HARD_MAX_OUTBUF_BYTES + 1,
+    }));
+    try std.testing.expectError(error.InvalidConfig, sendLineWithOptions(alloc, "/tmp/unused.sock", "ping", .{
+        .max_line_bytes = 0,
+    }));
+    try std.testing.expectError(error.InvalidConfig, sendLineWithOptions(alloc, "/tmp/unused.sock", "ping", .{
+        .max_line_bytes = HARD_MAX_LINE_BYTES + 1,
+    }));
+
+    // 2. Outbound buffer cap scales with max_line_bytes and stays capped at HARD_MAX_OUTBUF_BYTES.
+    {
+        var srv_4m = try LiveSocketServer.init(alloc, .{
+            .app_name = "scale4m",
+            .dir_override = dir_abs,
+            .max_line_bytes = 4 * 1024 * 1024,
+        });
+        defer srv_4m.deinit();
+        try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), srv_4m.max_line_bytes);
+        try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), srv_4m.max_outbuf_bytes);
+
+        var srv_max = try LiveSocketServer.init(alloc, .{
+            .app_name = "scalemax",
+            .dir_override = dir_abs,
+            .max_line_bytes = HARD_MAX_LINE_BYTES,
+        });
+        defer srv_max.deinit();
+        try std.testing.expectEqual(HARD_MAX_LINE_BYTES, srv_max.max_line_bytes);
+        try std.testing.expectEqual(HARD_MAX_OUTBUF_BYTES, srv_max.max_outbuf_bytes);
+    }
+
+    // 3. Round-trip a 350 KiB (> 256 KiB) request and response, and enforce client max_line_bytes.
+    {
+        var srv = try LiveSocketServer.init(alloc, .{
+            .app_name = "bigline",
+            .dir_override = dir_abs,
+            .max_line_bytes = 512 * 1024,
+        });
+        defer srv.deinit();
+
+        const Echo = struct {
+            fn handle(_: *@This(), line: []const u8, w: *std.Io.Writer) anyerror!void {
+                try w.writeAll(line);
+                try w.writeByte('\n');
+            }
+        };
+        var handler = Echo{};
+
+        const payload_len: usize = 350 * 1024;
+        const req = try alloc.alloc(u8, payload_len);
+        defer alloc.free(req);
+        @memset(req, 'K');
+        const prefix = "{\"ok\":true,\"blob\":\"";
+        const suffix = "\"}";
+        @memcpy(req[0..prefix.len], prefix);
+        @memcpy(req[req.len - suffix.len ..], suffix);
+
+        const Job = struct {
+            sock_path: []const u8,
+            req: []const u8,
+            opts: SendOptions,
+            resp: ?[]u8 = null,
+            err: ?anyerror = null,
+            done: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                defer self.done.store(true, .release);
+                self.resp = sendLineWithOptions(std.testing.allocator, self.sock_path, self.req, self.opts) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        };
+
+        // 3a. Succeeds with 512 KiB limit (and default 1 MiB limit).
+        {
+            var job = Job{
+                .sock_path = srv.path(),
+                .req = req,
+                .opts = .{ .timeout_ms = 5_000, .max_line_bytes = 512 * 1024 },
+            };
+            var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
+            var spins: usize = 0;
+            while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
+                _ = srv.pollOnceWithHandler(&handler, Echo.handle);
+                if (!job.done.load(.acquire)) {
+                    var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                    _ = std.c.poll(&pfd, 1, 2);
+                }
+            }
+            thr.join();
+            try std.testing.expect(job.err == null);
+            const resp = job.resp.?;
+            defer alloc.free(resp);
+            try std.testing.expectEqualStrings(req, resp);
+        }
+
+        // 3b. Client rejects response exceeding its configured max_line_bytes with ResponseTooLong.
+        {
+            var job = Job{
+                .sock_path = srv.path(),
+                .req = req,
+                .opts = .{ .timeout_ms = 5_000, .max_line_bytes = 64 * 1024 },
+            };
+            var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
+            var spins: usize = 0;
+            while (!job.done.load(.acquire) and spins < 1000) : (spins += 1) {
+                _ = srv.pollOnceWithHandler(&handler, Echo.handle);
+                if (!job.done.load(.acquire)) {
+                    var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                    _ = std.c.poll(&pfd, 1, 2);
+                }
+            }
+            thr.join();
+            try std.testing.expectEqual(@as(?anyerror, error.ResponseTooLong), job.err);
+            try std.testing.expect(job.resp == null);
+        }
+    }
+
+    // 4. Server enforces custom small max_line_bytes for both LF and CRLF boundaries (exact passes, +1 rejected).
+    {
+        var srv = try LiveSocketServer.init(alloc, .{
+            .app_name = "smalllim",
+            .dir_override = dir_abs,
+            .max_line_bytes = 64,
+        });
+        defer srv.deinit();
+
+        const Echo = struct {
+            fn handle(_: *@This(), line: []const u8, w: *std.Io.Writer) anyerror!void {
+                try w.print("{{\"ok\":true,\"len\":{d}}}\n", .{line.len});
+            }
+        };
+        var handler = Echo{};
+
+        const Job = struct {
+            sock_path: []const u8,
+            resps: [5]?[]u8 = .{ null, null, null, null, null },
+            err: ?anyerror = null,
+            done: std.atomic.Value(bool) = .init(false),
+            fn run(self: *@This()) void {
+                defer self.done.store(true, .release);
+                const fd = connectTestUnixSocket(self.sock_path) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                defer _ = std.c.close(fd);
+                const dl = deadlineFromTimeoutMs(monotonicNs(), 3_000);
+                // Exact 64 bytes with LF and CRLF pass; 65 bytes with LF and CRLF fail; trailing "ok" passes.
+                const exact_body: [64]u8 = @splat('a');
+                const over_body: [65]u8 = @splat('b');
+                const exact_lf = exact_body ++ "\n";
+                const exact_crlf = exact_body ++ "\r\n";
+                const over_lf = over_body ++ "\n";
+                const over_crlf = over_body ++ "\r\n";
+                const tail = "ok\n";
+                if (!writeAllDeadline(fd, exact_lf ++ exact_crlf ++ over_lf ++ over_crlf ++ tail, dl)) {
+                    self.err = error.WriteFailed;
+                    return;
+                }
+                var lines: std.ArrayList(u8) = .empty;
+                defer lines.deinit(std.testing.allocator);
+                var buf: [1024]u8 = undefined;
+                var nl_count: usize = 0;
+                while (nl_count < 5 and monotonicNs() < dl) {
+                    var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                    if (std.c.poll(&pfd, 1, 20) <= 0) continue;
+                    const n = std.c.read(fd, &buf, buf.len);
+                    if (n <= 0) break;
+                    for (buf[0..@intCast(n)]) |b| {
+                        if (b == '\n') nl_count += 1;
+                    }
+                    lines.appendSlice(std.testing.allocator, buf[0..@intCast(n)]) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                }
+                var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines.items, "\n"), '\n');
+                for (&self.resps) |*dst| {
+                    if (it.next()) |l| dst.* = std.testing.allocator.dupe(u8, l) catch null;
+                }
+            }
+        };
+        var job = Job{ .sock_path = srv.path() };
+        var thr = try std.Thread.spawn(.{}, Job.run, .{&job});
+        var spins: usize = 0;
+        while (!job.done.load(.acquire) and spins < 400) : (spins += 1) {
+            _ = srv.pollOnceWithHandler(&handler, Echo.handle);
+            if (!job.done.load(.acquire)) {
+                var pfd = [1]std.c.pollfd{.{ .fd = srv.listen_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.c.poll(&pfd, 1, 5);
+            }
+        }
+        thr.join();
+        try std.testing.expect(job.err == null);
+        defer for (job.resps) |r| if (r) |s| alloc.free(s);
+        try std.testing.expectEqualStrings("{\"ok\":true,\"len\":64}", job.resps[0].?);
+        try std.testing.expectEqualStrings("{\"ok\":true,\"len\":64}", job.resps[1].?);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}", job.resps[2].?);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}", job.resps[3].?);
+        try std.testing.expectEqualStrings("{\"ok\":true,\"len\":2}", job.resps[4].?);
+    }
 }
