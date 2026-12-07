@@ -47,7 +47,7 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln-core` | Freestanding, libc-free pure-Zig subset (`json.{cursor,scan}`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, `text.eac_r11`) that builds with zero imports on `wasm32-freestanding`. |
 | `kiln-behaviors` | Opt-in freestanding, zero-rendering interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`), zero imports on `wasm32-freestanding`. |
 | `kiln.headless` | Renderer-agnostic `AgentSession`, pure-CPU `CpuDriver` (`TestHarness`), surfaceless EGL (Linux) / headless CGL (macOS) offscreen host up to 4K+, exact rational `VirtualClock`, async PBO `ReadbackRing`, pure-Zig parallel PNG encoder, and an NDJSON `snapshot / act / seek / resize / export_frame` driver with privacy masking and policy gates. |
-| `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
+| `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) with verified directory/socket ownership, strict mode enforcement, and peer-UID checks (`SO_PEERCRED`/`getpeereid`), plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
 | `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with `text_input`, clipboard/paste, cursor hints, file drop, and 4 Hz idle event pacing. |
 
 A few highlights worth calling out:

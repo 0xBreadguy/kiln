@@ -2,9 +2,15 @@
 //!
 //! Security & hygiene invariants:
 //! - Socket directory is per-user (`$XDG_RUNTIME_DIR/kiln-agent` or `/tmp/kiln-agent-<uid>`),
-//!   opened with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`, verified owned by current UID, and locked to `0o700` via `fchmod`.
+//!   opened with `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC` (rejecting a symlink at the
+//!   final path component, non-directories, and FIFOs), verified owned by current UID, locked to
+//!   `0o700` via `fchmod`, and re-`fstat`-verified (`(st_mode & 0o077) == 0`) on `LiveSocketServer.init`,
+//!   `discoverSocket`, `cleanupStaleSockets`, and `sendLine` / `sendLineWithOptions`.
 //! - Each live instance binds `<canon_dir>/<app>-<pid>.sock` (or `/tmp/ka-<uid>/<hash64>-<pid>.sock` when
-//!   the canonical path would exceed `sockaddr.un.path`), locked to `0o600` (`FD_CLOEXEC` + `O_NONBLOCK` + SIGPIPE-safe).
+//!   the canonical path would exceed `sockaddr.un.path`), verified via `fstatat(AT_SYMLINK_NOFOLLOW)` inside
+//!   the verified directory fd, locked to `0o600` (`fchmodat` + post-chmod `stat` verification), unlinked
+//!   via verified `dir_fd` + inode match on `deinit`, and checked for matching peer UID (`SO_PEERCRED` on
+//!   Linux, `getpeereid` on Darwin/BSD, fail-closed elsewhere) on both client connect and server accept.
 //! - Stale sockets left behind by crashed PIDs (`kill(pid, 0) == ESRCH`) are pruned automatically
 //!   via `unlinkat` relative to the verified directory fd.
 //! - `pollOnce` is strictly non-blocking (`poll(..., 0)`, non-blocking reads & `POLL.OUT`-driven
@@ -129,6 +135,9 @@ const ClientSlot = struct {
 pub const LiveSocketServer = struct {
     allocator: std.mem.Allocator,
     listen_fd: std.c.fd_t,
+    owner_uid: std.c.uid_t,
+    socket_dev: u64,
+    socket_ino: u64,
     dir_path: []u8,
     socket_path: []u8,
     write_timeout_ms: i32,
@@ -148,13 +157,17 @@ pub const LiveSocketServer = struct {
 
         const requested_dir = try resolveSocketDir(allocator, cfg.dir_override);
         defer allocator.free(requested_dir);
-        try ensureSecureDir(allocator, requested_dir);
+        var req_vdir = try ensureSecureDir(allocator, requested_dir);
+        defer req_vdir.close();
 
         const canon_dir = try canonicalizeDirAlloc(allocator, requested_dir);
         defer allocator.free(canon_dir);
+        var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return error.InsecureSocketDir;
+        defer canon_vdir.close();
+        if (!canon_vdir.sameInode(req_vdir)) return error.InsecureSocketDir;
 
         // Always prune any stale direct sockets in the canonical requested directory.
-        cleanupStaleSocketsInDir(allocator, canon_dir, safe_name, false);
+        cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
 
         const use_fallback = needsLongPathFallback(canon_dir, safe_name);
         const dir_path = if (use_fallback)
@@ -163,22 +176,27 @@ pub const LiveSocketServer = struct {
             try allocator.dupe(u8, canon_dir);
         errdefer allocator.free(dir_path);
 
+        var fb_vdir: ?VerifiedDir = null;
+        defer if (fb_vdir) |*d| d.close();
+
         const pid: i32 = std.c.getpid();
+        const my_uid = std.c.getuid();
         var fb_prefix_buf: [16]u8 = undefined;
         const bind_prefix = if (use_fallback) blk: {
-            try ensureSecureDir(allocator, dir_path);
+            fb_vdir = try ensureSecureDir(allocator, dir_path);
             const p = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
-            cleanupStaleSocketsInDir(allocator, dir_path, p, true);
+            cleanupStaleSocketsInFd(fb_vdir.?.fd, p);
             break :blk p;
         } else safe_name;
 
-        const sock_path = try formatSocketPathAlloc(allocator, dir_path, bind_prefix, pid);
+        const bind_dir_fd = if (fb_vdir) |d| d.fd else canon_vdir.fd;
+        const sock_name_z = try std.fmt.allocPrintSentinel(allocator, "{s}-{d}.sock", .{ bind_prefix, pid }, 0);
+        defer allocator.free(sock_name_z);
+        const sock_path = try joinPathAlloc(allocator, dir_path, sock_name_z);
         errdefer allocator.free(sock_path);
         if (sock_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
 
-        const sock_z = try allocator.dupeSentinel(u8, sock_path, 0);
-        defer allocator.free(sock_z);
-        _ = std.c.unlink(sock_z);
+        _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
 
         const fd = try createNonBlockUnixSocket();
         errdefer _ = std.c.close(fd);
@@ -190,15 +208,36 @@ pub const LiveSocketServer = struct {
 
         const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
         if (std.c.bind(fd, @ptrCast(&addr), addr_len) != 0) return error.SocketBindFailed;
-        errdefer _ = std.c.unlink(sock_z);
+        errdefer _ = std.c.unlinkat(bind_dir_fd, sock_name_z, 0);
 
-        // Lock the socket node to owner-only read/write before listening.
-        if (std.c.chmod(sock_z, 0o600) != 0) return error.SocketChmodFailed;
+        // Verify the bound socket landed inside our verified directory fd before chmod/listen.
+        const pre_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.InsecureSocketDir;
+        if ((pre_st.mode & std.c.S.IFMT) != std.c.S.IFSOCK or pre_st.uid != my_uid) {
+            return error.InsecureSocketDir;
+        }
+
+        // Lock the socket node to owner-only read/write and verify the mode actually took effect.
+        const fchmod_flags: c_uint = if (builtin.os.tag != .linux and @hasDecl(std.c.AT, "SYMLINK_NOFOLLOW"))
+            std.c.AT.SYMLINK_NOFOLLOW
+        else
+            0;
+        if (std.c.fchmodat(bind_dir_fd, sock_name_z, 0o600, fchmod_flags) != 0) return error.SocketChmodFailed;
+        const post_st = statAtNoFollow(bind_dir_fd, sock_name_z) catch return error.SocketChmodFailed;
+        if (!post_st.sameInode(pre_st) or
+            (post_st.mode & std.c.S.IFMT) != std.c.S.IFSOCK or
+            post_st.uid != my_uid or
+            (post_st.mode & 0o077) != 0)
+        {
+            return error.SocketChmodFailed;
+        }
         if (std.c.listen(fd, 8) != 0) return error.SocketListenFailed;
 
         return .{
             .allocator = allocator,
             .listen_fd = fd,
+            .owner_uid = my_uid,
+            .socket_dev = post_st.dev,
+            .socket_ino = post_st.ino,
             .dir_path = dir_path,
             .socket_path = sock_path,
             .write_timeout_ms = cfg.write_timeout_ms,
@@ -211,10 +250,22 @@ pub const LiveSocketServer = struct {
         for (self.clients.items) |*slot| slot.deinit(self.allocator);
         self.clients.deinit(self.allocator);
         _ = std.c.close(self.listen_fd);
-        if (self.allocator.dupeSentinel(u8, self.socket_path, 0)) |sock_z| {
-            _ = std.c.unlink(sock_z);
-            self.allocator.free(sock_z);
-        } else |_| {}
+        if (openVerifiedDir(self.allocator, self.dir_path)) |vdir_val| {
+            var vdir = vdir_val;
+            defer vdir.close();
+            const base = std.fs.path.basename(self.socket_path);
+            if (self.allocator.dupeSentinel(u8, base, 0)) |base_z| {
+                defer self.allocator.free(base_z);
+                if (statAtNoFollow(vdir.fd, base_z)) |st| {
+                    if ((st.mode & std.c.S.IFMT) == std.c.S.IFSOCK and
+                        st.dev == self.socket_dev and
+                        st.ino == self.socket_ino)
+                    {
+                        _ = std.c.unlinkat(vdir.fd, base_z, 0);
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
         self.allocator.free(self.socket_path);
         self.allocator.free(self.dir_path);
     }
@@ -561,6 +612,10 @@ pub const LiveSocketServer = struct {
                 _ = std.c.close(cfd);
                 continue;
             }
+            if (!peerUidMatches(cfd, self.owner_uid)) {
+                _ = std.c.close(cfd);
+                continue;
+            }
             configureAcceptedSocket(cfd) catch {
                 _ = std.c.close(cfd);
                 continue;
@@ -599,6 +654,7 @@ pub fn sendLineWithOptions(
     }
     const max_line_bytes = try validateMaxLineBytes(opts.max_line_bytes);
     if (socket_path.len == 0 or socket_path.len > MAX_SUN_PATH) return error.SocketPathTooLong;
+    try verifySocketPath(allocator, socket_path);
 
     const fd = try createNonBlockUnixSocket();
     defer _ = std.c.close(fd);
@@ -647,6 +703,9 @@ pub fn sendLineWithOptions(
         }
         break;
     }
+
+    // Verify the connected peer's effective UID matches ours before transmitting any data.
+    if (!peerUidMatches(fd, std.c.getuid())) return error.InsecureSocket;
 
     const trimmed = std.mem.trimEnd(u8, line, "\r\n");
     if (!writeAllDeadline(fd, trimmed, deadline_ns) or !writeAllDeadline(fd, "\n", deadline_ns)) {
@@ -706,14 +765,17 @@ pub fn discoverSocket(allocator: std.mem.Allocator, app_name: []const u8, dir_ov
     const requested_dir = try resolveSocketDir(allocator, dir_override);
     defer allocator.free(requested_dir);
 
-    // Reject missing, non-directory, symlinked, or other-UID target directories before resolving realpath.
-    const req_fd = openVerifiedDir(allocator, requested_dir, false) orelse return error.NoLiveSocket;
-    _ = std.c.close(req_fd);
+    // Reject missing, non-directory, symlinked, other-UID, or group/world-accessible directories before realpath.
+    var req_vdir = openVerifiedDir(allocator, requested_dir) orelse return error.NoLiveSocket;
+    defer req_vdir.close();
 
     const canon_dir = try canonicalizeDirAlloc(allocator, requested_dir);
     defer allocator.free(canon_dir);
+    var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return error.NoLiveSocket;
+    defer canon_vdir.close();
+    if (!canon_vdir.sameInode(req_vdir)) return error.NoLiveSocket;
 
-    cleanupStaleSocketsInDir(allocator, canon_dir, safe_name, false);
+    cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
 
     const fb_dir = try fallbackDirAlloc(allocator);
     defer allocator.free(fb_dir);
@@ -721,20 +783,26 @@ pub fn discoverSocket(allocator: std.mem.Allocator, app_name: []const u8, dir_ov
     const fb_prefix = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
 
     if (needsLongPathFallback(canon_dir, safe_name)) {
-        cleanupStaleSocketsInDir(allocator, fb_dir, fb_prefix, true);
-        if (try scanDirForLiveSocket(allocator, fb_dir, fb_prefix, true)) |found| {
+        var fb_vdir = openVerifiedDir(allocator, fb_dir) orelse return error.NoLiveSocket;
+        defer fb_vdir.close();
+        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
+        if (try scanDirFdForLiveSocket(allocator, fb_vdir.fd, fb_dir, fb_prefix)) |found| {
             return found;
         }
         return error.NoLiveSocket;
     }
 
-    if (try scanDirForLiveSocket(allocator, canon_dir, safe_name, false)) |found| {
+    if (try scanDirFdForLiveSocket(allocator, canon_vdir.fd, canon_dir, safe_name)) |found| {
         return found;
     }
     // Also check fallback dir for the unique hashed prefix in case an older or aliased instance used it.
-    cleanupStaleSocketsInDir(allocator, fb_dir, fb_prefix, true);
-    if (try scanDirForLiveSocket(allocator, fb_dir, fb_prefix, true)) |found| {
-        return found;
+    if (openVerifiedDir(allocator, fb_dir)) |fb_val| {
+        var fb_vdir = fb_val;
+        defer fb_vdir.close();
+        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
+        if (try scanDirFdForLiveSocket(allocator, fb_vdir.fd, fb_dir, fb_prefix)) |found| {
+            return found;
+        }
     }
     return error.NoLiveSocket;
 }
@@ -747,19 +815,26 @@ pub fn cleanupStaleSockets(allocator: std.mem.Allocator, dir_path: []const u8, a
     const safe_name = sanitizeAppName(app_name, &safe_buf);
     const norm_dir = trimTrailingSlashes(dir_path);
 
-    const req_fd = openVerifiedDir(allocator, norm_dir, false) orelse return;
-    _ = std.c.close(req_fd);
+    var req_vdir = openVerifiedDir(allocator, norm_dir) orelse return;
+    defer req_vdir.close();
 
     const canon_dir = canonicalizeDirAlloc(allocator, norm_dir) catch return;
     defer allocator.free(canon_dir);
+    var canon_vdir = openVerifiedDir(allocator, canon_dir) orelse return;
+    defer canon_vdir.close();
+    if (!canon_vdir.sameInode(req_vdir)) return;
 
-    cleanupStaleSocketsInDir(allocator, canon_dir, safe_name, false);
+    cleanupStaleSocketsInFd(canon_vdir.fd, safe_name);
 
     const fb_dir = fallbackDirAlloc(allocator) catch return;
     defer allocator.free(fb_dir);
     var fb_prefix_buf: [16]u8 = undefined;
     const fb_prefix = fallbackPrefix(canon_dir, safe_name, &fb_prefix_buf);
-    cleanupStaleSocketsInDir(allocator, fb_dir, fb_prefix, true);
+    if (openVerifiedDir(allocator, fb_dir)) |fb_val| {
+        var fb_vdir = fb_val;
+        defer fb_vdir.close();
+        cleanupStaleSocketsInFd(fb_vdir.fd, fb_prefix);
+    }
 }
 
 pub fn resolveSocketDir(allocator: std.mem.Allocator, dir_override: ?[]const u8) ![]u8 {
@@ -830,38 +905,89 @@ fn canonicalizeDirAlloc(allocator: std.mem.Allocator, dir_path: []const u8) ![]u
 }
 
 const StatInfo = struct {
+    dev: u64,
+    ino: u64,
     uid: std.c.uid_t,
     mode: u32,
+
+    fn sameInode(self: StatInfo, other: StatInfo) bool {
+        return self.dev == other.dev and self.ino == other.ino;
+    }
 };
+
+const VerifiedDir = struct {
+    fd: std.c.fd_t,
+    st: StatInfo,
+
+    fn close(self: *VerifiedDir) void {
+        _ = std.c.close(self.fd);
+    }
+
+    fn sameInode(self: VerifiedDir, other: VerifiedDir) bool {
+        return self.st.sameInode(other.st);
+    }
+};
+
+fn statInfoFromCStat(st: std.c.Stat) StatInfo {
+    const dev_u64: u64 = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed)
+        @bitCast(@as(i64, st.dev))
+    else
+        @intCast(st.dev);
+    return .{
+        .dev = dev_u64,
+        .ino = @intCast(st.ino),
+        .uid = st.uid,
+        .mode = st.mode,
+    };
+}
 
 fn statFd(fd: std.c.fd_t) !StatInfo {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
-        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true };
+        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .INO = true };
         const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx);
         if (std.os.linux.errno(rc) != .SUCCESS) return error.StatFailed;
-        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return error.StatFailed;
-        return .{ .uid = stx.uid, .mode = stx.mode };
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID or !stx.mask.INO) return error.StatFailed;
+        return .{
+            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+            .ino = stx.ino,
+            .uid = stx.uid,
+            .mode = stx.mode,
+        };
     } else {
         var st: std.c.Stat = undefined;
         if (std.c.fstat(fd, &st) != 0) return error.StatFailed;
-        return .{ .uid = st.uid, .mode = st.mode };
+        return statInfoFromCStat(st);
     }
 }
 
-fn statAtNoFollow(dir_fd: std.c.fd_t, name_z: [*:0]const u8) !StatInfo {
+fn statAtNoFollowDetailed(dir_fd: std.c.fd_t, name_z: [*:0]const u8) error{ FileNotFound, StatFailed }!StatInfo {
     if (builtin.os.tag == .linux) {
         var stx: std.os.linux.Statx = undefined;
-        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true };
+        const mask = std.os.linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .INO = true };
         const rc = std.os.linux.statx(dir_fd, name_z, std.os.linux.AT.SYMLINK_NOFOLLOW, mask, &stx);
-        if (std.os.linux.errno(rc) != .SUCCESS) return error.StatFailed;
-        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return error.StatFailed;
-        return .{ .uid = stx.uid, .mode = stx.mode };
+        const e = std.os.linux.errno(rc);
+        if (e == .NOENT) return error.FileNotFound;
+        if (e != .SUCCESS) return error.StatFailed;
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID or !stx.mask.INO) return error.StatFailed;
+        return .{
+            .dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+            .ino = stx.ino,
+            .uid = stx.uid,
+            .mode = stx.mode,
+        };
     } else {
         var st: std.c.Stat = undefined;
-        if (std.c.fstatat(dir_fd, name_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.StatFailed;
-        return .{ .uid = st.uid, .mode = st.mode };
+        if (std.c.fstatat(dir_fd, name_z, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+            if (std.c.errno(-1) == .NOENT) return error.FileNotFound;
+            return error.StatFailed;
+        }
+        return statInfoFromCStat(st);
     }
+}
+
+fn statAtNoFollow(dir_fd: std.c.fd_t, name_z: [*:0]const u8) error{StatFailed}!StatInfo {
+    return statAtNoFollowDetailed(dir_fd, name_z) catch return error.StatFailed;
 }
 
 const DirIter = if (builtin.os.tag == .linux) struct {
@@ -917,37 +1043,56 @@ const DirIter = if (builtin.os.tag == .linux) struct {
     }
 };
 
-fn openVerifiedDir(allocator: std.mem.Allocator, dir_path: []const u8, require_strict_mode: bool) ?std.c.fd_t {
+const OpenVerifiedDirError = error{
+    OutOfMemory,
+    NotFound,
+    Insecure,
+};
+
+fn openVerifiedDirDetailed(allocator: std.mem.Allocator, dir_path: []const u8) OpenVerifiedDirError!VerifiedDir {
     const norm = trimTrailingSlashes(dir_path);
-    const dir_z = allocator.dupeSentinel(u8, norm, 0) catch return null;
+    if (norm.len == 0 or std.mem.findScalar(u8, norm, 0) != null) return error.Insecure;
+    const dir_z = try allocator.dupeSentinel(u8, norm, 0);
     defer allocator.free(dir_z);
 
     const fd = std.c.open(dir_z, .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
         .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    });
+    if (fd < 0) {
+        if (std.c.errno(-1) == .NOENT) return error.NotFound;
+        return error.Insecure;
+    }
+    errdefer _ = std.c.close(fd);
+
+    const st = statFd(fd) catch return error.Insecure;
+    if ((st.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.Insecure;
+    if (st.uid != std.c.getuid()) return error.Insecure;
+    if ((st.mode & 0o077) != 0) return error.Insecure;
+    return .{ .fd = fd, .st = st };
+}
+
+fn openVerifiedDir(allocator: std.mem.Allocator, dir_path: []const u8) ?VerifiedDir {
+    return openVerifiedDirDetailed(allocator, dir_path) catch null;
+}
+
+fn openIterDirFd(dir_fd: std.c.fd_t) ?std.c.fd_t {
+    const fd = std.c.openat(dir_fd, ".", .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NONBLOCK = true,
         .CLOEXEC = true,
     });
     if (fd < 0) return null;
-
-    const st = statFd(fd) catch {
-        _ = std.c.close(fd);
-        return null;
-    };
-    const is_dir = (st.mode & std.c.S.IFMT) == std.c.S.IFDIR;
-    if (!is_dir or st.uid != std.c.getuid()) {
-        _ = std.c.close(fd);
-        return null;
-    }
-    if (require_strict_mode and (st.mode & 0o077) != 0) {
-        _ = std.c.close(fd);
-        return null;
-    }
     return fd;
 }
 
-fn ensureSecureDir(allocator: std.mem.Allocator, dir_path: []const u8) !void {
+fn ensureSecureDir(allocator: std.mem.Allocator, dir_path: []const u8) !VerifiedDir {
     const norm = trimTrailingSlashes(dir_path);
+    if (norm.len == 0 or std.mem.findScalar(u8, norm, 0) != null) return error.InsecureSocketDir;
     const dir_z = try allocator.dupeSentinel(u8, norm, 0);
     defer allocator.free(dir_z);
 
@@ -955,20 +1100,90 @@ fn ensureSecureDir(allocator: std.mem.Allocator, dir_path: []const u8) !void {
         const e = std.c.errno(-1);
         if (e != .EXIST) return error.DirCreateFailed;
     }
-    // Opening with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC rejects symlinks and non-directories atomically.
+    // Opening with O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC rejects symlinks, FIFOs, and non-directories atomically.
     const fd = std.c.open(dir_z, .{
         .ACCMODE = .RDONLY,
         .DIRECTORY = true,
         .NOFOLLOW = true,
+        .NONBLOCK = true,
         .CLOEXEC = true,
     });
     if (fd < 0) return error.InsecureSocketDir;
-    defer _ = std.c.close(fd);
+    errdefer _ = std.c.close(fd);
 
+    const my_uid = std.c.getuid();
     const st = statFd(fd) catch return error.DirStatFailed;
     if ((st.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.InsecureSocketDir;
-    if (st.uid != std.c.getuid()) return error.InsecureSocketDir;
+    if (st.uid != my_uid) return error.InsecureSocketDir;
     if (std.c.fchmod(fd, 0o700) != 0) return error.InsecureSocketDir;
+
+    // Re-stat the opened fd after fchmod to reject filesystems where fchmod succeeds as a no-op.
+    const st_after = statFd(fd) catch return error.DirStatFailed;
+    if ((st_after.mode & std.c.S.IFMT) != std.c.S.IFDIR) return error.InsecureSocketDir;
+    if (st_after.uid != my_uid) return error.InsecureSocketDir;
+    if ((st_after.mode & 0o077) != 0) return error.InsecureSocketDir;
+    return .{ .fd = fd, .st = st_after };
+}
+
+fn verifySocketPath(allocator: std.mem.Allocator, socket_path: []const u8) !void {
+    if (std.mem.findScalar(u8, socket_path, 0) != null) return error.InsecureSocket;
+    if (socket_path[socket_path.len - 1] == '/') return error.InsecureSocket;
+
+    const parent_dir = std.fs.path.dirname(socket_path) orelse ".";
+    const base_name = std.fs.path.basename(socket_path);
+    if (base_name.len == 0 or std.mem.eql(u8, base_name, ".") or std.mem.eql(u8, base_name, "..")) {
+        return error.InsecureSocket;
+    }
+
+    var parent_vdir = openVerifiedDirDetailed(allocator, parent_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => return error.ConnectFailed,
+        error.Insecure => return error.InsecureSocket,
+    };
+    defer parent_vdir.close();
+
+    const base_z = try allocator.dupeSentinel(u8, base_name, 0);
+    defer allocator.free(base_z);
+
+    const est = statAtNoFollowDetailed(parent_vdir.fd, base_z) catch |err| switch (err) {
+        error.FileNotFound => return error.ConnectFailed,
+        error.StatFailed => return error.InsecureSocket,
+    };
+    if ((est.mode & std.c.S.IFMT) != std.c.S.IFSOCK) return error.InsecureSocket;
+    if (est.uid != std.c.getuid()) return error.InsecureSocket;
+    if ((est.mode & 0o077) != 0) return error.InsecureSocket;
+}
+
+fn peerUidMatches(fd: std.c.fd_t, expected_uid: std.c.uid_t) bool {
+    if (builtin.os.tag == .linux) {
+        const Ucred = extern struct {
+            pid: std.c.pid_t,
+            uid: std.c.uid_t,
+            gid: std.c.gid_t,
+        };
+        var cred: Ucred = undefined;
+        var len: std.c.socklen_t = @sizeOf(Ucred);
+        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.PEERCRED, &cred, &len) != 0) {
+            return false;
+        }
+        return len == @sizeOf(Ucred) and cred.uid == expected_uid;
+    } else if (builtin.os.tag.isDarwin() or
+        builtin.os.tag == .freebsd or
+        builtin.os.tag == .openbsd or
+        builtin.os.tag == .netbsd or
+        builtin.os.tag == .dragonfly)
+    {
+        const bsd = struct {
+            extern "c" fn getpeereid(s: std.c.fd_t, euid: *std.c.uid_t, egid: *std.c.gid_t) c_int;
+        };
+        var euid: std.c.uid_t = 0;
+        var egid: std.c.gid_t = 0;
+        if (bsd.getpeereid(fd, &euid, &egid) != 0) return false;
+        return euid == expected_uid;
+    } else {
+        // Fail closed on platforms without a verified peer-credential query.
+        return false;
+    }
 }
 
 fn parseSocketPid(entry_name: []const u8, prefix: []const u8) ?i32 {
@@ -986,14 +1201,9 @@ fn parseSocketPid(entry_name: []const u8, prefix: []const u8) ?i32 {
     return pid;
 }
 
-fn cleanupStaleSocketsInDir(
-    allocator: std.mem.Allocator,
-    dir_path: []const u8,
-    prefix: []const u8,
-    require_strict_mode: bool,
-) void {
-    const dir_fd = openVerifiedDir(allocator, dir_path, require_strict_mode) orelse return;
-    var iter = DirIter.init(dir_fd) orelse return;
+fn cleanupStaleSocketsInFd(dir_fd: std.c.fd_t, prefix: []const u8) void {
+    const iter_fd = openIterDirFd(dir_fd) orelse return;
+    var iter = DirIter.init(iter_fd) orelse return;
     defer iter.deinit();
 
     const self_pid = std.c.getpid();
@@ -1010,14 +1220,14 @@ fn cleanupStaleSocketsInDir(
     }
 }
 
-fn scanDirForLiveSocket(
+fn scanDirFdForLiveSocket(
     allocator: std.mem.Allocator,
+    dir_fd: std.c.fd_t,
     dir_path: []const u8,
     prefix: []const u8,
-    require_strict_mode: bool,
 ) !?[]u8 {
-    const dir_fd = openVerifiedDir(allocator, dir_path, require_strict_mode) orelse return null;
-    var iter = DirIter.init(dir_fd) orelse return null;
+    const iter_fd = openIterDirFd(dir_fd) orelse return null;
+    var iter = DirIter.init(iter_fd) orelse return null;
     defer iter.deinit();
 
     const my_uid = std.c.getuid();
@@ -1032,6 +1242,7 @@ fn scanDirForLiveSocket(
         const est = statAtNoFollow(iter.fd, name_z) catch continue;
         if ((est.mode & std.c.S.IFMT) != std.c.S.IFSOCK) continue;
         if (est.uid != my_uid) continue;
+        if ((est.mode & 0o077) != 0) continue;
         if (pid >= best_pid) {
             const candidate = try joinPathAlloc(allocator, dir_path, name);
             if (best_name) |old| allocator.free(old);
@@ -1341,7 +1552,8 @@ test "deep-path fallback preserves discoverSocket symmetry, isolates directories
 
     const fb_dir = try fallbackDirAlloc(alloc);
     defer alloc.free(fb_dir);
-    try ensureSecureDir(alloc, fb_dir);
+    var fb_init_dir = try ensureSecureDir(alloc, fb_dir);
+    fb_init_dir.close();
 
     var pref_a_buf: [16]u8 = undefined;
     var pref_b_buf: [16]u8 = undefined;
@@ -1363,10 +1575,12 @@ test "deep-path fallback preserves discoverSocket symmetry, isolates directories
     try bindAndCloseStaleSocket(stale_fb_b);
 
     // Public cleanupStaleSockets must prune dir_a's fallback socket while leaving dir_b's intact.
-    try ensureSecureDir(alloc, dir_a);
+    var dir_a_init = try ensureSecureDir(alloc, dir_a);
+    dir_a_init.close();
     cleanupStaleSockets(alloc, dir_a, "sameapp");
-    const fb_fd = openVerifiedDir(alloc, fb_dir, true).?;
-    defer _ = std.c.close(fb_fd);
+    var fb_vdir = openVerifiedDir(alloc, fb_dir).?;
+    defer fb_vdir.close();
+    const fb_fd = fb_vdir.fd;
     const base_a_z = try alloc.dupeSentinel(u8, std.fs.path.basename(stale_fb_a), 0);
     defer alloc.free(base_a_z);
     const base_b_z = try alloc.dupeSentinel(u8, std.fs.path.basename(stale_fb_b), 0);
@@ -1430,7 +1644,8 @@ test "aliased and non-canonical directory paths resolve symmetrically and stay c
         try long_alias.appendSlice(alloc, "/.");
     }
 
-    try ensureSecureDir(alloc, base_short);
+    var base_vdir = try ensureSecureDir(alloc, base_short);
+    base_vdir.close();
     var srv = try LiveSocketServer.init(alloc, .{
         .app_name = "aliastest",
         .dir_override = long_alias.items,
@@ -1487,7 +1702,8 @@ test "symlinked socket directory and init error paths reject cleanly without lea
     defer alloc.free(fail_dir);
     const fail_dir_z = try alloc.dupeSentinel(u8, fail_dir, 0);
     defer alloc.free(fail_dir_z);
-    try ensureSecureDir(alloc, fail_dir);
+    var fail_vdir = try ensureSecureDir(alloc, fail_dir);
+    fail_vdir.close();
     defer _ = std.c.rmdir(fail_dir_z);
 
     const canon_fail = try canonicalizeDirAlloc(alloc, fail_dir);
@@ -1838,6 +2054,7 @@ test "max_outbuf_bytes cap, abrupt peer close (SIGPIPE safety), and early EOF ha
         }
         thr.join();
         try std.testing.expect(rj.err != null);
+        try std.testing.expect(rj.err.? != error.InsecureSocket);
     }
 }
 
@@ -2165,5 +2382,306 @@ test "LiveSocketServer and sendLineWithOptions validate config bounds, scale max
         try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}", job.resps[2].?);
         try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"line_too_long\"}", job.resps[3].?);
         try std.testing.expectEqualStrings("{\"ok\":true,\"len\":2}", job.resps[4].?);
+    }
+}
+
+test "ensureSecureDir tightens permissive owned dirs and rejects symlinks, non-dirs, and invalid paths" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root_abs);
+
+    // 1. Owned 0o755 and 0o777 directories are tightened to 0o700 and re-verified.
+    inline for (.{
+        .{ "perm755", @as(std.c.mode_t, 0o755) },
+        .{ "perm777", @as(std.c.mode_t, 0o777) },
+    }) |case| {
+        const dir_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root_abs, case[0] });
+        defer alloc.free(dir_path);
+        const dir_z = try alloc.dupeSentinel(u8, dir_path, 0);
+        defer alloc.free(dir_z);
+
+        try std.testing.expectEqual(@as(c_int, 0), std.c.mkdir(dir_z, 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z, case[1]));
+
+        var vdir = try ensureSecureDir(alloc, dir_path);
+        defer vdir.close();
+        try std.testing.expectEqual(@as(u32, 0), vdir.st.mode & 0o077);
+        try std.testing.expectEqual(@as(u32, 0o700), vdir.st.mode & 0o777);
+        try std.testing.expectEqual(std.c.getuid(), vdir.st.uid);
+
+        const st = try statFd(vdir.fd);
+        try std.testing.expectEqual(@as(u32, 0), st.mode & 0o077);
+        try std.testing.expectEqual(@as(u32, 0o700), st.mode & 0o777);
+    }
+
+    // 2. Non-directory (regular file) is rejected.
+    {
+        var f = try tmp.dir.createFile(io, "not_a_dir", .{});
+        f.close(io);
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/not_a_dir", .{root_abs});
+        defer alloc.free(file_path);
+        try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, file_path));
+    }
+
+    // 3. Symlink to a real directory (with or without trailing slash) is rejected.
+    {
+        try tmp.dir.createDirPath(io, "target_dir");
+        try tmp.dir.symLink(io, "target_dir", "sym_dir", .{ .is_directory = true });
+        const sym_path = try std.fmt.allocPrint(alloc, "{s}/sym_dir", .{root_abs});
+        defer alloc.free(sym_path);
+        const sym_slash = try std.fmt.allocPrint(alloc, "{s}/sym_dir/", .{root_abs});
+        defer alloc.free(sym_slash);
+        try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, sym_path));
+        try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, sym_slash));
+    }
+
+    // 4. FIFO at the socket-dir path is rejected immediately without blocking (O_NONBLOCK | O_DIRECTORY).
+    {
+        const posix = struct {
+            extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        };
+        const fifo_path = try std.fmt.allocPrintSentinel(alloc, "{s}/dir_fifo", .{root_abs}, 0);
+        defer alloc.free(fifo_path);
+        try std.testing.expectEqual(@as(c_int, 0), posix.mkfifo(fifo_path, 0o600));
+        try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, fifo_path));
+        try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "fifotest", fifo_path));
+    }
+
+    // 5. Empty path and embedded NUL are rejected.
+    // Note: cross-UID ownership rejection and no-op fchmod filesystems require root/special mounts
+    // and are enforced by the st.uid != my_uid and post-fchmod (st_after.mode & 0o077) != 0 checks.
+    try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, ""));
+    try std.testing.expectError(error.InsecureSocketDir, ensureSecureDir(alloc, "/tmp/kiln\x00bad"));
+}
+
+test "discoverSocket, cleanupStaleSockets, and sendLine reject permissive dirs, permissive sockets, and symlinks" {
+    const alloc = std.testing.allocator;
+
+    // Use a short /tmp path so the server binds directly in sockdir (exercising the direct non-fallback path).
+    const base_root = try std.fmt.allocPrint(alloc, "/tmp/kiln-sec-{d}", .{std.c.getpid()});
+    defer alloc.free(base_root);
+    const base_root_z = try alloc.dupeSentinel(u8, base_root, 0);
+    defer alloc.free(base_root_z);
+    var root_vdir = try ensureSecureDir(alloc, base_root);
+    root_vdir.close();
+    defer _ = std.c.rmdir(base_root_z);
+
+    const dir_raw = try std.fmt.allocPrint(alloc, "{s}/d", .{base_root});
+    defer alloc.free(dir_raw);
+    const dir_raw_z = try alloc.dupeSentinel(u8, dir_raw, 0);
+    defer alloc.free(dir_raw_z);
+    var raw_vdir = try ensureSecureDir(alloc, dir_raw);
+    raw_vdir.close();
+    defer _ = std.c.rmdir(dir_raw_z);
+
+    const dir_abs = try canonicalizeDirAlloc(alloc, dir_raw);
+    defer alloc.free(dir_abs);
+    const dir_z = try alloc.dupeSentinel(u8, dir_abs, 0);
+    defer alloc.free(dir_z);
+
+    var srv = try LiveSocketServer.init(alloc, .{
+        .app_name = "secapp",
+        .dir_override = dir_abs,
+    });
+    defer srv.deinit();
+
+    // Ensure this test genuinely exercises the direct (non-fallback) directory path.
+    try std.testing.expect(std.mem.startsWith(u8, srv.path(), dir_abs));
+
+    const sock_z = try alloc.dupeSentinel(u8, srv.path(), 0);
+    defer alloc.free(sock_z);
+    defer {
+        _ = std.c.chmod(dir_z, 0o700);
+        _ = std.c.chmod(sock_z, 0o600);
+    }
+
+    // Verify server locked both directory (0o700) and socket node (0o600).
+    {
+        var vdir = openVerifiedDir(alloc, dir_abs).?;
+        defer vdir.close();
+        try std.testing.expectEqual(@as(u32, 0), vdir.st.mode & 0o077);
+        const base_z = try alloc.dupeSentinel(u8, std.fs.path.basename(srv.path()), 0);
+        defer alloc.free(base_z);
+        const sst = try statAtNoFollow(vdir.fd, base_z);
+        try std.testing.expectEqual(@as(u32, std.c.S.IFSOCK), sst.mode & std.c.S.IFMT);
+        try std.testing.expectEqual(@as(u32, 0), sst.mode & 0o077);
+        try std.testing.expectEqual(@as(u32, 0o600), sst.mode & 0o777);
+    }
+
+    // Baseline: discoverSocket finds the live socket cleanly.
+    {
+        const found = try discoverSocket(alloc, "secapp", dir_abs);
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings(srv.path(), found);
+    }
+
+    // 1. Permissive directory modes (0o755, 0o777, 0o770, 0o701) are rejected by discoverSocket,
+    //    sendLine, and cleanupStaleSockets.
+    const stale_name = "secapp-9999999.sock";
+    const stale_path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_abs, stale_name }, 0);
+    defer alloc.free(stale_path);
+    defer _ = std.c.unlink(stale_path);
+    {
+        const sfd = std.c.open(stale_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(sfd >= 0);
+        _ = std.c.close(sfd);
+    }
+
+    for ([_]std.c.mode_t{ 0o755, 0o777, 0o770, 0o701 }) |bad_dir_mode| {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z, bad_dir_mode));
+        try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "secapp", dir_abs));
+        try std.testing.expectError(error.InsecureSocket, sendLine(alloc, srv.path(), "ping", 200));
+
+        // cleanupStaleSockets must not unlink entries in a permissive directory.
+        cleanupStaleSockets(alloc, dir_abs, "secapp");
+        const check_fd = std.c.open(stale_path, .{ .ACCMODE = .RDONLY });
+        try std.testing.expect(check_fd >= 0);
+        _ = std.c.close(check_fd);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(dir_z, 0o700));
+    cleanupStaleSockets(alloc, dir_abs, "secapp");
+    try std.testing.expect(std.c.open(stale_path, .{ .ACCMODE = .RDONLY }) < 0);
+
+    // 2. Symlinked socket directory is rejected by discoverSocket, cleanupStaleSockets, and sendLine.
+    const sym_dir = try std.fmt.allocPrint(alloc, "{s}/s", .{base_root});
+    defer alloc.free(sym_dir);
+    const sym_dir_z = try alloc.dupeSentinel(u8, sym_dir, 0);
+    defer alloc.free(sym_dir_z);
+    _ = std.c.unlink(sym_dir_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(dir_z, sym_dir_z));
+    defer _ = std.c.unlink(sym_dir_z);
+    try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "secapp", sym_dir));
+    const sym_dir_sock = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ sym_dir, std.fs.path.basename(srv.path()) });
+    defer alloc.free(sym_dir_sock);
+    try std.testing.expectError(error.InsecureSocket, sendLine(alloc, sym_dir_sock, "ping", 200));
+    {
+        const sym_stale = try std.fmt.allocPrintSentinel(alloc, "{s}/secapp-9999998.sock", .{dir_abs}, 0);
+        defer alloc.free(sym_stale);
+        defer _ = std.c.unlink(sym_stale);
+        const sfd = std.c.open(sym_stale, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(sfd >= 0);
+        _ = std.c.close(sfd);
+        cleanupStaleSockets(alloc, sym_dir, "secapp");
+        const check_fd = std.c.open(sym_stale, .{ .ACCMODE = .RDONLY });
+        try std.testing.expect(check_fd >= 0);
+        _ = std.c.close(check_fd);
+    }
+
+    // 3. Permissive socket node (0o666, 0o644, 0o660) inside a 0o700 dir is rejected by discoverSocket and sendLine.
+    for ([_]std.c.mode_t{ 0o666, 0o644, 0o660 }) |bad_sock_mode| {
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(sock_z, bad_sock_mode));
+        try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "secapp", dir_abs));
+        try std.testing.expectError(error.InsecureSocket, sendLine(alloc, srv.path(), "ping", 200));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(sock_z, 0o600));
+    {
+        const found = try discoverSocket(alloc, "secapp", dir_abs);
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings(srv.path(), found);
+    }
+
+    // 4. Symlinked socket entry inside a 0o700 dir is rejected by discoverSocket and sendLine.
+    const symlink_sock_name = try std.fmt.allocPrint(alloc, "symapp-{d}.sock", .{std.c.getpid()});
+    defer alloc.free(symlink_sock_name);
+    const symlink_sock_abs = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_abs, symlink_sock_name }, 0);
+    defer alloc.free(symlink_sock_abs);
+    _ = std.c.unlink(symlink_sock_abs);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(sock_z, symlink_sock_abs));
+    defer _ = std.c.unlink(symlink_sock_abs);
+    try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "symapp", dir_abs));
+    try std.testing.expectError(error.InsecureSocket, sendLine(alloc, symlink_sock_abs, "ping", 200));
+
+    // 5. Regular file masquerading as a live socket is rejected by discoverSocket and sendLine.
+    const reg_sock_name = try std.fmt.allocPrint(alloc, "regapp-{d}.sock", .{std.c.getpid()});
+    defer alloc.free(reg_sock_name);
+    const reg_sock_abs = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_abs, reg_sock_name }, 0);
+    defer alloc.free(reg_sock_abs);
+    defer _ = std.c.unlink(reg_sock_abs);
+    {
+        const rfd = std.c.open(reg_sock_abs, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(rfd >= 0);
+        _ = std.c.close(rfd);
+    }
+    try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "regapp", dir_abs));
+    try std.testing.expectError(error.InsecureSocket, sendLine(alloc, reg_sock_abs, "ping", 200));
+
+    // 6. FIFO masquerading as a live socket is rejected immediately without hanging.
+    {
+        const posix = struct {
+            extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        };
+        const fifo_sock_name = try std.fmt.allocPrint(alloc, "fifoapp-{d}.sock", .{std.c.getpid()});
+        defer alloc.free(fifo_sock_name);
+        const fifo_sock_abs = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir_abs, fifo_sock_name }, 0);
+        defer alloc.free(fifo_sock_abs);
+        defer _ = std.c.unlink(fifo_sock_abs);
+        try std.testing.expectEqual(@as(c_int, 0), posix.mkfifo(fifo_sock_abs, 0o600));
+        try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "fifoapp", dir_abs));
+        try std.testing.expectError(error.InsecureSocket, sendLine(alloc, fifo_sock_abs, "ping", 200));
+    }
+
+    // 7. Missing socket inside a valid 0o700 dir still returns ConnectFailed, and embedded NUL returns InsecureSocket.
+    const missing_sock = try std.fmt.allocPrint(alloc, "{s}/does-not-exist.sock", .{dir_abs});
+    defer alloc.free(missing_sock);
+    try std.testing.expectError(error.ConnectFailed, sendLine(alloc, missing_sock, "ping", 200));
+    try std.testing.expectError(error.InsecureSocket, sendLine(alloc, "/tmp/bad\x00.sock", "ping", 200));
+}
+
+test "long-path fallback discovery rejects permissive requested dir and permissive socket node" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const long_sub = "deep_sec_0123456789/nested_sec_0123456789/extra_sec_0123456789/leaf_sec_dir";
+    try tmp.dir.createDirPath(io, long_sub);
+    const long_dir = try tmp.dir.realPathFileAlloc(io, long_sub, alloc);
+    defer alloc.free(long_dir);
+    try std.testing.expect(long_dir.len > MAX_SUN_PATH);
+
+    const long_dir_z = try alloc.dupeSentinel(u8, long_dir, 0);
+    defer alloc.free(long_dir_z);
+
+    var srv = try LiveSocketServer.init(alloc, .{
+        .app_name = "longsec",
+        .dir_override = long_dir,
+    });
+    defer srv.deinit();
+
+    const sock_z = try alloc.dupeSentinel(u8, srv.path(), 0);
+    defer alloc.free(sock_z);
+    defer {
+        _ = std.c.chmod(long_dir_z, 0o700);
+        _ = std.c.chmod(sock_z, 0o600);
+    }
+
+    // Baseline discovery works cleanly.
+    {
+        const found = try discoverSocket(alloc, "longsec", long_dir);
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings(srv.path(), found);
+    }
+
+    // Widening the requested long dir causes discoverSocket to fail closed.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(long_dir_z, 0o755));
+    try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "longsec", long_dir));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(long_dir_z, 0o700));
+
+    // Widening the fallback socket node causes discoverSocket and sendLine to fail closed.
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(sock_z, 0o666));
+    try std.testing.expectError(error.NoLiveSocket, discoverSocket(alloc, "longsec", long_dir));
+    try std.testing.expectError(error.InsecureSocket, sendLine(alloc, srv.path(), "ping", 200));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(sock_z, 0o600));
+
+    // Tightening restores discovery.
+    {
+        const found = try discoverSocket(alloc, "longsec", long_dir);
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings(srv.path(), found);
     }
 }
