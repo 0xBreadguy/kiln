@@ -2,4 +2,5 @@
 zig-out/
 *.png
 !assets/**/*.png
+!.github/assets/*.png
 .DS_Store
