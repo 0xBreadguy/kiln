@@ -130,6 +130,7 @@ Kiln exports separate Zig modules from `build.zig` so consumers pay zero bytes a
 Patched Clay behaviors and C shims:
 
 - Scroll container cap raised to 64, blank-line OOB guard, balanced `SCISSOR_START`/`SCISSOR_END` emission, and explicit `childOffset`.
+- Two layout fixes backported from upstream Clay `main` (post-v0.14): clip containers no longer count `childGap` toward their minimum size on the clipped axis, so long gapped scroll lists shrink to their parent instead of overflowing it; and floating elements with `sizingPercent` size from their attach parent instead of collapsing to 0×0.
 - `kiln_clay_set_measure_text_flat`: flat C trampoline avoiding small-struct (`Clay_Dimensions`) return ABI mismatches between Clang and Zig on 32-bit `arm-linux-androideabi`.
 - `kiln_clay_release_context`: detaches the thread-local context before freeing the Clay memory arena (context recreation safety).
 - `LayoutContext` pairs the Clay arena with a per-frame `frame_arena` (`fmt`, `dupeStr`, `allocCustom`, reset via `.retain_capacity` on every `beginLayout()`).

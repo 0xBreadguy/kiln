@@ -625,6 +625,48 @@ test "LayoutContext init, layout, element lookup, and recreate detach cleanly" {
     }
 }
 
+test "clip containers shrink below their childGap total on the clipped axis" {
+    // 100 rows * 20 px + 99 gaps * 8 px overflow the 300 px window; the vertical scroll list must
+    // still fit its parent. Unpatched v0.14 counted the gaps as minimum height (792 px).
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasure, null);
+    defer ctx.deinit();
+
+    ctx.beginLayout();
+    const list_id = id("list");
+    openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .layoutDirection = c.CLAY_TOP_TO_BOTTOM } });
+    openElement(.{ .id = list_id, .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .childGap = 8, .layoutDirection = c.CLAY_TOP_TO_BOTTOM }, .clip = .{ .vertical = true } });
+    for (0..100) |i| {
+        openElement(.{ .id = idIndexed("row", @intCast(i)), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingFixed(20) } } });
+        closeElement();
+    }
+    closeElement();
+    closeElement();
+    _ = ctx.endLayout();
+
+    const data = ctx.getElementData(list_id);
+    try std.testing.expect(data.found);
+    try std.testing.expectApproxEqAbs(@as(f32, 300.0), data.boundingBox.height, 0.5);
+}
+
+test "floating elements with percent sizing size from their attach parent" {
+    // Unpatched v0.14 collapsed PERCENT floating roots to 0x0 via the minMax clamp.
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasure, null);
+    defer ctx.deinit();
+
+    ctx.beginLayout();
+    const modal_id = id("modal");
+    openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() } } });
+    openElement(.{ .id = modal_id, .layout = .{ .sizing = .{ .width = sizingPercent(0.5), .height = sizingPercent(0.25) } }, .floating = .{ .attachTo = c.CLAY_ATTACH_TO_PARENT } });
+    closeElement();
+    closeElement();
+    _ = ctx.endLayout();
+
+    const data = ctx.getElementData(modal_id);
+    try std.testing.expect(data.found);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), data.boundingBox.width, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 75.0), data.boundingBox.height, 0.5);
+}
+
 test "LayoutContext supports concurrent multi-threaded layout sessions via thread-local Clay context" {
     const Worker = struct {
         fn run(tid: usize, failed: *std.atomic.Value(bool)) void {
