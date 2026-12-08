@@ -14,7 +14,7 @@ jobs:
     name: Linux (x86_64, Mesa EGL / GLES3)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -60,7 +60,7 @@ jobs:
     name: kiln-core (wasm32-freestanding, mvp + simd128, no libc)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -99,7 +99,7 @@ jobs:
     name: Android NDK (aarch64 + armv7a, API 28)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -177,7 +177,7 @@ jobs:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Zig 0.17.1
         uses: mlugg/setup-zig@v2
