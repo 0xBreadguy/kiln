@@ -16,7 +16,7 @@ kiln/
 ├── AGENTS.md                        # Repository rules for AI coding agents (CLAUDE.md / GEMINI.md point here)
 ├── CONTRIBUTING.md
 ├── SECURITY.md
-├── .github/                         # CI workflow (`workflows/ci.yml`), PR template, README banner assets
+├── .github/                         # CI workflow (`workflows/ci.yml`), PR template, brand assets (README banner, square mark, social preview)
 ├── deps/
 │   ├── clay.h                       # Patched Clay v0.14
 │   ├── clay_impl.c                  # C11 implementation, ABI-safe MeasureText trampoline, context detach
