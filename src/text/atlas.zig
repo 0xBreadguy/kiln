@@ -501,6 +501,7 @@ pub const TextAtlas = struct {
             .{ gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE }, .{ gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE },
         }) |p| gl.glTexParameteri(gl.GL_TEXTURE_2D, p[0], @intCast(p[1]));
 
+        gl_mod.resetPixelUnpack();
         if ((comptime @hasDecl(gl, "glTexStorage2D")) and use_r11_eac) {
             gl.glTexStorage2D(gl.GL_TEXTURE_2D, 1, gl_mod.GL_COMPRESSED_R11_EAC, @intCast(self.width), @intCast(self.height));
             gl.glCompressedTexSubImage2D(

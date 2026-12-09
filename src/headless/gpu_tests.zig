@@ -817,3 +817,167 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     }
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, uploads, or readback" {
+    const sampler_gl = struct {
+        extern "c" fn glGenSamplers(n: gl.GLsizei, samplers: [*c]gl.GLuint) void;
+        extern "c" fn glDeleteSamplers(n: gl.GLsizei, samplers: [*c]const gl.GLuint) void;
+        extern "c" fn glSamplerParameteri(sampler: gl.GLuint, pname: gl.GLenum, param: gl.GLint) void;
+    };
+    const Leak = struct {
+        const GL_MIN = 0x8007;
+        buf: gl.GLuint = 0,
+        sampler: gl.GLuint = 0,
+
+        fn all(self: @This()) void {
+            gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
+            inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glEnable(cap);
+            gl.glBlendEquation(GL_MIN);
+            for (0..9) |unit| gl.glBindSampler(@intCast(unit), self.sampler);
+            pixelStore(self.buf);
+        }
+
+        fn pixelStore(buf: gl.GLuint) void {
+            gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, buf);
+            gl.glBindBuffer(gl.GL_PIXEL_UNPACK_BUFFER, buf);
+            inline for (.{
+                .{ gl.GL_PACK_ALIGNMENT, 8 },   .{ gl.GL_UNPACK_ALIGNMENT, 8 },
+                .{ gl.GL_PACK_ROW_LENGTH, 7 },  .{ gl.GL_UNPACK_ROW_LENGTH, 7 },
+                .{ gl.GL_PACK_SKIP_ROWS, 1 },   .{ gl.GL_UNPACK_SKIP_ROWS, 1 },
+                .{ gl.GL_PACK_SKIP_PIXELS, 1 }, .{ gl.GL_UNPACK_SKIP_PIXELS, 1 },
+            }) |p| gl.glPixelStorei(p[0], p[1]);
+        }
+    };
+    const Stage = enum { prepare, composite, pass_draw, app_draw };
+    const LeakApp = struct {
+        const App = @This();
+        stage: Stage = .prepare,
+        leak: Leak = .{},
+        fired: u32 = 0,
+        show_image: bool = false,
+        pass: kiln.gfx.pass.CustomPass = undefined,
+
+        fn hit(self: *App, at: Stage) void {
+            if (self.stage != at) return;
+            self.fired += 1;
+            self.leak.all();
+        }
+        fn prepare(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.prepare);
+            return .direct_draw;
+        }
+        fn composite(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.composite);
+        }
+        fn emit(raw: *anyopaque, r: *kiln.gfx.renderer.Renderer, box: kiln.gfx.viewport.LogicalRect, _: u32, _: ?*const anyopaque, _: *const kiln.gfx.pass.PassFrame) void {
+            r.queuePassInstance(&@as(*App, @ptrCast(@alignCast(raw))).pass, box, &@as([4]u8, @splat(0)));
+        }
+        fn passDraw(raw: *anyopaque, _: kiln.gfx.pass.PassRun, _: *const kiln.gfx.pass.PassFrame) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.pass_draw);
+        }
+        fn appDraw(raw: *anyopaque, _: kiln.gfx.viewport.LogicalRect) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.app_draw);
+        }
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *kiln.layout.clay.LayoutContext, _: *kiln.layout.semantics.SemanticTree) void {
+            const self: *App = @ptrCast(@alignCast(raw));
+            const cl = kiln.layout.clay;
+            const custom = kiln.layout.custom;
+            cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .backgroundColor = cl.rgba(16, 20, 28, 255) });
+            cl.openElement(.{
+                .id = cl.id("leaky"),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
+                .custom = .{ .customData = l.allocCustom(switch (self.stage) {
+                    .prepare, .composite => custom.CustomElement.gpuViewport(.{
+                        .id = 1,
+                        .hooks = .{ .ctx = self, .prepare = prepare, .composite = composite },
+                        .retention = .{ .keyed = 1 },
+                    }),
+                    .pass_draw => custom.CustomElement.customPass(&self.pass, null),
+                    .app_draw => custom.CustomElement.appCustom(.{ .ctx = self, .draw = appDraw }),
+                }) },
+            });
+            // Painted after (and overlapping) the leaking element, so it lands in a later batch.
+            cl.openElement(.{ .id = cl.id("badge"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(20), .height = cl.sizingFixed(20) } }, .backgroundColor = cl.rgba(40, 200, 40, 255) });
+            cl.closeElement();
+            cl.closeElement();
+            if (self.show_image) {
+                cl.openElement(.{ .id = cl.id("img"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(20), .height = cl.sizingFixed(20) } }, .image = .{ .imageData = l.allocCustom(custom.Image{ .key = "leak/img" }) } });
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+    };
+    const near = struct {
+        fn check(want: [3]u8, got: [4]u8) !void {
+            for (want, got[0..3]) |w, g| if (@abs(@as(i16, w) - g) > 2) return std.testing.expectEqual(want, got[0..3].*);
+        }
+    }.check;
+    const BADGE = [3]u8{ 40, 200, 40 };
+    const ROOT = [3]u8{ 16, 20, 28 };
+
+    var app = LeakApp{};
+    app.pass = .{ .ctx = &app, .instance_stride = 4, .emit = LeakApp.emit, .draw = LeakApp.passDraw };
+    const W = 96;
+    const H = 64;
+    var driver = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{ .width = W, .height = H }, null, .{ .ctx = &app, .update = LeakApp.update, .layout = LeakApp.layout });
+    defer driver.deinit();
+    gl.glGenBuffers(1, &app.leak.buf);
+    defer gl.glDeleteBuffers(1, &app.leak.buf);
+    gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, app.leak.buf);
+    gl.glBufferData(gl.GL_PIXEL_PACK_BUFFER, W * H * 8, null, gl.GL_STREAM_READ);
+    gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
+    sampler_gl.glGenSamplers(1, &app.leak.sampler);
+    defer sampler_gl.glDeleteSamplers(1, &app.leak.sampler);
+    sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+    sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    for (std.enums.values(Stage)) |stage| {
+        app.stage = stage;
+        app.fired = 0;
+        driver.stepOne();
+        try std.testing.expectEqual(@as(u32, 1), app.fired);
+        try near(BADGE, driver.probePixel(10, 10));
+        try near(ROOT, driver.probePixel(60, 50));
+        for ([_]gl.GLenum{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_RASTERIZER_DISCARD }) |cap| {
+            try std.testing.expectEqual(@as(gl.GLboolean, gl.GL_FALSE), gl.glIsEnabled(cap));
+        }
+        try std.testing.expect(driver.renderer.retainedFrameValid());
+        driver.renderer.replayStable(.{ 0, 0, 0, 1 });
+        try std.testing.expectEqual(@as(u32, if (stage == .prepare) 1 else 2), app.fired); // replay never reruns `prepare`
+        try near(BADGE, driver.probePixel(10, 10));
+    }
+
+    // Every readback path ignores leaked pack state instead of writing past its client buffer.
+    Leak.pixelStore(app.leak.buf);
+    const rgba = try kiln.headless.png.readFramebufferRgba(std.testing.allocator, driver.egl.fbo, W, H);
+    defer std.testing.allocator.free(rgba);
+    try near(BADGE, rgba[(10 * W + 10) * 4 ..][0..4].*);
+    try near(ROOT, rgba[(H * W - 1) * 4 ..][0..4].*);
+    var ring = try kiln.headless.readback.ReadbackRing.init(std.testing.allocator, W, H, .rgba8);
+    defer ring.deinit();
+    Leak.pixelStore(app.leak.buf);
+    try std.testing.expectEqual(null, try ring.pushAndPop(driver.egl.fbo));
+    try std.testing.expectEqualSlices(u8, rgba, (try ring.flushLast()).?);
+
+    // Uploads ignore leaked unpack state, and the leaked NEAREST samplers never replace the texture's LINEAR filter.
+    Leak.pixelStore(app.leak.buf);
+    _ = try driver.renderer.textures.uploadRgba("leak/img", 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 }, .{ .mipmaps = false });
+    app.show_image = true;
+    driver.stepOne();
+    try near(.{ 255, 0, 0 }, driver.probePixel(42, 10));
+    try near(.{ 0, 0, 255 }, driver.probePixel(57, 10));
+    const mid = driver.probePixel(49, 10);
+    try std.testing.expect(mid[0] > 64 and mid[0] < 192 and mid[2] > 64 and mid[2] < 192);
+
+    // Resizing reallocates the FBO texture without sourcing it from the leaked (too small) unpack buffer.
+    Leak.pixelStore(app.leak.buf);
+    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0);
+    try driver.resize(W * 4, H * 4, 1.0);
+    driver.stepOne();
+    try near(BADGE, driver.probePixel(10, 10));
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}

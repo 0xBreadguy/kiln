@@ -552,13 +552,15 @@ pub const Renderer = struct {
         self.scissor_rect = null;
     }
 
+    /// Restores everything Kiln's clears and draws depend on after consumer GL code ran. Pixel-store
+    /// state is reset where it matters instead (`gl.resetPixelPack` / `gl.resetPixelUnpack`).
     fn restoreBaselineGlState(self: *Renderer) void {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
-        gl.glDisable(gl.GL_DEPTH_TEST);
-        gl.glDisable(gl.GL_CULL_FACE);
-        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+        inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glDisable(cap);
         gl.glEnable(gl.GL_BLEND);
+        gl.glBlendEquation(gl.GL_FUNC_ADD);
         setPremulBlend(false);
         self.invalidateGlState();
         self.blend_enabled = true;
@@ -1770,6 +1772,8 @@ pub const Renderer = struct {
     fn bindTextureUnit(self: *Renderer, unit: usize, tex: gl.GLuint) void {
         if (self.bound_tex[unit] == tex) return;
         self.setActiveUnit(unit);
+        // Unknown unit (first use, or consumer GL ran): a leaked sampler object would override Kiln's texture parameters.
+        if (self.bound_tex[unit] == null) gl.glBindSampler(@intCast(unit), 0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
         self.bound_tex[unit] = tex;
     }

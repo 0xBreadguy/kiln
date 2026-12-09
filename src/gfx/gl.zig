@@ -36,6 +36,7 @@ const Common = struct {
     pub const GL_CULL_FACE = 0x0B44;
     pub const GL_DEPTH_TEST = 0x0B71;
     pub const GL_DEPTH_CLEAR_VALUE = 0x0B73;
+    pub const GL_STENCIL_TEST = 0x0B90;
     pub const GL_DITHER = 0x0BD0;
     pub const GL_BLEND = 0x0BE2;
     pub const GL_SCISSOR_TEST = 0x0C11;
@@ -92,10 +93,15 @@ const Common = struct {
     pub const GL_UNPACK_SKIP_PIXELS = 0x0CF4;
     pub const GL_UNPACK_ALIGNMENT = 0x0CF5;
     pub const GL_PACK_ALIGNMENT = 0x0D05;
+    pub const GL_PACK_ROW_LENGTH = 0x0D02;
+    pub const GL_PACK_SKIP_ROWS = 0x0D03;
+    pub const GL_PACK_SKIP_PIXELS = 0x0D04;
     pub const GL_ARRAY_BUFFER = 0x8892;
     pub const GL_ELEMENT_ARRAY_BUFFER = 0x8893;
     pub const GL_PIXEL_PACK_BUFFER = 0x88EB;
+    pub const GL_PIXEL_UNPACK_BUFFER = 0x88EC;
     pub const GL_UNIFORM_BUFFER = 0x8A11;
+    pub const GL_RASTERIZER_DISCARD = 0x8C89;
     pub const GL_STREAM_DRAW = 0x88E0;
     pub const GL_STREAM_READ = 0x88E1;
     pub const GL_STATIC_DRAW = 0x88E4;
@@ -198,6 +204,7 @@ const Common = struct {
     pub extern "c" fn glGenTextures(n: GLsizei, textures: [*c]GLuint) void;
     pub extern "c" fn glDeleteTextures(n: GLsizei, textures: [*c]const GLuint) void;
     pub extern "c" fn glBindTexture(target: GLenum, texture: GLuint) void;
+    pub extern "c" fn glBindSampler(unit: GLuint, sampler: GLuint) void;
     pub extern "c" fn glTexParameteri(target: GLenum, pname: GLenum, param: GLint) void;
     pub extern "c" fn glTexParameterf(target: GLenum, pname: GLenum, param: GLfloat) void;
     pub extern "c" fn glGetTexParameteriv(target: GLenum, pname: GLenum, params: [*c]GLint) void;
@@ -334,6 +341,7 @@ const GlesBindings = struct {
     pub const GL_CULL_FACE = Common.GL_CULL_FACE;
     pub const GL_DEPTH_TEST = Common.GL_DEPTH_TEST;
     pub const GL_DEPTH_CLEAR_VALUE = Common.GL_DEPTH_CLEAR_VALUE;
+    pub const GL_STENCIL_TEST = Common.GL_STENCIL_TEST;
     pub const GL_DITHER = Common.GL_DITHER;
     pub const GL_BLEND = Common.GL_BLEND;
     pub const GL_SCISSOR_TEST = Common.GL_SCISSOR_TEST;
@@ -390,10 +398,15 @@ const GlesBindings = struct {
     pub const GL_UNPACK_SKIP_PIXELS = Common.GL_UNPACK_SKIP_PIXELS;
     pub const GL_UNPACK_ALIGNMENT = Common.GL_UNPACK_ALIGNMENT;
     pub const GL_PACK_ALIGNMENT = Common.GL_PACK_ALIGNMENT;
+    pub const GL_PACK_ROW_LENGTH = Common.GL_PACK_ROW_LENGTH;
+    pub const GL_PACK_SKIP_ROWS = Common.GL_PACK_SKIP_ROWS;
+    pub const GL_PACK_SKIP_PIXELS = Common.GL_PACK_SKIP_PIXELS;
     pub const GL_ARRAY_BUFFER = Common.GL_ARRAY_BUFFER;
     pub const GL_ELEMENT_ARRAY_BUFFER = Common.GL_ELEMENT_ARRAY_BUFFER;
     pub const GL_PIXEL_PACK_BUFFER = Common.GL_PIXEL_PACK_BUFFER;
+    pub const GL_PIXEL_UNPACK_BUFFER = Common.GL_PIXEL_UNPACK_BUFFER;
     pub const GL_UNIFORM_BUFFER = Common.GL_UNIFORM_BUFFER;
+    pub const GL_RASTERIZER_DISCARD = Common.GL_RASTERIZER_DISCARD;
     pub const GL_STREAM_DRAW = Common.GL_STREAM_DRAW;
     pub const GL_STREAM_READ = Common.GL_STREAM_READ;
     pub const GL_STATIC_DRAW = Common.GL_STATIC_DRAW;
@@ -493,6 +506,7 @@ const GlesBindings = struct {
     pub const glGenTextures = Common.glGenTextures;
     pub const glDeleteTextures = Common.glDeleteTextures;
     pub const glBindTexture = Common.glBindTexture;
+    pub const glBindSampler = Common.glBindSampler;
     pub const glTexParameteri = Common.glTexParameteri;
     pub const glTexParameterf = Common.glTexParameterf;
     pub const glGetTexParameteriv = Common.glGetTexParameteriv;
@@ -710,6 +724,22 @@ pub fn getString(name: c.GLenum) []const u8 {
     const p = c.glGetString(name);
     if (p == null) return "";
     return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
+}
+
+/// Resets the pixel-pack state a caller's GL code may have leaked, so the next `glReadPixels` writes
+/// exactly `width * height` tightly packed pixels to its client pointer (a leaked `GL_PACK_SKIP_*` or
+/// `GL_PACK_ROW_LENGTH` would write out of bounds, a leaked pack buffer would never write at all).
+pub fn resetPixelPack() void {
+    c.glBindBuffer(c.GL_PIXEL_PACK_BUFFER, 0);
+    c.glPixelStorei(c.GL_PACK_ALIGNMENT, 1);
+    inline for (.{ c.GL_PACK_ROW_LENGTH, c.GL_PACK_SKIP_ROWS, c.GL_PACK_SKIP_PIXELS }) |pname| c.glPixelStorei(pname, 0);
+}
+
+/// Resets leaked pixel-unpack state (except `GL_UNPACK_ALIGNMENT`, which each upload picks) so the
+/// next texture upload reads exactly its own tightly packed client memory.
+pub fn resetPixelUnpack() void {
+    c.glBindBuffer(c.GL_PIXEL_UNPACK_BUFFER, 0);
+    inline for (.{ c.GL_UNPACK_ROW_LENGTH, c.GL_UNPACK_SKIP_ROWS, c.GL_UNPACK_SKIP_PIXELS }) |pname| c.glPixelStorei(pname, 0);
 }
 
 /// Sets the depth buffer clear value portably across Desktop OpenGL 4.1 Core and OpenGL ES 3.x.

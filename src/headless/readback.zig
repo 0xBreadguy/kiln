@@ -370,7 +370,7 @@ pub const ReadbackRing = struct {
         out_ptr: *anyopaque,
     ) bool {
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
-        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+        gl_mod.resetPixelUnpack();
 
         var stex: gl.GLuint = 0;
         gl.glGenTextures(1, &stex);
@@ -385,7 +385,7 @@ pub const ReadbackRing = struct {
         defer gl.glDeleteTextures(1, &target.tex);
 
         pass.draw(stex, src_h, true, dst_w, dst_h);
-        gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
+        gl_mod.resetPixelPack();
         gl.glReadPixels(0, 0, dst_w, dst_h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, out_ptr);
         return true;
     }
@@ -500,7 +500,7 @@ pub const ReadbackRing = struct {
         defer gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, 0);
 
         gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
-        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+        gl_mod.resetPixelPack();
         gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, self.pbos[cur]);
         switch (self.format) {
             .rgba8 => gl.glReadPixels(0, 0, @intCast(self.width), @intCast(self.height), gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null),
@@ -526,7 +526,7 @@ pub const ReadbackRing = struct {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.gpu_pack.pack_fbo);
         self.gpu_pack.pass.draw(src_tex, @intCast(self.height), self.flip_y, dims.w, dims.h);
 
-        gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+        gl_mod.resetPixelPack();
         gl.glBindBuffer(gl_mod.GL_PIXEL_PACK_BUFFER, self.pbos[cur]);
         gl.glReadPixels(0, 0, dims.w, dims.h, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
 

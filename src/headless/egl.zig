@@ -191,6 +191,7 @@ pub const EglHeadless = struct {
         var new_tex: gl.GLuint = 0;
         gl.glGenTextures(1, &new_tex);
         gl.glBindTexture(gl.GL_TEXTURE_2D, new_tex);
+        gl_mod.resetPixelUnpack();
         switch (fmt) {
             .rgba8 => gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, width, height, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null),
             .rgba16f => gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, @intCast(gl_mod.GL_RGBA16F), width, height, 0, gl.GL_RGBA, gl_mod.GL_HALF_FLOAT, null),
