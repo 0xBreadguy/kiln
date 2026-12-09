@@ -85,52 +85,27 @@ pub const Config = struct {
     format: TargetFormat = .rgba8,
 };
 
+/// Owns one GL context plus its offscreen FBO. `init()` makes the context current on the calling
+/// thread and every other method assumes it still is, so use one instance at a time, from one
+/// thread. Overlapping instances are unsupported: a second `init()` takes over as the current
+/// context, and on Linux all instances share the default EGL display, which `deinit()` (or a
+/// failed `init()`) terminates along with every context still on it.
 pub const EglHeadless = struct {
-    platform: if (is_macos) MacCgl else LinuxEgl,
+    platform: Platform,
     fbo: gl.GLuint = 0,
     color_tex: gl.GLuint = 0,
     width: i32,
     height: i32,
     format: TargetFormat,
 
-    const LinuxEgl = if (!is_macos) struct {
+    const Platform = if (is_macos) MacCgl else LinuxEgl;
+
+    const LinuxEgl = struct {
         display: egl.EGLDisplay,
         context: egl.EGLContext,
         surface: egl.EGLSurface,
-    } else void;
 
-    const MacCgl = if (is_macos) struct {
-        context: cgl.CGLContextObj,
-    } else void;
-
-    pub fn init(cfg: Config) !EglHeadless {
-        var self: EglHeadless = .{
-            .platform = undefined,
-            .width = @max(cfg.width, 1),
-            .height = @max(cfg.height, 1),
-            .format = cfg.format,
-        };
-        if (comptime is_macos) {
-            const accel_attrs = [_]cgl.CGLPixelFormatAttribute{
-                cgl.kCGLPFAAccelerated,   cgl.kCGLPFAAllowOfflineRenderers,
-                cgl.kCGLPFAOpenGLProfile, cgl.kCGLOGLPVersion_3_2_Core,
-                cgl.kCGLPFAColorSize,     24,
-                cgl.kCGLPFAAlphaSize,     8,
-                0,
-            };
-            var pix: cgl.CGLPixelFormatObj = null;
-            var npix: cgl.GLint = 0;
-            var err = cgl.CGLChoosePixelFormat(&accel_attrs, &pix, &npix);
-            if (err != cgl.kCGLNoError or pix == null) err = cgl.CGLChoosePixelFormat(accel_attrs[2..].ptr, &pix, &npix);
-            if (err != cgl.kCGLNoError or pix == null) return error.CglChoosePixelFormatFailed;
-            defer _ = cgl.CGLDestroyPixelFormat(pix);
-
-            var ctx: cgl.CGLContextObj = null;
-            if (cgl.CGLCreateContext(pix, null, &ctx) != cgl.kCGLNoError or ctx == null) return error.CglCreateContextFailed;
-            errdefer _ = cgl.CGLDestroyContext(ctx);
-            if (cgl.CGLSetCurrentContext(ctx) != cgl.kCGLNoError) return error.CglSetCurrentContextFailed;
-            self.platform = .{ .context = ctx };
-        } else {
+        fn init() !LinuxEgl {
             var display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, egl.EGL_DEFAULT_DISPLAY, null);
             if (display == egl.EGL_NO_DISPLAY) display = egl.eglGetDisplay(egl.EGL_DEFAULT_DISPLAY);
             if (display == egl.EGL_NO_DISPLAY) return error.EglNoDisplay;
@@ -168,9 +143,57 @@ pub const EglHeadless = struct {
             if (context == egl.EGL_NO_CONTEXT) return error.EglCreateContextFailed;
             errdefer _ = egl.eglDestroyContext(display, context);
             if (egl.eglMakeCurrent(display, surface, surface, context) == egl.EGL_FALSE) return error.EglMakeCurrentFailed;
-            errdefer _ = egl.eglMakeCurrent(display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
-            self.platform = .{ .display = display, .context = context, .surface = surface };
+            return .{ .display = display, .context = context, .surface = surface };
         }
+
+        fn deinit(self: LinuxEgl) void {
+            _ = egl.eglMakeCurrent(self.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
+            _ = egl.eglDestroyContext(self.display, self.context);
+            if (self.surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(self.display, self.surface);
+            _ = egl.eglTerminate(self.display);
+        }
+    };
+
+    const MacCgl = struct {
+        context: cgl.CGLContextObj,
+
+        fn init() !MacCgl {
+            const accel_attrs = [_]cgl.CGLPixelFormatAttribute{
+                cgl.kCGLPFAAccelerated,   cgl.kCGLPFAAllowOfflineRenderers,
+                cgl.kCGLPFAOpenGLProfile, cgl.kCGLOGLPVersion_3_2_Core,
+                cgl.kCGLPFAColorSize,     24,
+                cgl.kCGLPFAAlphaSize,     8,
+                0,
+            };
+            var pix: cgl.CGLPixelFormatObj = null;
+            var npix: cgl.GLint = 0;
+            var err = cgl.CGLChoosePixelFormat(&accel_attrs, &pix, &npix);
+            if (err != cgl.kCGLNoError or pix == null) err = cgl.CGLChoosePixelFormat(accel_attrs[2..].ptr, &pix, &npix);
+            if (err != cgl.kCGLNoError or pix == null) return error.CglChoosePixelFormatFailed;
+            defer _ = cgl.CGLDestroyPixelFormat(pix);
+
+            var ctx: cgl.CGLContextObj = null;
+            if (cgl.CGLCreateContext(pix, null, &ctx) != cgl.kCGLNoError or ctx == null) return error.CglCreateContextFailed;
+            errdefer _ = cgl.CGLDestroyContext(ctx);
+            if (cgl.CGLSetCurrentContext(ctx) != cgl.kCGLNoError) return error.CglSetCurrentContextFailed;
+            return .{ .context = ctx };
+        }
+
+        fn deinit(self: MacCgl) void {
+            _ = cgl.CGLSetCurrentContext(null);
+            _ = cgl.CGLDestroyContext(self.context);
+        }
+    };
+
+    pub fn init(cfg: Config) !EglHeadless {
+        const platform = try Platform.init();
+        errdefer platform.deinit();
+        var self: EglHeadless = .{
+            .platform = platform,
+            .width = @max(cfg.width, 1),
+            .height = @max(cfg.height, 1),
+            .format = cfg.format,
+        };
         try self.allocateTarget(self.width, self.height, self.format);
         return self;
     }
@@ -182,6 +205,8 @@ pub const EglHeadless = struct {
         try self.allocateTarget(nw, nh, self.format);
     }
 
+    /// Binds the offscreen FBO and full viewport in the already-current context. Does not make the
+    /// context current: that would cost a flush per frame, and only one instance may be live.
     pub fn bind(self: *const EglHeadless) void {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo);
         gl.glViewport(0, 0, self.width, self.height);
@@ -223,15 +248,7 @@ pub const EglHeadless = struct {
     pub fn deinit(self: *EglHeadless) void {
         if (self.fbo != 0) gl.glDeleteFramebuffers(1, &self.fbo);
         if (self.color_tex != 0) gl.glDeleteTextures(1, &self.color_tex);
-        if (comptime is_macos) {
-            _ = cgl.CGLSetCurrentContext(null);
-            _ = cgl.CGLDestroyContext(self.platform.context);
-        } else {
-            _ = egl.eglMakeCurrent(self.platform.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
-            _ = egl.eglDestroyContext(self.platform.display, self.platform.context);
-            if (self.platform.surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(self.platform.display, self.platform.surface);
-            _ = egl.eglTerminate(self.platform.display);
-        }
+        self.platform.deinit();
         self.fbo = 0;
         self.color_tex = 0;
     }

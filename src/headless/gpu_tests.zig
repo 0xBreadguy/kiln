@@ -97,6 +97,19 @@ test "GlCaps.probe queries live EGL/CGL capabilities under builtin.is_test" {
     try std.testing.expectEqual(gl_mod.GlCaps{}, gl_mod.GlCaps.probe());
 }
 
+test "a failed EglHeadless.init leaves no context behind and the next init works" {
+    // No GL implementation accepts this edge length, so the context comes up but its FBO cannot.
+    const too_big = 1 << 24;
+    for (0..4) |_| {
+        try std.testing.expectError(error.FboIncomplete, kiln.headless.egl.EglHeadless.init(.{ .width = too_big, .height = 1 }));
+        // Default caps mean no context is current.
+        try std.testing.expectEqual(gl_mod.GlCaps{}, gl_mod.GlCaps.probe());
+    }
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16 });
+    defer egl.deinit();
+    try std.testing.expect(gl_mod.GlCaps.probe().max_texture_size >= 4096);
+}
+
 test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
     const DummyApp = struct {
         dummy: u8 = 0,
@@ -515,7 +528,9 @@ test "HeadlessDriver GpuViewport describe() viewport_object inherits modal occlu
 
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
 
-    // Case 1: Annotated GpuViewport before a visible `.modal = true` dialog (Dolly #41 repro).
+    // Case 1: annotated GpuViewport painted before a visible `.modal = true` dialog. The dialog must
+    // occlude both the viewport and the object its `describe()` hook projects, even though that
+    // object claims `.modal` itself.
     app.show_modal = true;
     driver.stepOne();
     try std.testing.expect(app.bg_vp.describes >= 1);
