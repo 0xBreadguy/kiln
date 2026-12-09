@@ -46,9 +46,13 @@ pub const ActionResult = union(enum) {
 
 /// Resolved step descriptor passed to `AllowFn` before executing any agent step.
 pub const PolicyAction = struct {
-    target_id: []const u8,
-    role: ?semantics_mod.Role,
-    label: []const u8,
+    target_id: []const u8 = "",
+    role: ?semantics_mod.Role = null,
+    label: []const u8 = "",
+    delivery: enum { pointer, focused_event, semantic } = .semantic,
+    key: ?host_mod.Key = null,
+    mods: host_mod.Modifiers = .{},
+    args: []const []const u8 = &.{},
     /// Step action name; empty for an action-less `move_to` hover step.
     action: []const u8,
     value: ?[]const u8 = null,
@@ -635,7 +639,7 @@ pub const AgentSession = struct {
                 spec.action = spec.decoded_action orelse view;
             },
             .target, .ref => {
-                const target = try cur.optString();
+                const target = (try cur.optString()) orelse return error.InvalidActionParam;
                 if (spec.target) |old| allocator.free(old);
                 spec.target = target;
             },
@@ -705,17 +709,15 @@ pub const AgentSession = struct {
         try writer.writeByte(']');
     }
 
-    fn checkPolicy(self: *const AgentSession, node: ?*const semantics_mod.ResolvedNode, step: *const StepSpec) bool {
-        const gate = self.allow orelse return true;
-        const target_node = node orelse if (self.semantics.focus_id) |fid| self.semantics.find(fid) else null;
-        return gate(self.allow_ctx, .{
-            .target_id = if (target_node) |n| n.id else "",
-            .role = if (target_node) |n| n.role else null,
-            .label = if (target_node) |n| n.label else "",
-            .action = step.action, // empty only for action-less hover: custom actions are never empty
-            .value = step.value orelse step.text orelse step.key_name,
-            .delta = step.delta,
-        });
+    fn checkPolicy(self: *const AgentSession, node: ?*const semantics_mod.ResolvedNode, act: *PolicyAction) bool {
+        act.target_id = if (node) |n| n.id else "";
+        act.role = if (node) |n| n.role else null;
+        act.label = if (node) |n| n.label else "";
+        return if (self.allow) |gate| gate(self.allow_ctx, act.*) else true;
+    }
+
+    fn focusedNode(self: *const AgentSession) ?*const semantics_mod.ResolvedNode {
+        return self.semantics.find(self.semantics.focus_id orelse return null);
     }
 
     fn validateTarget(self: *const AgentSession, tid: []const u8, req: RequiredAction, allow_clipped: bool) TargetCheck {
@@ -741,14 +743,14 @@ pub const AgentSession = struct {
     /// Validates a step target. A fully clipped one is offered once to `scroll_into_view`: the policy
     /// sees it before anything scrolls, and after re-layout the query must still name a visible node
     /// with the same id. Callers check the policy again on the returned node.
-    fn stepTarget(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, tid: []const u8, req: RequiredAction) TargetCheck {
+    fn stepTarget(self: *AgentSession, backend: BackendHooks, act: *PolicyAction, tid: []const u8, req: RequiredAction) TargetCheck {
         const reveal = self.app.scroll_into_view;
         const node = switch (self.validateTarget(tid, req, reveal != null)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         };
         if (node.visible) return .{ .node = node };
-        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+        if (!self.checkPolicy(node, act)) return .{ .err = "action_refused" };
         const id = self.allocator.dupe(u8, node.id) catch return .{ .err = "out_of_memory" };
         defer self.allocator.free(id);
         if (!reveal.?(self.app.ctx, node)) return .{ .err = "target_clipped" };
@@ -775,12 +777,13 @@ pub const AgentSession = struct {
     fn executeStep(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (self.semantics.truncated) return .{ .err = "semantic_tree_truncated" };
         if (step.action.len == 0 and step.move_to != null) return self.execPointerAction(backend, .hover, step);
-        const kind = std.meta.stringToEnum(BuiltinAction, step.action) orelse return self.execCustomAction(backend, step);
+        const kind = std.meta.stringToEnum(BuiltinAction, step.action) orelse return self.execSemanticAction(backend, step, .none);
         return switch (kind) {
             inline .click, .drag, .wheel => |k| self.execPointerAction(backend, @field(PointerAction, @tagName(k)), step),
             .key => self.execKeyAction(backend, step),
             .text => self.execTextAction(backend, step),
-            .focus, .adjust => self.execRequiredSemanticAction(backend, kind, step),
+            .focus => self.execSemanticAction(backend, step, .focus),
+            .adjust => self.execSemanticAction(backend, step, .adjust),
         };
     }
 
@@ -793,11 +796,12 @@ pub const AgentSession = struct {
             .drag => .drag,
             else => .none,
         };
-        const node = switch (self.stepTarget(backend, step, tid, req)) {
+        var act: PolicyAction = .{ .delivery = .pointer, .action = step.action, .mods = step.mods };
+        const node = switch (self.stepTarget(backend, &act, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         };
-        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
+        if (!self.checkPolicy(node, &act)) return .{ .err = "action_refused" };
 
         const hit_box = node.visible_bounds;
         const uv = if (kind == .hover) step.move_to.? else step.from_uv;
@@ -842,73 +846,53 @@ pub const AgentSession = struct {
 
     fn execKeyAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         const kname = step.key_name orelse return .{ .err = "missing_key" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
-            .node => |n| n,
-            .err => |e| return .{ .err = e },
-        } else null;
-        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
-
+        if (step.target != null) return .{ .err = "targeted_key_unsupported" };
         const chord = host_mod.KeyShortcut.parse(kname);
-        const mods = host_mod.Modifiers.merge(chord.mods, step.mods);
+        var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = kname, .key = chord.key, .mods = host_mod.Modifiers.merge(chord.mods, step.mods) };
+        if (!self.checkPolicy(self.focusedNode(), &act)) return .{ .err = "action_refused" };
         if (self.app.on_event) |cb| {
-            cb(self.app.ctx, .{ .key_down = .{ .key = chord.key, .repeat = false, .mods = mods, .source = .agent } });
-            cb(self.app.ctx, .{ .key_up = .{ .key = chord.key, .mods = mods, .source = .agent } });
+            cb(self.app.ctx, .{ .key_down = .{ .key = act.key.?, .repeat = false, .mods = act.mods, .source = .agent } });
+            cb(self.app.ctx, .{ .key_up = .{ .key = act.key.?, .mods = act.mods, .source = .agent } });
         }
         self.stepOne(backend);
         return .{ .ok = null };
     }
 
     fn execTextAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
-        const txt = step.text orelse step.value orelse return .{ .err = "missing_text" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .text)) {
-            .node => |n| n,
-            .err => |e| return .{ .err = e },
-        } else null;
-        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
-
-        if (target_node) |tn| {
-            if (self.app.on_action) |cb| {
-                return self.invokeSemanticAction(backend, cb, .{ .target = tn.id, .action = "text", .value = txt, .args = step.args.items, .source = .agent });
-            }
-        }
-        if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = txt, .source = .agent } });
+        if (step.target != null) return self.execSemanticAction(backend, step, .text);
+        var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = step.text orelse step.value orelse return .{ .err = "missing_text" } };
+        if (!self.checkPolicy(self.focusedNode(), &act)) return .{ .err = "action_refused" };
+        if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = act.value.?, .source = .agent } });
         self.stepOne(backend);
         return .{ .ok = null };
     }
 
-    fn execRequiredSemanticAction(self: *AgentSession, backend: BackendHooks, kind: BuiltinAction, step: *const StepSpec) StepOutcome {
-        const tid = step.target orelse return .{ .err = "missing_target" };
-        const node = switch (self.stepTarget(backend, step, tid, if (kind == .focus) .focus else .adjust)) {
-            .node => |n| n,
-            .err => |e| return .{ .err = e },
-        };
-        if (!self.checkPolicy(node, step)) return .{ .err = "action_refused" };
-        const cb = self.app.on_action orelse return .{ .err = "action_not_handled" };
-        return self.invokeSemanticAction(backend, cb, .{
-            .target = node.id,
-            .action = step.action,
-            .value = step.value,
-            .delta = step.delta,
-            .args = step.args.items,
-            .source = .agent,
-        });
-    }
-
-    fn execCustomAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
+    fn execSemanticAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, req: RequiredAction) StepOutcome {
         if (step.action.len == 0) return .{ .err = "unknown_action" };
-        const cb = self.app.on_action orelse return .{ .err = "unknown_action" };
-        const target_node: ?*const semantics_mod.ResolvedNode = if (step.target) |tid| switch (self.stepTarget(backend, step, tid, .none)) {
+        if (req != .none and step.target == null) return .{ .err = "missing_target" };
+        const cb = self.app.on_action orelse return .{ .err = if (req == .none) "unknown_action" else "action_not_handled" };
+        var act: PolicyAction = .{
+            .delivery = .semantic,
+            .action = step.action,
+            .value = switch (req) {
+                .text => step.text orelse step.value orelse return .{ .err = "missing_text" },
+                .none => step.value orelse step.text,
+                else => step.value,
+            },
+            .delta = if (req == .text) null else step.delta,
+            .args = step.args.items,
+        };
+        const node = if (step.target) |tid| switch (self.stepTarget(backend, &act, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         } else null;
-        if (!self.checkPolicy(target_node, step)) return .{ .err = "action_refused" };
+        if (!self.checkPolicy(node, &act)) return .{ .err = "action_refused" };
         return self.invokeSemanticAction(backend, cb, .{
-            .target = if (target_node) |n| n.id else "",
-            .action = step.action,
-            .value = step.value orelse step.text,
-            .delta = step.delta,
-            .args = step.args.items,
-            .source = .agent,
+            .target = act.target_id,
+            .action = act.action,
+            .value = act.value,
+            .delta = act.delta,
+            .args = act.args,
         });
     }
 
@@ -1671,6 +1655,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
         last_mods: host_mod.Modifiers = .{},
         last_source: host_mod.InputSource = .user,
         pressed_seen_in_layout: bool = false,
+        event_count: usize = 0,
         custom_preset: []const u8 = "",
 
         fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
@@ -1729,6 +1714,7 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
 
         fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            self.event_count += 1;
             switch (ev) {
                 .wheel => |w| {
                     self.wheel_dy += w.dy;
@@ -1824,6 +1810,45 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     try std.testing.expectEqual(host_mod.Key.k, app.last_key);
     try std.testing.expect(app.last_mods.ctrl and app.last_mods.shift);
     try std.testing.expectEqual(host_mod.InputSource.agent, app.last_source);
+
+    const gate = struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            if (act.delivery == .focused_event and act.key == .k and act.mods.ctrl and act.mods.shift) return false;
+            return !std.mem.eql(u8, act.value orelse "", "denied");
+        }
+    }.allow;
+    sess.setPolicyGate(gate, null);
+    const before = app.event_count;
+    for ([_][]const u8{
+        \\{"op":"act","action":"text","target":"Search","value":"allowed","text":"denied"}
+        ,
+        \\{"op":"act","action":"text","value":"allowed","text":"denied"}
+        ,
+        \\{"op":"act","action":"key","value":"allowed","key":"ctrl+k","mods":["shift"]}
+        ,
+    }) |command| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), command, &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "action_refused") != null);
+    }
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(),
+        \\{"op":"act","action":"key","target":"PIN","key":"k"}
+    , &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "targeted_key_unsupported") != null);
+    sess.app.on_action = null;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(),
+        \\{"op":"act","action":"text","target":"PIN","text":"allowed"}
+    , &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "action_not_handled") != null);
+    try std.testing.expectError(error.InvalidActionParam, sess.handleCommandJson(backend.hooks(),
+        \\{"op":"act","action":"text","target":false,"text":"allowed"}
+    , &out.writer));
+    try std.testing.expectEqual(before, app.event_count);
+    try std.testing.expectEqualStrings("dune", app.query[0..app.query_len]);
+    sess.app.on_action = MockApp.onAction;
+    sess.setPolicyGate(null, null);
 
     // Capability enforcement: clicking slider without `.click` fails with `action_not_supported`
     out.clearRetainingCapacity();
