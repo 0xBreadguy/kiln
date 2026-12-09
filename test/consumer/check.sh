@@ -18,14 +18,17 @@ cd "$work/test/consumer"
 zig fetch --save=kiln "$work/kiln.tar.gz"
 zig build check --summary all
 
-# Every relative inline link in a packaged doc must resolve inside the package.
+# A symlink could resolve outside the package, and every relative inline link in a packaged doc
+# must resolve inside it.
 cd "$ZIG_LOCAL_PKG_DIR"/kiln-*/
-broken=0
-while IFS=: read -r doc link; do
-    target="${link#*[\"(]}"
-    if [[ ! -e "$(dirname "$doc")/${target%?}" ]]; then
-        echo "error: $doc links to ${target%?}, which is not packaged" >&2
-        broken=1
-    fi
-done < <(grep -rHoE --include='*.md' '(\]\(|(src|srcset|href)=")[^)"#: ]+[)"# ]' .)
-exit "$broken"
+broken="$(find . -type l)"
+while IFS= read -r -d '' doc; do
+    while IFS= read -r link; do
+        target="${link#*[\"(]}"
+        [[ -e "$(dirname "$doc")/${target%?}" ]] || broken+=$'\n'"$doc -> ${target%?}"
+    done < <(grep -oE '(\]\(|(src|srcset|href)=")[^)"#: ]+[)"# ]' "$doc")
+done < <(find . -name '*.md' -print0)
+if [[ -n "$broken" ]]; then
+    echo "error: packaged symlinks or links to unpackaged files: $broken" >&2
+    exit 1
+fi
