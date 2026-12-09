@@ -104,7 +104,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
         .op = "snapshot",
         .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture (capture_unsupported when the host has no GPU capture backend).",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
-            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes in the snapshot.\"}," ++
+            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes in the snapshot. Privacy-hidden nodes stay omitted.\"}," ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
             "\"probe\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"minItems\":2,\"maxItems\":2},\"description\":\"Physical [x, y] pixel coordinates to sample as RGBA8 (returned in response probes when the backend supports pixel probing).\"}" ++
             "}}",
@@ -121,7 +121,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
             "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":" ++ ACT_STEP_ITEM_SCHEMA ++ ",\"description\":\"Ordered batch of action step objects (1..64); stops on first failure.\"}" ++
             "]}," ++
             "\"include_snapshot\":{\"type\":\"boolean\",\"description\":\"Include an inline semantic snapshot in the response.\"}," ++
-            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes when include_snapshot is true.\"}" ++
+            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes in the inline snapshot. Privacy-hidden nodes stay omitted.\"}" ++
             "}}",
     },
     .{
@@ -255,6 +255,7 @@ fn parseToolCallParams(allocator: std.mem.Allocator, raw: []const u8) error{OutO
         .name => name_owned = cur.string() catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Tool name must be string"),
         .arguments => args_raw = captureRawValue(&cur) catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Invalid arguments"),
     };
+    if (args_raw[0] != '{') return .{ .err = .{ .code = -32602, .msg = "Arguments must be an object" } };
     const name = name_owned orelse return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
     if (name.len == 0) return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
     name_owned = null;
@@ -323,10 +324,14 @@ pub const McpServer = struct {
     }
 
     fn writeToolsList(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
+        for (self.cfg.custom_tools) |tool| {
+            if (!try isCompleteJsonObject(self.allocator, tool.input_schema))
+                return writeJsonRpcError(writer, id_raw, -32603, "Invalid custom tool inputSchema");
+        }
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[", .{id_raw});
         var first = true;
-        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema);
-        for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema);
+        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema, false);
+        for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema, true);
         try writer.writeAll("]}}\n");
     }
 
@@ -339,7 +344,10 @@ pub const McpServer = struct {
         defer call.deinit(self.allocator);
 
         if (findBuiltinTool(call.name)) |bt| {
-            const ndjson_cmd = try buildKilnOpCommand(self.allocator, bt.op, call.args_raw);
+            const ndjson_cmd = buildKilnOpCommand(self.allocator, bt.op, call.args_raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return writeJsonRpcError(writer, id_raw, -32602, "Invalid tool arguments"),
+            };
             defer self.allocator.free(ndjson_cmd);
             const resp = self.dispatchKilnCommand(ndjson_cmd) catch |err| {
                 return writeToolResult(writer, id_raw, @errorName(err), true);
@@ -470,23 +478,96 @@ fn findBuiltinTool(name: []const u8) ?BuiltinTool {
     return null;
 }
 
-fn writeToolEntry(writer: *std.Io.Writer, first: *bool, name: []const u8, description: []const u8, schema: []const u8) !void {
+fn writeToolEntry(writer: *std.Io.Writer, first: *bool, name: []const u8, description: []const u8, schema: []const u8, compact: bool) !void {
     if (!first.*) try writer.writeByte(',');
     first.* = false;
     try writer.writeAll("{\"name\":");
     try writeJsonStringUtf8Safe(writer, name);
     try writer.writeAll(",\"description\":");
     try writeJsonStringUtf8Safe(writer, description);
-    try writer.print(",\"inputSchema\":{s}}}", .{schema});
+    try writer.writeAll(",\"inputSchema\":");
+    if (compact) try writeCompactJson(writer, schema) else try writer.writeAll(schema);
+    try writer.writeByte('}');
+}
+
+/// Input has already passed the cursor. Preserve string and number spellings exactly.
+fn writeCompactJson(writer: *std.Io.Writer, raw: []const u8) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    var quoted = false;
+    while (i < raw.len) : (i += 1) switch (raw[i]) {
+        '"' => quoted = !quoted,
+        '\\' => if (quoted) {
+            i += 1;
+        },
+        ' ', '\r', '\n', '\t' => if (!quoted) {
+            try writer.writeAll(raw[start..i]);
+            start = i + 1;
+        },
+        else => {},
+    };
+    try writer.writeAll(raw[start..]);
 }
 
 fn buildKilnOpCommand(allocator: std.mem.Allocator, op: []const u8, args_raw: []const u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, args_raw, " \t\r\n");
-    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
-        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-        if (inner.len > 0) return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ op, inner });
+    var cur: cursor_mod.Cursor = .{ .a = allocator, .rest = args_raw };
+    try validateBuiltinArgs(&cur, false);
+    const inner = std.mem.trim(u8, args_raw[1 .. args_raw.len - 1], " \t\r\n");
+    if (inner.len == 0) return std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
+    const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ op, inner });
+    // Raw line breaks in validated JSON can occur only between tokens.
+    std.mem.replaceScalar(u8, cmd, '\n', ' ');
+    std.mem.replaceScalar(u8, cmd, '\r', ' ');
+    return cmd;
+}
+
+const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe };
+const ArgError = cursor_mod.Error || error{InvalidArguments};
+
+fn validateBuiltinArgs(cur: *cursor_mod.Cursor, nested: bool) ArgError!void {
+    if (!try cur.begin('{')) return error.InvalidArguments;
+    var obj: cursor_mod.Object = .{};
+    defer obj.deinit(cur.a);
+    while (try cur.field(ArgField, &obj)) |field| switch (field) {
+        .op => return error.InvalidArguments, // Supplied by the selected tool.
+        .action, .target, .ref, .key, .text, .value, .png => try validateString(cur),
+        .include_hidden, .include_snapshot, .settle => _ = (try cur.boolean()) orelse return error.InvalidArguments,
+        .frames, .max_frames, .width, .height => try validateNumber(cur, true),
+        .time_ms, .dpr, .delta, .dx, .dy => try validateNumber(cur, false),
+        .steps => if (!nested and cur.rest[0] == '[') {
+            _ = try cur.begin('[');
+            var arr: cursor_mod.Array = .{};
+            while (try cur.nextElement(&arr)) try validateBuiltinArgs(cur, true);
+        } else try validateNumber(cur, true),
+        .args, .mods, .probe => {
+            if (!try cur.begin('[')) return error.InvalidArguments;
+            var arr: cursor_mod.Array = .{};
+            while (try cur.nextElement(&arr)) {
+                if (field == .probe) try validatePair(cur, true) else try validateString(cur);
+            }
+        },
+        .from, .move_to => try validatePair(cur, false),
+    };
+}
+
+fn validatePair(cur: *cursor_mod.Cursor, integer: bool) ArgError!void {
+    if (!try cur.begin('[')) return error.InvalidArguments;
+    var arr: cursor_mod.Array = .{};
+    for (0..2) |_| {
+        if (!try cur.nextElement(&arr)) return error.InvalidArguments;
+        try validateNumber(cur, integer);
     }
-    return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
+    if (try cur.nextElement(&arr)) return error.InvalidArguments;
+}
+
+fn validateString(cur: *cursor_mod.Cursor) ArgError!void {
+    if (cur.rest[0] != '"') return error.InvalidArguments;
+    _ = try cur.text();
+}
+
+fn validateNumber(cur: *cursor_mod.Cursor, integer: bool) ArgError!void {
+    const number = (try cur.real()) orelse return error.InvalidArguments;
+    if (integer and @trunc(number) != number) return error.InvalidArguments;
 }
 
 fn isValidJsonRpcId(raw: []const u8) bool {
@@ -724,6 +805,69 @@ test "McpServer handles initialize, notifications, tools/list, built-in kiln too
     }
     try std.testing.expectEqual(@as(usize, 5), line_idx);
     try std.testing.expect(app.toggled);
+}
+
+test "MCP validates custom schemas before writing a single listing record" {
+    const Noop = struct {
+        fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) !void {}
+        fn custom(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) !void {}
+    };
+    var dummy: u8 = 0;
+    var custom = [_]CustomTool{.{ .name = "custom", .description = "", .handler = Noop.custom }};
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Noop.handle } },
+        .custom_tools = &custom,
+    });
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/list\"}";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    custom[0].input_schema = "{\r\n  \"type\" : \"object\",\n \"description\": \"a b\\n\\\"c\\\"\"\n}";
+    try mcp.processLine(list, &out.writer);
+    var parsed = try parseTestJsonRpcLine(out.written());
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    const schema = tools[BUILTIN_TOOLS.len].object.get("inputSchema").?.object;
+    try std.testing.expectEqualStrings("a b\n\"c\"", schema.get("description").?.string);
+    for ([_][]const u8{ "{", "[]", "{}\n{}", "{\"q\":\"\xff\"}" }) |raw| {
+        custom[0].input_schema = raw;
+        out.clearRetainingCapacity();
+        try mcp.processLine(list, &out.writer);
+        var bad = try parseTestJsonRpcLine(out.written());
+        defer bad.deinit();
+        try std.testing.expectEqual(@as(i64, 17), bad.value.object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, -32603), bad.value.object.get("error").?.object.get("code").?.integer);
+    }
+}
+
+test "MCP rejects malformed arguments before invoking either transport or custom tool" {
+    const NeverCalled = struct {
+        fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) !void {
+            unreachable;
+        }
+        fn custom(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) !void {
+            unreachable;
+        }
+    };
+    var dummy: u8 = 0;
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = NeverCalled.handle } },
+        .custom_tools = &.{.{ .name = "custom", .description = "", .handler = NeverCalled.custom }},
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_][2][]const u8{
+        .{ "custom", "null" },                           .{ "custom", "[]" },                                   .{ "kiln_seek", "\"one\"" },
+        .{ "kiln_seek", "{\"frames\":1.5}" },            .{ "kiln_snapshot", "{\"include_hidden\":\"true\"}" }, .{ "kiln_snapshot", "{\"probe\":[[1]]}" },
+        .{ "kiln_act", "{\"steps\":[{\"mods\":[1]}]}" }, .{ "kiln_act", "{\"steps\":[false]}" },                .{ "kiln_snapshot", "{\"o\\u0070\":\"seek\"}" },
+    }) |case| {
+        const cmd = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ case[0], case[1] });
+        defer std.testing.allocator.free(cmd);
+        out.clearRetainingCapacity();
+        try mcp.processLine(cmd, &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
 }
 
 test "McpServer tools/list schemas are valid JSON and match AgentSession wire contract" {
