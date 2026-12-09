@@ -429,8 +429,7 @@ const PointerAction = enum { click, drag, wheel, hover };
 const Op = enum { snapshot, seek, resize, export_frame, act };
 
 const CommandReq = struct {
-    op_buf: [32]u8 = undefined,
-    op: []const u8 = "",
+    op: ?Op = null,
     png_path: ?[]u8 = null,
     include_hidden: bool = false,
     include_snapshot: bool = false,
@@ -1068,7 +1067,11 @@ pub const AgentSession = struct {
         defer obj.deinit(self.allocator);
 
         while (try cur.field(ReqField, &obj)) |f| switch (f) {
-            .op => req.op = try (try cur.text()).view(&req.op_buf),
+            .op => {
+                var buf: [32]u8 = undefined;
+                const name = try cur.text();
+                req.op = std.meta.stringToEnum(Op, name.view(&buf) catch "");
+            },
             .png => req.png_path = try cur.optString(),
             .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
             .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
@@ -1125,7 +1128,9 @@ pub const AgentSession = struct {
         var req = try self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr);
         defer req.deinit(self.allocator);
 
-        const op = std.meta.stringToEnum(Op, req.op) orelse return writeErr(writer, "unknown_op");
+        cur.space();
+        if (cur.rest.len != 0) return writeErr(writer, "invalid_json");
+        const op = req.op orelse return writeErr(writer, "unknown_op");
         switch (op) {
             .snapshot => try self.execSnapshot(backend, &req, writer),
             .seek => try self.execSeek(backend, &req, writer),
@@ -1267,7 +1272,7 @@ pub const AgentSession = struct {
     fn writeActResponse(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, diff: *const SemanticDiff, s: ActSummary, writer: *std.Io.Writer) !void {
         if (s.failed_code) |ec| {
             try writer.writeAll("{\"ok\":false,\"error\":");
-            try std.json.Stringify.encodeJsonString(ec, .{}, writer);
+            try writeErrorCode(writer, ec);
             if (s.failed_step) |idx| try writer.print(",\"failed_step\":{d}", .{idx});
             try writer.print(",\"steps_executed\":{d},\"frame\":{d},\"settled\":{}", .{ s.steps_executed, self.clock.frame_index, self.settled });
         } else {
@@ -1287,8 +1292,24 @@ pub const AgentSession = struct {
     }
 };
 
+fn writeErrorCode(writer: *std.Io.Writer, code: []const u8) !void {
+    try std.json.Stringify.encodeJsonString(if (std.unicode.utf8ValidateSlice(code)) code else "invalid_error_code", .{}, writer);
+}
+
 pub fn writeErr(writer: *std.Io.Writer, code: []const u8) !void {
-    try writer.print("{{\"ok\":false,\"error\":\"{s}\"}}\n", .{code});
+    try writer.writeAll("{\"ok\":false,\"error\":");
+    try writeErrorCode(writer, code);
+    try writer.writeAll("}\n");
+}
+
+test "error codes occupy exactly one NDJSON record" {
+    var buf: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    try writeErr(&out, "a\"b\\c\n\r\t");
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"a\\\"b\\\\c\\n\\r\\t\"}\n", out.buffered());
+    out.end = 0;
+    try writeErr(&out, "\xff");
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"invalid_error_code\"}\n", out.buffered());
 }
 
 fn testMeasureText(s: []const u8, _: u16, sz: u16, _: u16, _: ?*anyopaque) clay_mod.c.Clay_Dimensions {
@@ -2691,7 +2712,17 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
         });
         defer sess.deinit();
 
-        sess.stepOne(backend.hooks());
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\"} trailing", &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"invalid_json\"}\n", out.written());
+        try std.testing.expectEqual(@as(u64, 0), sess.clock.frame_index);
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"sn\\u0061p\"}", &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_op\"}\n", out.written());
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), "{\"op\":\"sn\\u0061pshot\"} \r\t", &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
+        out.clearRetainingCapacity();
         try std.testing.expectEqual(@as(f64, 0.0), app.last_update_time);
         try std.testing.expectEqual(sess.clock.timeSecs(), sess.timeSecs());
         try std.testing.expectEqual(sess.clock.timeMs(), sess.timeMs());
@@ -2742,6 +2773,7 @@ test "AgentSession live-clock sync prevents rewinds while preserving determinist
         out.clearRetainingCapacity();
         try sess.handleCommandJson(backend.hooks(), "{\"op\":\"export_frame\",\"time_ms\":1000.0,\"png\":\"f.png\"}", &out.writer);
         try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "\"frame\":61,") != null);
         try std.testing.expectApproxEqAbs(@as(f64, 1.0), app.last_update_time, 1e-6);
         try std.testing.expectEqual(pre_frame, sess.clock.frame_index);
         try std.testing.expectApproxEqAbs(pre_time, sess.timeSecs(), 1e-9);
