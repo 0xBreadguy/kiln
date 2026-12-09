@@ -50,6 +50,8 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) with verified directory/socket ownership, strict mode enforcement, and peer-UID checks (`SO_PEERCRED`/`getpeereid`), plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
 | `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with `text_input`, clipboard/paste, cursor hints, file drop, and 4 Hz idle event pacing. |
 
+When migrating a `kiln-core` scanner caller, use the token tag to determine ownership. With `.alloc_if_needed`, `nextAllocMax` returns borrowed `.string` and `.number` tokens when possible. Free only `.allocated_string` and `.allocated_number` payloads. Use `.alloc_always` for owned strings and numbers.
+
 A few highlights worth calling out:
 
 - **Planar GPU readback (`P010` / `NV12`):** `ReadbackRing` packs 10-bit `p010` and 8-bit `nv12` BT.709 frames directly on the GPU (alongside `rgba8` and `rgba16_from_half_float`) for zero-copy PBO streaming into encoders like `ffmpeg`.

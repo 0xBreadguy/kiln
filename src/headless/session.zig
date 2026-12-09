@@ -49,6 +49,11 @@ pub const PolicyAction = struct {
     target_id: []const u8 = "",
     role: ?semantics_mod.Role = null,
     label: []const u8 = "",
+    /// Pointer coordinates are normalized within the named target, with drag/wheel deltas in logical pixels.
+    from_uv: [2]f32 = .{ 0.5, 0.5 },
+    dx: f32 = 0,
+    dy: f32 = 0,
+    drag_steps: u32 = 0,
     delivery: enum { pointer, focused_event, semantic } = .semantic,
     key: ?host_mod.Key = null,
     mods: host_mod.Modifiers = .{},
@@ -638,6 +643,8 @@ pub const AgentSession = struct {
                 spec.action = spec.decoded_action orelse view;
             },
             .target, .ref => {
+                // A nullable target from a typed client is absent. It cannot clear a supplied alias.
+                if (cur.rest.len > 0 and cur.rest[0] == 'n') return cur.skip();
                 const target = (try cur.optString()) orelse return error.InvalidActionParam;
                 if (spec.target) |old| allocator.free(old);
                 spec.target = target;
@@ -715,7 +722,8 @@ pub const AgentSession = struct {
         return if (self.allow) |gate| gate(self.allow_ctx, act.*) else true;
     }
 
-    fn focusedNode(self: *const AgentSession) ?*const semantics_mod.ResolvedNode {
+    fn policyFocus(self: *const AgentSession) ?*const semantics_mod.ResolvedNode {
+        if (self.allow == null) return null;
         return self.semantics.find(self.semantics.focus_id orelse return null);
     }
 
@@ -786,6 +794,19 @@ pub const AgentSession = struct {
         };
     }
 
+    fn pointerAction(kind: PointerAction, step: *const StepSpec) PolicyAction {
+        const offset = kind == .wheel or kind == .drag;
+        return .{
+            .delivery = .pointer,
+            .action = step.action,
+            .mods = step.mods,
+            .from_uv = if (kind == .hover) step.move_to.? else step.from_uv,
+            .dx = if (offset) step.dx else 0,
+            .dy = if (offset) step.dy else 0,
+            .drag_steps = if (kind == .drag) step.steps else 0,
+        };
+    }
+
     fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: PointerAction, step: *const StepSpec) StepOutcome {
         // Hover never interrupts a press; clicks and drags only replace an earlier agent press.
         if (kind != .wheel and self.pointer_capture != .none and (kind == .hover or self.press_source != .agent)) return .{ .err = "pointer_busy" };
@@ -795,7 +816,7 @@ pub const AgentSession = struct {
             .drag => .drag,
             else => .none,
         };
-        var act: PolicyAction = .{ .delivery = .pointer, .action = step.action, .mods = step.mods };
+        var act = pointerAction(kind, step);
         const node = switch (self.stepTarget(backend, &act, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
@@ -803,9 +824,10 @@ pub const AgentSession = struct {
         if (!self.checkPolicy(node, &act)) return .{ .err = "action_refused" };
 
         const hit_box = node.visible_bounds;
-        const uv = if (kind == .hover) step.move_to.? else step.from_uv;
-        const start_x = hit_box.x + hit_box.w * uv[0];
-        const start_y = hit_box.y + hit_box.h * uv[1];
+        const start_x = hit_box.x + hit_box.w * act.from_uv[0];
+        const start_y = hit_box.y + hit_box.h * act.from_uv[1];
+        if (!self.pointerPathAllowed(node, act, start_x, start_y))
+            return .{ .err = "action_refused" };
         const allow_viewport = node.role.isViewport();
         if (allow_viewport) {
             const cid = self.semantics.clayIdForNode(node);
@@ -813,33 +835,51 @@ pub const AgentSession = struct {
             if (!ok) return .{ .err = "target_occluded" };
         }
         if (kind == .wheel or kind == .hover) {
-            const delta = if (kind == .wheel) [2]f32{ step.dx, step.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
-            self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, step.mods, allow_viewport);
+            const delta = if (kind == .wheel) [2]f32{ act.dx, act.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
+            self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, act.mods, allow_viewport);
             self.stepOne(backend);
             return .{ .ok = .{ start_x, start_y } };
         }
-        self.runClickOrDrag(backend, kind == .drag, start_x, start_y, step, allow_viewport);
+        self.runClickOrDrag(backend, start_x, start_y, act, allow_viewport);
         return .{ .ok = .{ start_x, start_y } };
     }
 
-    fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, is_drag: bool, x: f32, y: f32, step: *const StepSpec, allow_vp: bool) void {
+    /// Check the gesture against the current semantic layout before the first host event.
+    fn pointerPathAllowed(self: *const AgentSession, named: *const semantics_mod.ResolvedNode, action: PolicyAction, x: f32, y: f32) bool {
+        const steps = action.drag_steps;
+        if (self.allow == null) return true;
+        var act = action;
+        var previous: ?*const semantics_mod.ResolvedNode = named;
+        for (0..steps + 1) |i| {
+            const fraction = if (steps == 0) 0 else @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
+            const hit = self.semantics.hitTest(x + act.dx * fraction, y + act.dy * fraction);
+            if (hit) |node| {
+                if (node.privacy == .hidden) return false;
+                if (node != named and node != previous and !self.checkPolicy(node, &act)) return false;
+            }
+            previous = hit;
+        }
+        return true;
+    }
+
+    fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, x: f32, y: f32, act: PolicyAction, allow_vp: bool) void {
         const route: InputRoute = .{ .backend = backend };
         self.releaseActivePointer(route);
-        self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
-        self.dispatchPointerWithPolicy(route, .agent, .pointer_down, x, y, .{ 0, 0 }, 0, step.mods, allow_vp);
-        if (is_drag) {
-            const fsteps: f32 = @floatFromInt(step.steps);
-            for (1..step.steps + 1) |si| {
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x, y, .{ 0, 0 }, 0, act.mods, allow_vp);
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_down, x, y, .{ 0, 0 }, 0, act.mods, allow_vp);
+        if (act.drag_steps != 0) {
+            const fsteps: f32 = @floatFromInt(act.drag_steps);
+            for (1..act.drag_steps + 1) |si| {
                 const frac = @as(f32, @floatFromInt(si)) / fsteps;
-                self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x + step.dx * frac, y + step.dy * frac, .{ step.dx / fsteps, step.dy / fsteps }, 0, step.mods, allow_vp);
+                self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x + act.dx * frac, y + act.dy * frac, .{ act.dx / fsteps, act.dy / fsteps }, 0, act.mods, allow_vp);
                 self.stepOne(backend);
             }
         } else {
             self.stepOne(backend);
         }
-        const ex = if (is_drag) x + step.dx else x;
-        const ey = if (is_drag) y + step.dy else y;
-        self.dispatchPointerWithPolicy(route, .agent, .pointer_up, ex, ey, .{ 0, 0 }, 0, step.mods, allow_vp);
+        const ex = x + act.dx;
+        const ey = y + act.dy;
+        self.dispatchPointerWithPolicy(route, .agent, .pointer_up, ex, ey, .{ 0, 0 }, 0, act.mods, allow_vp);
         self.stepOne(backend);
     }
 
@@ -848,7 +888,7 @@ pub const AgentSession = struct {
         if (step.target != null) return .{ .err = "targeted_key_unsupported" };
         const chord = host_mod.KeyShortcut.parse(kname);
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = kname, .key = chord.key, .mods = host_mod.Modifiers.merge(chord.mods, step.mods) };
-        if (!self.checkPolicy(self.focusedNode(), &act)) return .{ .err = "action_refused" };
+        if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
         if (self.app.on_event) |cb| {
             cb(self.app.ctx, .{ .key_down = .{ .key = act.key.?, .repeat = false, .mods = act.mods, .source = .agent } });
             cb(self.app.ctx, .{ .key_up = .{ .key = act.key.?, .mods = act.mods, .source = .agent } });
@@ -860,7 +900,7 @@ pub const AgentSession = struct {
     fn execTextAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (step.target != null) return self.execSemanticAction(backend, step, .text);
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = step.text orelse step.value orelse return .{ .err = "missing_text" } };
-        if (!self.checkPolicy(self.focusedNode(), &act)) return .{ .err = "action_refused" };
+        if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
         if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = act.value.?, .source = .agent } });
         self.stepOne(backend);
         return .{ .ok = null };
@@ -885,6 +925,11 @@ pub const AgentSession = struct {
             .node => |n| n,
             .err => |e| return .{ .err = e },
         } else null;
+        // Global callbacks receive an empty target, but may operate on the app's focus.
+        // Authorize both contexts, keeping focus-based gates effective.
+        if (node == null) if (self.policyFocus()) |focus| {
+            if (!self.checkPolicy(focus, &act)) return .{ .err = "action_refused" };
+        };
         if (!self.checkPolicy(node, &act)) return .{ .err = "action_refused" };
         return self.invokeSemanticAction(backend, cb, .{
             .target = act.target_id,
@@ -1128,8 +1173,7 @@ pub const AgentSession = struct {
         var req = try self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr);
         defer req.deinit(self.allocator);
 
-        cur.space();
-        if (cur.rest.len != 0) return writeErr(writer, "invalid_json");
+        cur.finish() catch return writeErr(writer, "invalid_json");
         const op = req.op orelse return writeErr(writer, "unknown_op");
         switch (op) {
             .snapshot => try self.execSnapshot(backend, &req, writer),
@@ -1871,6 +1915,24 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
     sess.app.on_action = MockApp.onAction;
     sess.setPolicyGate(null, null);
 
+    sess.setPolicyGate(struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            return !(act.delivery == .semantic and std.mem.eql(u8, act.target_id, "inp.search") and
+                act.args.len == 1 and std.mem.eql(u8, act.args[0], "custom"));
+        }
+    }.allow, null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(),
+        \\{"op":"act","action":"apply_preset","target":null,"args":["custom"]}
+    , &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "action_refused") != null);
+    sess.setPolicyGate(null, null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend.hooks(),
+        \\{"op":"act","action":"key","target":null,"key":"K"}
+    , &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
     // Capability enforcement: clicking slider without `.click` fails with `action_not_supported`
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend.hooks(), "{\"op\":\"act\",\"action\":\"click\",\"target\":\"sld.aperture\"}", &out.writer);
@@ -2186,6 +2248,26 @@ test "AgentSession blocks occluded GpuViewport input for modal/non-modal overlay
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
+
+    sess.stepOne(backend.hooks());
+    sess.setPolicyGate(struct {
+        fn allow(_: ?*anyopaque, act: PolicyAction) bool {
+            return !(act.delivery == .pointer and std.mem.eql(u8, act.target_id, "stage.focus_target"));
+        }
+    }.allow, null);
+    for ([_][]const u8{
+        \\{"op":"act","action":"click","target":"Stage","from":[0.4,0.6]}
+        ,
+        \\{"op":"act","action":"drag","target":"Stage","from":[0.2,0.6],"dx":240,"steps":2}
+        ,
+    }) |command| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend.hooks(), command, &out.writer);
+        try std.testing.expect(std.mem.find(u8, out.written(), "action_refused") != null);
+        try std.testing.expectEqual(@as(u32, 0), app.app_downs + backend.vp_downs);
+    }
+    sess.setPolicyGate(null, null);
+    out.clearRetainingCapacity();
 
     // 1. Modal dialog button over GpuViewport (even closing modal on pointer_down!):
     //    must deliver move/down/up to app.on_event and NEVER touch route_viewport_input.

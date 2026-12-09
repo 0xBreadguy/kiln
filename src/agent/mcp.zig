@@ -81,7 +81,7 @@ const BuiltinTool = struct {
 const ACT_STEP_COMMON_PROPERTIES: []const u8 =
     "\"action\":{\"type\":\"string\",\"description\":\"Action name: click, drag, wheel, key, text, focus, adjust, or a custom consumer semantic action.\"}," ++
     "\"move_to\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Hover at [u,v] inside target visible bounds. Omit action.\"}," ++
-    "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label.\"}," ++
+    "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label. Omit for key actions, which go to current focus.\"}," ++
     "\"key\":{\"type\":\"string\",\"description\":\"Key name or chord (e.g. ctrl+shift+k) for the key action.\"}," ++
     "\"text\":{\"type\":\"string\",\"description\":\"UTF-8 text payload for the text action (also fallback value for custom actions).\"}," ++
     "\"value\":{\"type\":\"string\",\"description\":\"String value payload for adjust, focus, text fallback, or custom actions.\"}," ++
@@ -325,8 +325,11 @@ pub const McpServer = struct {
 
     fn writeToolsList(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
         for (self.cfg.custom_tools) |tool| {
-            if (!try isCompleteJsonObject(self.allocator, tool.input_schema))
-                return writeJsonRpcError(writer, id_raw, -32603, "Invalid custom tool inputSchema");
+            if (!try isCompleteJsonObject(self.allocator, tool.input_schema)) {
+                const message = try std.fmt.allocPrint(self.allocator, "Invalid inputSchema for custom tool {s}", .{tool.name});
+                defer self.allocator.free(message);
+                return writeJsonRpcError(writer, id_raw, -32603, message);
+            }
         }
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[", .{id_raw});
         var first = true;

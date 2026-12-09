@@ -1,5 +1,6 @@
-//! Complete-input JSON tokenizer. The hot unescaped ASCII path borrows from the
-//! source slice. The standard scanner handles UTF-8, escapes and surrogate pairs.
+//! Complete-input JSON tokenizer. With alloc_if_needed, unescaped strings and numbers borrow
+//! their source bytes. With alloc_always, the caller owns the copies.
+//! The standard scanner handles UTF-8, escapes and surrogate pairs.
 const std = @import("std");
 const Token = std.json.Token;
 const Allocator = std.mem.Allocator;
