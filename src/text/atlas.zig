@@ -487,7 +487,8 @@ pub const TextAtlas = struct {
 
     /// Inflates on demand, uploads to GPU (`GL_COMPRESSED_R11_EAC` or `GL_R8` fallback),
     /// and immediately frees the transient CPU buffer so decoded pixels never stay in RSS.
-    /// Returns `error.NoGlContext` when no GL context is current.
+    /// Returns `error.NoGlContext` when no GL context is current. Meant for the first upload and for a
+    /// recreated context: the previous `tex_id` died with its context, so it is dropped, not deleted.
     pub fn uploadGl(self: *TextAtlas, use_r11_eac: bool) !void {
         const gl = gl_mod.c;
         if (gl_mod.getString(gl.GL_VERSION).len == 0) return error.NoGlContext;
@@ -499,6 +500,8 @@ pub const TextAtlas = struct {
         self.inflate_ns = tmp_name.monotonicNs() -| t_inflate;
 
         const t_upload = tmp_name.monotonicNs();
+        // Cold path: drop earlier errors (bounded, a lost context never clears) so ours is detectable.
+        for (0..8) |_| if (gl.glGetError() == gl.GL_NO_ERROR) break;
         gl.glGenTextures(1, &self.tex_id);
         self.delete_texture = deleteTexture;
         errdefer deleteTexture(self);
@@ -533,6 +536,7 @@ pub const TextAtlas = struct {
             gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
             self.uploaded_compressed = false;
         }
+        if (gl.glGetError() != gl.GL_NO_ERROR) return error.GlAtlasUploadFailed;
         self.upload_ns = tmp_name.monotonicNs() -| t_upload;
     }
 

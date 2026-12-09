@@ -102,6 +102,9 @@ const Common = struct {
     pub const GL_PIXEL_UNPACK_BUFFER = 0x88EC;
     pub const GL_UNIFORM_BUFFER = 0x8A11;
     pub const GL_RASTERIZER_DISCARD = 0x8C89;
+    pub const GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809E;
+    pub const GL_SAMPLE_COVERAGE = 0x80A0;
+    pub const GL_SAMPLER_BINDING = 0x8919;
     pub const GL_STREAM_DRAW = 0x88E0;
     pub const GL_STREAM_READ = 0x88E1;
     pub const GL_STATIC_DRAW = 0x88E4;
@@ -407,6 +410,9 @@ const GlesBindings = struct {
     pub const GL_PIXEL_UNPACK_BUFFER = Common.GL_PIXEL_UNPACK_BUFFER;
     pub const GL_UNIFORM_BUFFER = Common.GL_UNIFORM_BUFFER;
     pub const GL_RASTERIZER_DISCARD = Common.GL_RASTERIZER_DISCARD;
+    pub const GL_SAMPLE_ALPHA_TO_COVERAGE = Common.GL_SAMPLE_ALPHA_TO_COVERAGE;
+    pub const GL_SAMPLE_COVERAGE = Common.GL_SAMPLE_COVERAGE;
+    pub const GL_SAMPLER_BINDING = Common.GL_SAMPLER_BINDING;
     pub const GL_STREAM_DRAW = Common.GL_STREAM_DRAW;
     pub const GL_STREAM_READ = Common.GL_STREAM_READ;
     pub const GL_STATIC_DRAW = Common.GL_STATIC_DRAW;
@@ -734,12 +740,27 @@ pub fn selectColorBuffer(fbo: c.GLuint) void {
     c.glReadBuffer(buf);
 }
 
+// Desktop-only state with no GLES counterpart.
+const desktop_gl = if (is_macos) struct {
+    const GL_FRONT_AND_BACK: c.GLenum = 0x0408;
+    const GL_FILL: c.GLenum = 0x1B02;
+    const GL_UNPACK_SWAP_BYTES: c.GLenum = 0x0CF0;
+    const GL_PACK_SWAP_BYTES: c.GLenum = 0x0D00;
+    extern "c" fn glPolygonMode(face: c.GLenum, mode: c.GLenum) void;
+} else struct {};
+
+/// Undoes a leaked wireframe `glPolygonMode` on desktop OpenGL (GLES always fills).
+pub inline fn resetPolygonMode() void {
+    if (comptime is_macos) desktop_gl.glPolygonMode(desktop_gl.GL_FRONT_AND_BACK, desktop_gl.GL_FILL);
+}
+
 /// Resets the pixel-pack state a caller's GL code may have leaked, so the next `glReadPixels` writes
 /// exactly `width * height` tightly packed pixels to its client pointer (a leaked `GL_PACK_SKIP_*` or
 /// `GL_PACK_ROW_LENGTH` would write out of bounds, a leaked pack buffer would never write at all).
 pub fn resetPixelPack() void {
     c.glBindBuffer(c.GL_PIXEL_PACK_BUFFER, 0);
     c.glPixelStorei(c.GL_PACK_ALIGNMENT, 1);
+    if (comptime is_macos) c.glPixelStorei(desktop_gl.GL_PACK_SWAP_BYTES, 0);
     inline for (.{ c.GL_PACK_ROW_LENGTH, c.GL_PACK_SKIP_ROWS, c.GL_PACK_SKIP_PIXELS }) |pname| c.glPixelStorei(pname, 0);
 }
 
@@ -747,6 +768,7 @@ pub fn resetPixelPack() void {
 /// next texture upload reads exactly its own tightly packed client memory.
 pub fn resetPixelUnpack() void {
     c.glBindBuffer(c.GL_PIXEL_UNPACK_BUFFER, 0);
+    if (comptime is_macos) c.glPixelStorei(desktop_gl.GL_UNPACK_SWAP_BYTES, 0);
     inline for (.{ c.GL_UNPACK_ROW_LENGTH, c.GL_UNPACK_SKIP_ROWS, c.GL_UNPACK_SKIP_PIXELS }) |pname| c.glPixelStorei(pname, 0);
 }
 

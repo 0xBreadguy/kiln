@@ -847,12 +847,18 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
     };
     const Leak = struct {
         const GL_MIN = 0x8007;
+        const caps = [_]gl.GLenum{
+            gl.GL_DEPTH_TEST,         gl.GL_STENCIL_TEST,    gl.GL_CULL_FACE,
+            gl.GL_RASTERIZER_DISCARD, gl.GL_SAMPLE_COVERAGE, gl.GL_SAMPLE_ALPHA_TO_COVERAGE,
+        };
         buf: gl.GLuint = 0,
         sampler: gl.GLuint = 0,
 
         fn all(self: @This()) void {
             gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
-            inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glEnable(cap);
+            inline for (caps) |cap| gl.glEnable(cap);
+            gl.glEnable(gl.GL_SCISSOR_TEST);
+            gl.glScissor(0, 0, 1, 1);
             gl.glBlendEquation(GL_MIN);
             hideColorBuffer();
             for (0..9) |unit| gl.glBindSampler(@intCast(unit), self.sampler);
@@ -881,12 +887,16 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
         stage: Stage = .prepare,
         leak: Leak = .{},
         fired: u32 = 0,
+        kiln_vaos_seen: u32 = 0,
         show_image: bool = false,
         pass: kiln.gfx.pass.CustomPass = undefined,
 
         fn hit(self: *App, at: Stage) void {
             if (self.stage != at) return;
             self.fired += 1;
+            var vao: gl.GLint = 0;
+            gl.glGetIntegerv(gl.GL_VERTEX_ARRAY_BINDING, &vao);
+            if (vao != 0) self.kiln_vaos_seen += 1;
             self.leak.all();
         }
         fn prepare(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
@@ -969,13 +979,21 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
         try std.testing.expectEqual(@as(u32, 1), app.fired);
         try near(BADGE, driver.probePixel(10, 10));
         try near(ROOT, driver.probePixel(60, 50));
-        for ([_]gl.GLenum{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_RASTERIZER_DISCARD }) |cap| {
+        for (Leak.caps) |cap| {
             try std.testing.expectEqual(@as(gl.GLboolean, gl.GL_FALSE), gl.glIsEnabled(cap));
         }
         try std.testing.expect(driver.renderer.retainedFrameValid());
+        // The host may run any GL between frames too. Start from red so a replay that draws nothing shows.
+        gl.glClearColor(1, 0, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        app.leak.all();
         driver.renderer.replayStable(.{ 0, 0, 0, 1 });
         try std.testing.expectEqual(@as(u32, if (stage == .prepare) 1 else 2), app.fired); // replay never reruns `prepare`
         try near(BADGE, driver.probePixel(10, 10));
+        try near(ROOT, driver.probePixel(60, 50));
+        // This frame starts with a Kiln VAO still bound by the replay.
+        driver.stepOne();
+        try std.testing.expectEqual(@as(u32, 0), app.kiln_vaos_seen);
     }
 
     // Every readback path ignores leaked pack state instead of writing past its client buffer.
@@ -989,6 +1007,19 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
     Leak.pixelStore(app.leak.buf);
     try std.testing.expectEqual(null, try ring.pushAndPop(driver.egl.fbo));
     try std.testing.expectEqualSlices(u8, rgba, (try ring.flushLast()).?);
+
+    // The GPU pack pass ignores a leaked mipmapping sampler, which would make its source texture incomplete.
+    var nv12 = try kiln.headless.readback.ReadbackRing.init(std.testing.allocator, W, H, .nv12);
+    defer nv12.deinit();
+    if (nv12.enableGpuQuantPack()) {
+        var first: [W * H * 3 / 2]u8 = undefined;
+        _ = try nv12.pushTextureAndPop(driver.egl.color_tex, driver.egl.fbo);
+        @memcpy(&first, (try nv12.flushLast()).?);
+        sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
+        gl.glBindSampler(0, app.leak.sampler);
+        _ = try nv12.pushTextureAndPop(driver.egl.color_tex, driver.egl.fbo);
+        try std.testing.expectEqualSlices(u8, &first, (try nv12.flushLast()).?);
+    }
 
     // Uploads ignore leaked unpack state, and the leaked NEAREST samplers never replace the texture's LINEAR filter.
     Leak.pixelStore(app.leak.buf);
@@ -1036,11 +1067,19 @@ test "InitOptions.upload decides alone whether the atlas is uploaded, and upload
     const metrics_only = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
     defer metrics_only.deinit();
     try std.testing.expectEqual(@as(gl.GLuint, 0), metrics_only.tex_id);
+    if (@hasDecl(gl, "glTexStorage2D")) {
+        // A texture GL rejects is an error too, and leaves no name behind.
+        const width = metrics_only.width;
+        defer metrics_only.width = width;
+        metrics_only.width = 1 << 20;
+        try std.testing.expectError(error.GlAtlasUploadFailed, metrics_only.uploadGl(true));
+        try std.testing.expectEqual(@as(gl.GLuint, 0), metrics_only.tex_id);
+    }
 
     const atlas = driver.renderer.text_atlas.?;
     const uploaded = atlas.tex_id;
     try std.testing.expect(uploaded != 0);
-    try std.testing.expectEqual(driver.renderer.caps.has_r11_eac, atlas.uploaded_compressed);
+    try std.testing.expectEqual(@hasDecl(gl, "glTexStorage2D") and driver.renderer.caps.has_r11_eac, atlas.uploaded_compressed);
 
     // Both the live-caps upload and the GL_R8 fallback must put real coverage on screen.
     const fallback = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = true, .use_r11_eac = false });

@@ -559,7 +559,11 @@ pub const Renderer = struct {
         gl_mod.selectColorBuffer(self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
-        inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glDisable(cap);
+        inline for (.{
+            gl.GL_DEPTH_TEST,         gl.GL_STENCIL_TEST,    gl.GL_CULL_FACE,                gl.GL_SCISSOR_TEST,
+            gl.GL_RASTERIZER_DISCARD, gl.GL_SAMPLE_COVERAGE, gl.GL_SAMPLE_ALPHA_TO_COVERAGE,
+        }) |cap| gl.glDisable(cap);
+        gl_mod.resetPolygonMode();
         gl.glEnable(gl.GL_BLEND);
         gl.glBlendEquation(gl.GL_FUNC_ADD);
         setPremulBlend(false);
@@ -1093,8 +1097,8 @@ pub const Renderer = struct {
         }
         self.in_frame = true;
         defer self.in_frame = false;
-        // Texture uploads between frames rebind unit 0 behind the binding cache.
-        self.invalidateGlState();
+        // The host may have run any GL between frames (texture uploads, its own scissor, ...).
+        self.restoreBaselineGlState();
         if (patch and self.dirty_rect_count > 0 and self.rect_instances.items.len > 0) {
             const rect_base = std.mem.sliceAsBytes(self.text_instances.items).len;
             const stride = @sizeOf(SdfInstance);
@@ -1196,6 +1200,7 @@ pub const Renderer = struct {
                 }
             }
         }
+        gl.glBindVertexArray(0); // the hook must not edit a Kiln VAO
         const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
         self.restoreBaselineGlState();
         if (keyed) |key| if (fresh == .texture) {
@@ -1706,6 +1711,7 @@ pub const Renderer = struct {
                 if (tex.premultiplied) setPremulBlend(false);
             },
             .direct_draw => if (vp.hooks.composite) |comp_fn| {
+                gl.glBindVertexArray(0);
                 comp_fn(vp.hooks.ctx, vp.ctx);
                 self.restoreAfterCallback(active_clip, rebind_vbo);
             },

@@ -134,6 +134,7 @@ const GpuPackState = struct {
             gl.glBindVertexArray(self.vao);
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glBindTexture(gl.GL_TEXTURE_2D, src_tex);
+            gl.glBindSampler(0, 0); // a leaked sampler could make the single-level source incomplete
             gl.glUniform1i(self.loc_src_h, src_h);
             gl.glUniform1i(self.loc_flip_y, @intFromBool(flip_y));
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
@@ -179,6 +180,7 @@ pub const ReadbackRing = struct {
         vao: gl.GLint = 0,
         active_tex: gl.GLint = gl.GL_TEXTURE0,
         tex0: gl.GLint = 0,
+        sampler0: gl.GLint = 0,
         pack_align: gl.GLint = 4,
         unpack_align: gl.GLint = 4,
         blend: bool = false,
@@ -198,6 +200,7 @@ pub const ReadbackRing = struct {
             gl.glGetIntegerv(gl.GL_VIEWPORT, &s.viewport);
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &s.tex0);
+            gl.glGetIntegerv(gl.GL_SAMPLER_BINDING, &s.sampler0);
             inline for (caps) |c| @field(s, c[1]) = gl.glIsEnabled(c[0]) == gl.GL_TRUE;
             return s;
         }
@@ -209,6 +212,7 @@ pub const ReadbackRing = struct {
             gl.glBindVertexArray(@bitCast(self.vao));
             gl.glActiveTexture(gl.GL_TEXTURE0);
             gl.glBindTexture(gl.GL_TEXTURE_2D, @bitCast(self.tex0));
+            gl.glBindSampler(0, @bitCast(self.sampler0));
             gl.glActiveTexture(@bitCast(self.active_tex));
             inline for (.{ .{ gl.GL_PACK_ALIGNMENT, self.pack_align }, .{ gl.GL_UNPACK_ALIGNMENT, self.unpack_align } }) |p| gl.glPixelStorei(p[0], p[1]);
             inline for (caps) |c| if (@field(self, c[1])) gl.glEnable(c[0]) else gl.glDisable(c[0]);

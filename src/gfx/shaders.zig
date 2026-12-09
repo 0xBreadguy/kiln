@@ -457,8 +457,8 @@ var cache_dir_len: usize = 0;
 
 /// Sets the program-binary cache directory for every `ProgramCache` (and so `Renderer`) created
 /// afterwards; caches that already exist keep the directory they opened. `dir` must be an absolute
-/// path that fits 511 bytes: anything else, like `""`, turns the cache off. Not synchronized with
-/// concurrent `ProgramCache.init()` calls.
+/// path that fits 511 bytes: anything else, like `""`, turns the cache off (`cacheDir()` then returns
+/// `""`). Not synchronized with concurrent `ProgramCache.init()` calls.
 ///
 /// Cached files are handed to the GL driver as program binaries, so pick a directory only this
 /// user or app can write. Kiln creates it (mode 0700) if missing and never follows a symlink at
@@ -467,10 +467,7 @@ pub fn setCacheDir(dir: []const u8) void {
     const trimmed = std.mem.trimEnd(u8, dir, "/");
     cache_dir_len = 0;
     if (trimmed.len == 0) return;
-    if (trimmed[0] != '/' or trimmed.len >= cache_dir_buf.len or std.mem.findScalar(u8, trimmed, 0) != null) {
-        std.log.warn("Kiln program cache disabled: the cache directory must be an absolute path of at most {d} bytes", .{cache_dir_buf.len - 1});
-        return;
-    }
+    if (trimmed[0] != '/' or trimmed.len >= cache_dir_buf.len or std.mem.findScalar(u8, trimmed, 0) != null) return;
     @memmove(cache_dir_buf[0..trimmed.len], trimmed); // `dir` may be a `cacheDir()` slice
     cache_dir_buf[trimmed.len] = 0;
     cache_dir_len = trimmed.len;
@@ -704,10 +701,6 @@ test "program binary cache container round-trips and GLSL 410 adapter strips ES 
 
 test "setCacheDir accepts only absolute paths and tolerates its own cacheDir() slice" {
     defer setCacheDir("");
-    const saved_level = std.testing.log_level;
-    std.testing.log_level = .err; // each rejected path warns
-    defer std.testing.log_level = saved_level;
-
     const longest = "/" ++ @as([cache_dir_buf.len - 2]u8, @splat('d'));
     for ([_][]const u8{ "/var/cache/app", longest }) |good| {
         setCacheDir(good);
