@@ -171,6 +171,9 @@ pub fn build(b: *std.Build) void {
         .{ "demo_atlas", demo_atlas },     .{ "mono16_atlas", mono16_atlas },
         .{ "subset_atlas", subset_atlas }, .{ "full_atlas", full_atlas },
     });
+    addHostTest(b, test_step, "kiln-compat-tests", "src/compat/tests.zig", optimize, true, &.{
+        .{ .name = "kiln", .module = atlas_kiln_mod },
+    }, &.{});
     addHostTest(b, test_step, "kiln-agent-tests", "src/agent.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
         .{ .name = "kiln-core", .module = kiln_core_mod },

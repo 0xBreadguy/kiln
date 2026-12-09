@@ -71,6 +71,7 @@ kiln/
 │   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
 │   │   ├── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
 │   │   └── gpu_tests.zig            # Headless EGL/CGL GPU `zig test` regressions (`zig build test-headless`)
+│   ├── compat/                      # Recorded v1.1.0 KLA1 atlas + NDJSON wire fixtures and their reader tests (`zig build test`)
 │   ├── behaviors/
 │   │   ├── text_edit.zig            # Single-line UTF-8 text editing state machine
 │   │   ├── slider.zig               # Clamped/stepped scalar slider state machine
