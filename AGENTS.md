@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository instructions for AI coding agents working on **Kiln** (`v1.1.0`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
+Repository instructions for AI coding agents working on **Kiln** (`v1.1.1`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
 
 ## Project overview
 

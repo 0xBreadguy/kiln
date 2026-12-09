@@ -346,8 +346,7 @@ pub const Renderer = struct {
     text_batch_start: usize = 0,
     rect_instances: std.ArrayList(SdfInstance) = .empty,
     rect_elem_ids: std.ArrayList(u32) = .empty,
-    dirty_rect_ranges: [8]DrawSpan = undefined,
-    dirty_rect_count: usize = 0,
+    rects_dirty: bool = false,
     rect_batch_start: usize = 0,
     image_instances: std.ArrayList(ImageInstance) = .empty,
     image_groups: std.ArrayList(ImageGroup) = .empty,
@@ -775,7 +774,7 @@ pub const Renderer = struct {
         self.frame_open = false;
         // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
         if (self.emit_ran) self.restoreBaselineGlState();
-        self.submitFrame(true);
+        self.submitFrame(true, false);
         self.setScissor(false);
     }
 
@@ -791,7 +790,7 @@ pub const Renderer = struct {
             "draw_list",       "prepared_viewports",
         }) |name| @field(self, name).clearRetainingCapacity();
         inline for (.{ "text_layer", "image_layer", "pass_layer" }) |name| @field(self, name).clear();
-        self.dirty_rect_count = 0;
+        self.rects_dirty = false;
         self.image_group_batch_start = 0;
         self.pass_batch_pass = null;
         self.pass_batch_start = 0;
@@ -879,7 +878,7 @@ pub const Renderer = struct {
     /// current frame non-replayable.
     pub fn invalidateRetained(self: *Renderer) void {
         self.has_retained_frame = false;
-        self.dirty_rect_count = 0;
+        self.rects_dirty = false;
     }
 
     /// Updates framebuffer and logical canvas dimensions and, when they change, invalidates the
@@ -1030,30 +1029,6 @@ pub const Renderer = struct {
         return null;
     }
 
-    fn markRectDirty(self: *Renderer, slot: usize) void {
-        if (self.dirty_rect_count < self.dirty_rect_ranges.len) {
-            // Coalesce with last range if adjacent or overlapping.
-            if (self.dirty_rect_count > 0) {
-                const last = &self.dirty_rect_ranges[self.dirty_rect_count - 1];
-                if (slot >= last.first and slot <= last.end) {
-                    if (slot == last.end) last.end = slot + 1;
-                    return;
-                }
-            }
-            self.dirty_rect_ranges[self.dirty_rect_count] = .{ .first = slot, .end = slot + 1 };
-            self.dirty_rect_count += 1;
-        } else {
-            var lo = slot;
-            var hi = slot + 1;
-            for (self.dirty_rect_ranges[0..self.dirty_rect_count]) |r| {
-                lo = @min(lo, r.first);
-                hi = @max(hi, r.end);
-            }
-            self.dirty_rect_ranges[0] = .{ .first = lo, .end = hi };
-            self.dirty_rect_count = 1;
-        }
-    }
-
     fn editableRect(self: *Renderer, comptime what: []const u8, slot: usize) ?*SdfInstance {
         if (self.busy(what)) return null;
         if (!self.has_retained_frame) {
@@ -1063,14 +1038,14 @@ pub const Renderer = struct {
         return if (slot < self.rect_instances.items.len) &self.rect_instances.items[slot] else null;
     }
 
-    /// Updates a retained SDF rect's fill color in-place for O(dirty) `replayPatched()` uploads.
+    /// Updates a retained SDF rect's fill color in-place for `replayPatched()`.
     /// Ignored when no retained frame is active or while a frame is being built/replayed.
     pub fn patchRectColor(self: *Renderer, slot: usize, fill_top: [4]u8, fill_bottom: [4]u8) void {
         const inst = self.editableRect("patchRectColor", slot) orelse return;
         if (std.mem.eql(u8, &inst.color_top, &fill_top) and std.mem.eql(u8, &inst.color_bottom, &fill_bottom)) return;
         inst.color_top = fill_top;
         inst.color_bottom = fill_bottom;
-        self.markRectDirty(slot);
+        self.rects_dirty = true;
     }
 
     /// Updates a retained SDF rect's progress/meter fill fraction and accent color in-place.
@@ -1079,12 +1054,12 @@ pub const Renderer = struct {
         const inst = self.editableRect("patchRectFillFraction", slot) orelse return;
         inst.params[1] = fill_frac;
         inst.fill_accent = accent;
-        self.markRectDirty(slot);
+        self.rects_dirty = true;
     }
 
-    /// Uploads only dirty patched `SdfInstance` ranges via `glBufferSubData` and replays the
-    /// retained GPU draw list without running Clay layout or rebuilding/orphaning the frame VBO,
-    /// preserving `transparent_clear` from the last `render()`.
+    /// Re-uploads patched retained instance buffers via non-blocking VBO orphaning (skipping
+    /// Clay layout and batch construction) and replays the retained GPU draw list, preserving
+    /// `transparent_clear` from the last `render()`.
     pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
         self.replay("replayPatched", clear_color, true);
     }
@@ -1099,19 +1074,19 @@ pub const Renderer = struct {
         defer self.in_frame = false;
         // The host may have run any GL between frames (texture uploads, its own scissor, ...).
         self.restoreBaselineGlState();
-        if (patch and self.dirty_rect_count > 0 and self.rect_instances.items.len > 0) {
-            const rect_base = std.mem.sliceAsBytes(self.text_instances.items).len;
-            const stride = @sizeOf(SdfInstance);
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[self.frame_ring_idx]);
-            for (self.dirty_rect_ranges[0..self.dirty_rect_count]) |r| {
-                const slice = std.mem.sliceAsBytes(self.rect_instances.items[r.first..r.end]);
-                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(rect_base + r.first * stride), @intCast(slice.len), slice.ptr);
+        const reupload = patch and self.rects_dirty and self.rect_instances.items.len > 0;
+        if (reupload) {
+            // Rotate the ring when no CustomPass depends on the prior PassRun.vbo name;
+            // either way uploadFrameVbo(true) orphans with glBufferData(NULL) + unsynchronized
+            // map instead of in-place glBufferSubData, avoiding CPU<->GPU stalls on in-flight VBOs.
+            if (self.pass_bytes.items.len == 0) {
+                self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
             }
-            self.dirty_rect_count = 0;
+            self.rects_dirty = false;
         }
         self.clear(clear_color, self.last_transparent_clear);
         self.setBlend(true);
-        self.submitFrame(false);
+        self.submitFrame(reupload, true);
         self.setScissor(false);
     }
 
@@ -1642,17 +1617,17 @@ pub const Renderer = struct {
         return layout;
     }
 
-    fn submitFrame(self: *Renderer, upload: bool) void {
+    fn submitFrame(self: *Renderer, upload: bool, is_replay: bool) void {
         const lay = self.uploadFrameVbo(upload);
         // A replay after the texture cache changed must not bind names recorded in the retained frame.
-        const skip_images = !upload and self.imagesStale();
+        const skip_images = is_replay and self.imagesStale();
         var active_clip: ?[4]i32 = null;
         for (self.draw_list.items) |op| {
-            self.execDrawOp(op, lay, upload, skip_images, &active_clip);
+            self.execDrawOp(op, lay, is_replay, skip_images, &active_clip);
         }
     }
 
-    inline fn execDrawOp(self: *Renderer, op: DrawOp, lay: FrameVboLayout, upload: bool, skip_images: bool, active_clip: *?[4]i32) void {
+    inline fn execDrawOp(self: *Renderer, op: DrawOp, lay: FrameVboLayout, is_replay: bool, skip_images: bool, active_clip: *?[4]i32) void {
         const rebind_vbo: gl.GLuint = if (lay.byte_count != 0) lay.vbo else 0;
         switch (op) {
             .text => |s| self.submitText(s.first, s.end),
@@ -1661,7 +1636,7 @@ pub const Renderer = struct {
             .pass => |p| {
                 const draw_fn = p.pass.draw orelse return;
                 gl.glBindVertexArray(0);
-                const frame = self.passFrame(active_clip.*, !upload);
+                const frame = self.passFrame(active_clip.*, is_replay);
                 draw_fn(p.pass.ctx, .{ .vbo = lay.vbo, .byte_offset = lay.pass_base + p.byte_first, .instance_count = p.count }, &frame);
                 self.restoreAfterCallback(active_clip.*, lay.vbo);
                 self.pass_draws += 1;
