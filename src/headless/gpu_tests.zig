@@ -1038,3 +1038,93 @@ test "InitOptions.upload decides alone whether the atlas is uploaded, and upload
     }
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }
+
+test "ProgramCache reads back what it wrote, stays on the directory it opened, and never follows symlinks" {
+    const shaders = kiln.gfx.shaders;
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16 });
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.probe();
+    if (!caps.has_program_binary) return error.SkipZigTest; // always on macOS
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const dir_a = try std.fs.path.join(alloc, &.{ root, "a" }); // created by the cache itself
+    defer alloc.free(dir_a);
+    defer shaders.setCacheDir("");
+
+    const Link = struct {
+        fn once(cache: *shaders.ProgramCache) !void {
+            const prog = try cache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+            gl.glDeleteProgram(prog);
+        }
+        /// Links once on a fresh cache and returns `{hits, misses}`.
+        fn fresh(c: gl_mod.GlCaps) ![2]usize {
+            var cache = shaders.ProgramCache.init(std.testing.allocator, c);
+            defer cache.deinit(true);
+            try std.testing.expect(cache.enabled);
+            try once(&cache);
+            return .{ cache.hits, cache.misses };
+        }
+    };
+
+    // Retargeting (or disabling) the global directory after init must not move a live cache.
+    shaders.setCacheDir(dir_a);
+    {
+        var cache = shaders.ProgramCache.init(alloc, caps);
+        defer cache.deinit(true);
+        try tmp.dir.createDir(io, "b", .default_dir);
+        const dir_b = try std.fs.path.join(alloc, &.{ root, "b" });
+        defer alloc.free(dir_b);
+        shaders.setCacheDir(dir_b);
+        try Link.once(&cache);
+        try std.testing.expectEqual([2]usize{ 0, 1 }, .{ cache.hits, cache.misses });
+        try Link.once(&cache);
+        try std.testing.expectEqual([2]usize{ 1, 1 }, .{ cache.hits, cache.misses });
+    }
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps)); // "b" was still empty
+    shaders.setCacheDir(dir_a);
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+
+    // A symlinked entry is neither loaded nor written through; the save replaces the link.
+    var a = try tmp.dir.openDir(io, "a", .{ .iterate = true });
+    defer a.close(io);
+    var name_buf: [64]u8 = undefined;
+    var entry: []const u8 = "";
+    var it = a.iterate();
+    while (try it.next(io)) |e| {
+        try std.testing.expect(entry.len == 0); // exactly one file: no leftover `.tmp`
+        entry = try std.fmt.bufPrint(&name_buf, "{s}", .{e.name});
+    }
+    try std.testing.expect(std.mem.startsWith(u8, entry, "ksh1_") and std.mem.endsWith(u8, entry, ".bin"));
+    const good = try a.readFileAlloc(io, entry, alloc, .unlimited);
+    defer alloc.free(good);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.bin", .data = good });
+    try a.deleteFile(io, entry);
+    try a.symLink(io, "../outside.bin", entry, .{});
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+    const outside = try tmp.dir.readFileAlloc(io, "outside.bin", alloc, .unlimited);
+    defer alloc.free(outside);
+    try std.testing.expectEqualSlices(u8, good, outside);
+
+    // A truncated entry is relinked and repaired rather than trusted.
+    try a.writeFile(io, .{ .sub_path = entry, .data = good[0 .. good.len / 2] });
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+
+    // A symlinked or unopenable directory disables the cache instead of redirecting it.
+    try tmp.dir.symLink(io, "a", "link", .{});
+    for ([_][]const u8{ "link", "outside.bin", "missing/child" }) |name| {
+        const path = try std.fs.path.join(alloc, &.{ root, name });
+        defer alloc.free(path);
+        shaders.setCacheDir(path);
+        var cache = shaders.ProgramCache.init(alloc, caps);
+        defer cache.deinit(true);
+        try std.testing.expect(!cache.enabled);
+        try Link.once(&cache);
+    }
+}
