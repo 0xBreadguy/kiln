@@ -371,7 +371,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 All `png` paths accepted by `snapshot` and `export_frame` are confined to `SessionConfig.output_dir` (default `null` = current working directory, opened and pinned as an OS directory descriptor at `HeadlessDriver.init()` via `pinOutputDir()` with `follow_symlinks = false` so subsequent `chdir` calls cannot relocate the jail).
 
-`validateSafeRelativePath()` and `writeBytesAtomicInDir()` reject empty or >512-byte paths, absolute paths, `.` / `..` / empty segments, backslashes, `:` drive prefixes, NUL bytes, and intermediate directory symlinks with `error.UnsafeOutputPath` (`{"ok":false,"error":"UnsafeOutputPath"}`). Valid writes create an exclusive sibling temp file and atomically rename it into place.
+`validateSafeRelativePath()` and `writeBytesAtomicInDir()` reject empty or >512-byte paths, absolute paths, `.` / `..` / empty segments, backslashes, `:` drive prefixes, NUL bytes, and intermediate directory symlinks with `error.UnsafeOutputPath` (`{"ok":false,"error":"UnsafeOutputPath"}`). Valid writes create an exclusive sibling temp file and atomically rename it into place, replacing any existing file at that relative path — point `SessionConfig.output_dir` at a dedicated capture directory (such as `"captures"` or a temporary folder) rather than a project root containing source assets.
 
 ---
 

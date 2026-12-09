@@ -509,8 +509,7 @@ fn addStarter(
         }),
     });
     exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
-    // No GL context is created, but `kiln.text` references GL symbols outside test builds.
-    linkHeadless(exe, b.graph.host);
+    // Pure-CPU `CpuDriver` starters link libc only (no EGL/GL libraries required).
     step.dependOn(&b.addRunArtifact(exe).step);
 }
 

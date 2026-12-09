@@ -79,7 +79,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 2. **Pixel-accurate headless GPU tests (`HeadlessDriver`):**
    - Uses surfaceless Mesa EGL (Linux) or headless CGL (macOS) with zero SDL3 dependency.
    - Configure `SessionConfig.max_elements` (default `2048`, valid `16..=262_144`, matching `CpuDriver.Config.max_elements`) when verifying high-element-count layouts.
-   - Always confine PNG captures via `SessionConfig.output_dir`; paths are relative-only and symlink-jailed.
+   - Always point `SessionConfig.output_dir` at a dedicated capture folder (such as `"captures"` or a temp dir) rather than a project root; paths are relative-only and symlink-jailed, and captures atomically overwrite existing files at the same relative path.
    - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
    - For a local offscreen movie, set `driver.recorder = &rec` (a `driver.FrameRecorder` over a caller-owned writer) and step normally; every session-stepped frame, including agent `act`/`seek` ticks pumped via `server.pollOnce(&driver.session, driver.backendHooks())`, is captured top-down with `.secret`/`.hidden` regions masked. Use raw `rgba` at the configured FPS, omit a vertical flip, and call `rec.finish()` to drain the last frame.
 3. **Live interactive apps (`kiln-agent`):**

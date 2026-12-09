@@ -1,7 +1,6 @@
 //! Minimal Kiln UI example:
 //! A greeting header + interactive counter button laid out with Clay, annotated with
 //! `SemanticTree`, and verified deterministically on pure CPU via `CpuDriver` (no GL context, window, or SDL3).
-//! As an executable it still links GL symbols: call `kiln_build.linkHeadless(exe, target)`.
 const std = @import("std");
 const kiln = @import("kiln");
 const clay = kiln.layout.clay;

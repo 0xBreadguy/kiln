@@ -894,12 +894,14 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
         }
     };
 
+    std.Io.Dir.cwd().createDirPath(io, "zig-out/captures") catch {};
     var app = BrightSecretApp{};
     var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{
         .width = 64,
         .height = 64,
         .dpr = 1.0,
         .clear_color = .{ 1.0, 0.0, 0.0, 1.0 },
+        .output_dir = "zig-out/captures",
     }, null, .{
         .ctx = &app,
         .update = BrightSecretApp.update,
@@ -917,7 +919,7 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
     if (!driver.semantics().truncated) return error.ExpectedTruncatedSemantics;
 
     // Direct capturePng must fail closed with error.SemanticTreeTruncated and write no file.
-    const leak_name = "zig-out/verify_truncated_must_not_exist.png";
+    const leak_name = "verify_truncated_must_not_exist.png";
     driver.output_dir_fd.deleteFile(io, leak_name) catch {};
     if (driver.capturePng(leak_name)) |_| {
         return error.TruncatedCaptureDidNotFailClosed;
@@ -938,9 +940,9 @@ fn verifyHeadlessTruncatedFailClosed(allocator: std.mem.Allocator, io: std.Io) !
     // NDJSON snapshot with png / probe and export_frame must fail closed without writing a file.
     var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"zig-out/verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotPngNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotPngNotBlocked);
     _ = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"probe\":[[10,10]]}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedSnapshotProbeNotBlocked);
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":128,\"height\":128,\"png\":\"zig-out/verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedExportNotBlocked);
+    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":128,\"height\":128,\"png\":\"verify_truncated_must_not_exist.png\"}", "\"error\":\"semantic_tree_truncated\"", error.TruncatedExportNotBlocked);
     if (driver.egl.width != 64 or driver.egl.height != 64) return error.TruncatedExportDidNotRestoreSize;
     if (driver.output_dir_fd.openFile(io, leak_name, .{})) |f| {
         f.close(io);
@@ -959,9 +961,10 @@ fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
     var caps: gl_mod.GlCaps = .{};
 
     {
+        std.Io.Dir.cwd().createDirPath(io, "zig-out/captures") catch {};
         // Start at 640x480 for the ~35-frame spring settle (~5.3x fewer HDR+bloom pixels on software GL),
         // then exercise `{"op":"resize"}` up to 1280x720 before 720p snapshot, 4K export, and banding checks.
-        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, DEMO_ATLAS, app.callbacks());
+        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0, .output_dir = "zig-out/captures" }, DEMO_ATLAS, app.callbacks());
         defer driver.deinit();
 
         var resp: std.Io.Writer.Allocating = .init(allocator);
@@ -982,7 +985,7 @@ fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
         if (driver.egl.width != 1280 or driver.egl.height != 720) return error.ResizeDidNotApply;
 
         // 4. 720p snapshot + PNG capture + semantic tree check + beacon pixel probe at settled focus target
-        const snap = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"zig-out/verify_720p.png\",\"probe\":[[60,60]]}", "\"ok\":true", error.SnapshotFailed);
+        const snap = try runDriverCmd(&driver, &resp, "{\"op\":\"snapshot\",\"png\":\"verify_720p.png\",\"probe\":[[60,60]]}", "\"ok\":true", error.SnapshotFailed);
         if (std.mem.find(u8, snap, "\"id\":\"stage.focus_target\"") == null) return error.Missing3DSemanticNode;
         if (std.mem.find(u8, snap, "\"id\":\"controls.boost\"") == null) return error.MissingUiSemanticNode;
         const target_node = driver.semantics().find("stage.focus_target") orelse return error.Missing3DSemanticNode;
@@ -992,7 +995,7 @@ fn verifyHeadless(allocator: std.mem.Allocator, io: std.Io) !void {
         if (beacon_px[0] < 80) return error.ViewportBeaconNotRendered;
 
         // 5. Deterministic 4K export_frame (3840x2160) without disturbing interactive size
-        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"zig-out/verify_4k.png\"}", "\"ok\":true", error.Export4kFailed);
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"export_frame\",\"width\":3840,\"height\":2160,\"dpr\":2.0,\"time_ms\":1000.0,\"png\":\"verify_4k.png\"}", "\"ok\":true", error.Export4kFailed);
         if (driver.egl.width != 1280 or driver.egl.height != 720) return error.Export4kDidNotRestoreSize;
 
         // 6. Async PBO ReadbackRing (3 pipelined frames)

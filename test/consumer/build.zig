@@ -23,22 +23,28 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // This project's own app, then the packaged starters, all run through `main()`.
-    const roots = [_]struct { []const u8, std.Build.LazyPath }{
-        .{ "consumer", b.path("main.zig") },
-        .{ "minimal_ui", kiln_dep.path("examples/minimal_ui.zig") },
-        .{ "controls_inspector", kiln_dep.path("examples/controls_inspector.zig") },
+    // This project's own app exercises `linkHeadless`; the packaged `CpuDriver` starters
+    // link libc only (proving pure-CPU executables need zero EGL/GL libraries).
+    const roots = [_]struct { []const u8, std.Build.LazyPath, bool }{
+        .{ "consumer", b.path("main.zig"), true },
+        .{ "minimal_ui", kiln_dep.path("examples/minimal_ui.zig"), false },
+        .{ "controls_inspector", kiln_dep.path("examples/controls_inspector.zig"), false },
     };
     for (roots) |root| {
         const exe = b.addExecutable(.{
             .name = root[0],
-            .root_module = b.createModule(.{ .root_source_file = root[1], .target = target, .optimize = optimize }),
+            .root_module = b.createModule(.{
+                .root_source_file = root[1],
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
         });
         inline for (.{ "kiln", "kiln-core", "kiln-behaviors", "kiln-agent" }) |name| {
             exe.root_module.addImport(name, kiln_dep.module(name));
         }
         exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = atlas });
-        kiln_build.linkHeadless(exe, target);
+        if (root[2]) kiln_build.linkHeadless(exe, target);
         check.dependOn(&b.addRunArtifact(exe).step);
     }
 
