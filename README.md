@@ -90,6 +90,9 @@ zig build bench
 zig build smoke-core
 zig build smoke-behaviors
 
+# Build and run the pure-CPU starter examples (minimal_ui, controls_inspector)
+zig build examples
+
 # Build or run the interactive SDL3 multi-pass HDR viewport demo
 zig build build-demo
 zig build demo
@@ -160,7 +163,7 @@ exe.root_module.addImport("kiln-agent", kiln_dep.module("kiln-agent"));
 Starter examples and consumer agent guidance:
 
 - [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver` (~105 lines).
-- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping with `scroll_into_view` reveal, privacy redaction, and batched semantic `act` (~250 lines).
+- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping with `scroll_into_view` reveal, privacy redaction, and batched semantic `act` (~290 lines).
 - [skills/kiln/SKILL.md](skills/kiln/SKILL.md) — concise consumer skill for AI coding agents building with Kiln.
 
 **Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.

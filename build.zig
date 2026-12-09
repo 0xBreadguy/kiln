@@ -183,6 +183,11 @@ pub fn build(b: *std.Build) void {
         .{ .name = "kiln-behaviors", .module = kiln_behaviors_mod },
     }, &.{.{ "demo_atlas", demo_atlas }});
 
+    // Tests never analyze `main()`, so `zig build examples` runs both starters as real executables.
+    const examples_step = b.step("examples", "Build and run the minimal_ui and controls_inspector starters");
+    addStarter(b, examples_step, "minimal_ui", atlas_kiln_mod, kiln_behaviors_mod, demo_atlas, optimize);
+    addStarter(b, examples_step, "controls_inspector", atlas_kiln_mod, kiln_behaviors_mod, demo_atlas, optimize);
+
     // Compile-only object check (`-fno-emit-bin`, never linked against `-lSDL3`)
     // that forces Zig Sema across every `sdl` binding signature and every concrete
     // public `DesktopWindow` method body (catching lazy-compiled Zig API drift
@@ -475,6 +480,34 @@ fn addHostTest(
     for (anon_imports) |imp| t.root_module.addAnonymousImport(imp[0], .{ .root_source_file = imp[1] });
     if (link_libc) t.root_module.linkSystemLibrary("m", .{});
     test_step.dependOn(&b.addRunArtifact(t).step);
+}
+
+fn addStarter(
+    b: *std.Build,
+    step: *std.Build.Step,
+    name: []const u8,
+    kiln_mod: *std.Build.Module,
+    behaviors_mod: *std.Build.Module,
+    demo_atlas: std.Build.LazyPath,
+    optimize: std.lang.Optimize,
+) void {
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_mod },
+                .{ .name = "kiln-behaviors", .module = behaviors_mod },
+            },
+        }),
+    });
+    exe.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    // No GL context is created, but `kiln.text` references GL symbols outside test builds.
+    linkHeadless(exe, b.graph.host);
+    step.dependOn(&b.addRunArtifact(exe).step);
 }
 
 fn addWasmSmokeStep(

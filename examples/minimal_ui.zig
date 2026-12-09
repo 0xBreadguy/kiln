@@ -1,4 +1,4 @@
-//! Minimal Kiln UI example (~90 lines):
+//! Minimal Kiln UI example (~105 lines):
 //! A greeting header + interactive counter button laid out with Clay, annotated with
 //! `SemanticTree`, and verified deterministically on pure CPU via `CpuDriver` (zero EGL/SDL3).
 const std = @import("std");
@@ -75,9 +75,10 @@ const CounterApp = struct {
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    try runMinimalDemo(gpa.allocator());
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const result = runMinimalDemo(gpa.allocator());
+    if (gpa.deinit() != 0) return error.MemoryLeak;
+    return result;
 }
 
 fn runMinimalDemo(allocator: std.mem.Allocator) !void {

@@ -1,4 +1,4 @@
-//! Controls Inspector example (~155 lines):
+//! Controls Inspector example (~290 lines):
 //! Demonstrates composing `kiln` (Clay layout, `KLA1` baked font metrics, `SemanticTree` clip/privacy
 //! truth, batched semantic `act`, `Spring` motion) with opt-in `kiln-behaviors` (`SliderState`,
 //! `TextEdit`, `ScrollState`, `TabFocusOrder`) — verified deterministically via `CpuDriver`.
@@ -21,6 +21,7 @@ const InspectorApp = struct {
     preset_name: behaviors.TextEdit = .{},
     api_token: behaviors.TextEdit = .{},
     scroll: behaviors.ScrollState = .{},
+    /// Always one of `focus_ring`'s static ids, so it stays valid across frames.
     focused_id: []const u8 = "ctrl.name",
 
     const focus_ring = [_]behaviors.FocusItem{
@@ -29,9 +30,28 @@ const InspectorApp = struct {
         .{ .id = "ctrl.token" },
     };
 
+    /// Maps a callback's borrowed target id (valid only for that frame) to its static `focus_ring` id.
+    fn focusRingId(target: []const u8) ?[]const u8 {
+        for (focus_ring) |item| {
+            if (std.mem.eql(u8, item.id, target)) return item.id;
+        }
+        return null;
+    }
+
     fn deinit(self: *InspectorApp) void {
         self.preset_name.deinit(self.allocator);
         self.api_token.deinit(self.allocator);
+    }
+
+    fn callbacks(self: *InspectorApp) session_mod.AppCallbacks {
+        return .{
+            .ctx = self,
+            .update = update,
+            .layout = layout,
+            .on_event = onEvent,
+            .scroll_into_view = reveal,
+            .on_action = onAction,
+        };
     }
 
     fn update(raw: *anyopaque, dt: f32, _: f64, _: u64) bool {
@@ -153,7 +173,7 @@ const InspectorApp = struct {
     fn onAction(raw: *anyopaque, act: session_mod.SemanticAction) session_mod.ActionResult {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (std.mem.eql(u8, act.action, "focus")) {
-            self.focused_id = act.target;
+            self.focused_id = focusRingId(act.target) orelse return .{ .err = "unhandled" };
             return .ok;
         }
         if (std.mem.eql(u8, act.action, "text")) {
@@ -177,9 +197,10 @@ const InspectorApp = struct {
 };
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    try runControlsInspector(gpa.allocator());
+    var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    const result = runControlsInspector(gpa.allocator());
+    if (gpa.deinit() != 0) return error.MemoryLeak;
+    return result;
 }
 
 fn runControlsInspector(allocator: std.mem.Allocator) !void {
@@ -187,14 +208,7 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
     defer app.deinit();
     try app.api_token.setText(allocator, "sk-live-secret-token");
 
-    var drv = try CpuDriver.init(allocator, .{ .width = 640, .height = 480 }, DEMO_ATLAS, .{
-        .ctx = &app,
-        .update = InspectorApp.update,
-        .layout = InspectorApp.layout,
-        .on_event = InspectorApp.onEvent,
-        .scroll_into_view = InspectorApp.reveal,
-        .on_action = InspectorApp.onAction,
-    });
+    var drv = try CpuDriver.init(allocator, .{ .width = 640, .height = 480 }, DEMO_ATLAS, app.callbacks());
     defer drv.deinit();
 
     // Batched multi-step semantic workflow + inline snapshot
@@ -247,4 +261,28 @@ fn runControlsInspector(allocator: std.mem.Allocator) !void {
 
 test "controls_inspector verifies behaviors, clip truth, privacy redaction, and batched act" {
     try runControlsInspector(std.testing.allocator);
+}
+
+test "focus set by a semantic action outlives the semantic tree that named it" {
+    const allocator = std.testing.allocator;
+    var app = InspectorApp{ .allocator = allocator };
+    defer app.deinit();
+    {
+        var drv = try CpuDriver.init(allocator, .{ .width = 640, .height = 480 }, DEMO_ATLAS, app.callbacks());
+        defer drv.deinit();
+
+        const focused = try drv.commandAlloc(allocator, "{\"op\":\"act\",\"action\":\"focus\",\"target\":\"API Token\"}");
+        defer allocator.free(focused);
+        try std.testing.expect(std.mem.find(u8, focused, "\"ok\":true") != null);
+
+        // Each new value length shifts every later allocation in the per-frame semantic arena.
+        for (0..4) |_| {
+            _ = try app.preset_name.insertText(allocator, "preset ");
+            drv.stepOne();
+            try std.testing.expectEqualStrings("ctrl.token", app.focused_id);
+            try std.testing.expect(drv.find("ctrl.token").?.focused);
+        }
+    }
+    // The driver freed its arenas, so a borrowed id would dangle here.
+    try std.testing.expectEqualStrings("ctrl.token", app.focused_id);
 }
