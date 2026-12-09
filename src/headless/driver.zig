@@ -11,7 +11,8 @@ const semantics_mod = @import("../layout/semantics.zig");
 const loop_mod = @import("kiln-core").loop;
 const viewport_mod = @import("../gfx/viewport.zig");
 const host_mod = @import("../host/host.zig");
-const gl = @import("../gfx/gl.zig").c;
+const gl_mod = @import("../gfx/gl.zig");
+const gl = gl_mod.c;
 const readback_mod = @import("readback.zig");
 pub const session_mod = @import("session.zig");
 
@@ -78,12 +79,14 @@ pub const FrameRecorder = struct {
     /// Redacts `.secret` (solid fill) and `.hidden` (`clear_color`) rects of `sem` in `fbo` (the whole
     /// frame when `sem.truncated`), queues it for readback, and writes the previous frame. Frames of
     /// another size are skipped (compare `frames` with the steps taken to detect this). Enables all color
-    /// writes (so a leaked `glColorMask` cannot skip redaction) and leaves scissor disabled, so
+    /// writes, the color buffer, and rasterization (so leaked GL state cannot skip redaction) and leaves scissor disabled, so
     /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
         if (self.err != null or std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) return;
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
+        gl_mod.selectColorBuffer(fbo);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+        gl.glDisable(gl.GL_RASTERIZER_DISCARD);
         gl.glEnable(gl.GL_SCISSOR_TEST);
         if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |n| {
             if (n.privacy == .public) continue;

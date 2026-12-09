@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const kiln = @import("kiln");
 const gl_mod = kiln.gfx.gl;
 const gl = gl_mod.c;
+const DEMO_ATLAS = @embedFile("demo_atlas");
 
 comptime {
     // Regression guard for issue #31: these tests MUST execute under `builtin.is_test == true`.
@@ -96,6 +97,19 @@ test "GlCaps.probe queries live EGL/CGL capabilities under builtin.is_test" {
     try std.testing.expectEqual(gl_mod.GlCaps{}, gl_mod.GlCaps.probe());
 }
 
+test "a failed EglHeadless.init leaves no context behind and the next init works" {
+    // No GL implementation accepts this edge length, so the context comes up but its FBO cannot.
+    const too_big = 1 << 24;
+    for (0..4) |_| {
+        try std.testing.expectError(error.FboIncomplete, kiln.headless.egl.EglHeadless.init(.{ .width = too_big, .height = 1 }));
+        // Default caps mean no context is current.
+        try std.testing.expectEqual(gl_mod.GlCaps{}, gl_mod.GlCaps.probe());
+    }
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16 });
+    defer egl.deinit();
+    try std.testing.expect(gl_mod.GlCaps.probe().max_texture_size >= 4096);
+}
+
 test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
     const DummyApp = struct {
         dummy: u8 = 0,
@@ -115,12 +129,11 @@ test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
         }
     };
 
-    // Pass `null` for `atlas_blob`: `TextAtlas.uploadGl` still short-circuits under `builtin.is_test`.
     var app = DummyApp{};
     var driver = try kiln.headless.driver.HeadlessDriver.init(
         std.testing.allocator,
         .{ .width = 128, .height = 128, .dpr = 1.0 },
-        null,
+        DEMO_ATLAS,
         .{ .ctx = &app, .update = DummyApp.update, .layout = DummyApp.layout },
     );
     defer driver.deinit();
@@ -515,7 +528,9 @@ test "HeadlessDriver GpuViewport describe() viewport_object inherits modal occlu
 
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
 
-    // Case 1: Annotated GpuViewport before a visible `.modal = true` dialog (Dolly #41 repro).
+    // Case 1: annotated GpuViewport painted before a visible `.modal = true` dialog. The dialog must
+    // occlude both the viewport and the object its `describe()` hook projects, even though that
+    // object claims `.modal` itself.
     app.show_modal = true;
     driver.stepOne();
     try std.testing.expect(app.bg_vp.describes >= 1);
@@ -791,7 +806,13 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     defer rec.deinit();
 
     driver.stepOne(); // unrecorded: the fbo now holds unredacted private pixels
-    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE); // leaked host state must not skip redaction
+    // Leaked host GL state must not skip redaction.
+    driver.egl.bind();
+    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
+    gl.glEnable(gl.GL_RASTERIZER_DISCARD);
+    gl.glDrawBuffers(1, &@as(gl.GLenum, 0)); // GL_NONE
+    gl.glReadBuffer(0);
+    rec.capture(driver.egl.fbo, driver.egl.color_tex, W, H, 1.0, driver.semantics(), driver.clear_color);
     driver.recorder = &rec;
     driver.seekFrames(3);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -799,11 +820,11 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     try driver.handleCommandJson("{\"op\":\"seek\",\"frames\":3}", &out.writer); // agent multi-tick frames are recorded too
     driver.recorder = null;
     driver.stepOne(); // not recorded
-    try std.testing.expectEqual(@as(u64, 6), try rec.finish());
+    try std.testing.expectEqual(@as(u64, 7), try rec.finish());
 
     const frame_bytes = W * H * 4;
-    try std.testing.expectEqual(6 * frame_bytes, sink.written().len);
-    for (0..6) |f| {
+    try std.testing.expectEqual(7 * frame_bytes, sink.written().len);
+    for (0..7) |f| {
         const px = sink.written()[f * frame_bytes ..][0..frame_bytes];
         const at = struct {
             fn get(buf: []const u8, x: usize, y: usize) [4]u8 {
@@ -816,4 +837,360 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
         for (bg[0..3], [3]u8{ 200, 40, 40 }) |got, want| try std.testing.expect(@abs(@as(i16, got) - want) <= 2);
     }
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, uploads, or readback" {
+    const sampler_gl = struct {
+        extern "c" fn glGenSamplers(n: gl.GLsizei, samplers: [*c]gl.GLuint) void;
+        extern "c" fn glDeleteSamplers(n: gl.GLsizei, samplers: [*c]const gl.GLuint) void;
+        extern "c" fn glSamplerParameteri(sampler: gl.GLuint, pname: gl.GLenum, param: gl.GLint) void;
+    };
+    const Leak = struct {
+        const GL_MIN = 0x8007;
+        const caps = [_]gl.GLenum{
+            gl.GL_DEPTH_TEST,         gl.GL_STENCIL_TEST,    gl.GL_CULL_FACE,
+            gl.GL_RASTERIZER_DISCARD, gl.GL_SAMPLE_COVERAGE, gl.GL_SAMPLE_ALPHA_TO_COVERAGE,
+        };
+        buf: gl.GLuint = 0,
+        sampler: gl.GLuint = 0,
+
+        fn all(self: @This()) void {
+            gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
+            inline for (caps) |cap| gl.glEnable(cap);
+            gl.glEnable(gl.GL_SCISSOR_TEST);
+            gl.glScissor(0, 0, 1, 1);
+            gl.glBlendEquation(GL_MIN);
+            hideColorBuffer();
+            for (0..9) |unit| gl.glBindSampler(@intCast(unit), self.sampler);
+            pixelStore(self.buf);
+        }
+
+        fn hideColorBuffer() void {
+            gl.glDrawBuffers(1, &@as(gl.GLenum, 0)); // GL_NONE
+            gl.glReadBuffer(0);
+        }
+
+        fn pixelStore(buf: gl.GLuint) void {
+            gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, buf);
+            gl.glBindBuffer(gl.GL_PIXEL_UNPACK_BUFFER, buf);
+            inline for (.{
+                .{ gl.GL_PACK_ALIGNMENT, 8 },   .{ gl.GL_UNPACK_ALIGNMENT, 8 },
+                .{ gl.GL_PACK_ROW_LENGTH, 7 },  .{ gl.GL_UNPACK_ROW_LENGTH, 7 },
+                .{ gl.GL_PACK_SKIP_ROWS, 1 },   .{ gl.GL_UNPACK_SKIP_ROWS, 1 },
+                .{ gl.GL_PACK_SKIP_PIXELS, 1 }, .{ gl.GL_UNPACK_SKIP_PIXELS, 1 },
+            }) |p| gl.glPixelStorei(p[0], p[1]);
+        }
+    };
+    const Stage = enum { prepare, composite, pass_draw, app_draw };
+    const LeakApp = struct {
+        const App = @This();
+        stage: Stage = .prepare,
+        leak: Leak = .{},
+        fired: u32 = 0,
+        kiln_vaos_seen: u32 = 0,
+        show_image: bool = false,
+        pass: kiln.gfx.pass.CustomPass = undefined,
+
+        fn hit(self: *App, at: Stage) void {
+            if (self.stage != at) return;
+            self.fired += 1;
+            var vao: gl.GLint = 0;
+            gl.glGetIntegerv(gl.GL_VERTEX_ARRAY_BINDING, &vao);
+            if (vao != 0) self.kiln_vaos_seen += 1;
+            self.leak.all();
+        }
+        fn prepare(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.prepare);
+            return .direct_draw;
+        }
+        fn composite(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.composite);
+        }
+        fn emit(raw: *anyopaque, r: *kiln.gfx.renderer.Renderer, box: kiln.gfx.viewport.LogicalRect, _: u32, _: ?*const anyopaque, _: *const kiln.gfx.pass.PassFrame) void {
+            r.queuePassInstance(&@as(*App, @ptrCast(@alignCast(raw))).pass, box, &@as([4]u8, @splat(0)));
+        }
+        fn passDraw(raw: *anyopaque, _: kiln.gfx.pass.PassRun, _: *const kiln.gfx.pass.PassFrame) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.pass_draw);
+        }
+        fn appDraw(raw: *anyopaque, _: kiln.gfx.viewport.LogicalRect) void {
+            @as(*App, @ptrCast(@alignCast(raw))).hit(.app_draw);
+        }
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, l: *kiln.layout.clay.LayoutContext, _: *kiln.layout.semantics.SemanticTree) void {
+            const self: *App = @ptrCast(@alignCast(raw));
+            const cl = kiln.layout.clay;
+            const custom = kiln.layout.custom;
+            cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .backgroundColor = cl.rgba(16, 20, 28, 255) });
+            cl.openElement(.{
+                .id = cl.id("leaky"),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
+                .custom = .{ .customData = l.allocCustom(switch (self.stage) {
+                    .prepare, .composite => custom.CustomElement.gpuViewport(.{
+                        .id = 1,
+                        .hooks = .{ .ctx = self, .prepare = prepare, .composite = composite },
+                        .retention = .{ .keyed = 1 },
+                    }),
+                    .pass_draw => custom.CustomElement.customPass(&self.pass, null),
+                    .app_draw => custom.CustomElement.appCustom(.{ .ctx = self, .draw = appDraw }),
+                }) },
+            });
+            // Painted after (and overlapping) the leaking element, so it lands in a later batch.
+            cl.openElement(.{ .id = cl.id("badge"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(20), .height = cl.sizingFixed(20) } }, .backgroundColor = cl.rgba(40, 200, 40, 255) });
+            cl.closeElement();
+            cl.closeElement();
+            if (self.show_image) {
+                cl.openElement(.{ .id = cl.id("img"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(20), .height = cl.sizingFixed(20) } }, .image = .{ .imageData = l.allocCustom(custom.Image{ .key = "leak/img" }) } });
+                cl.closeElement();
+            }
+            cl.closeElement();
+        }
+    };
+    const near = struct {
+        fn check(want: [3]u8, got: [4]u8) !void {
+            for (want, got[0..3]) |w, g| if (@abs(@as(i16, w) - g) > 2) return std.testing.expectEqual(want, got[0..3].*);
+        }
+    }.check;
+    const BADGE = [3]u8{ 40, 200, 40 };
+    const ROOT = [3]u8{ 16, 20, 28 };
+
+    var app = LeakApp{};
+    app.pass = .{ .ctx = &app, .instance_stride = 4, .emit = LeakApp.emit, .draw = LeakApp.passDraw };
+    const W = 96;
+    const H = 64;
+    var driver = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{ .width = W, .height = H }, null, .{ .ctx = &app, .update = LeakApp.update, .layout = LeakApp.layout });
+    defer driver.deinit();
+    gl.glGenBuffers(1, &app.leak.buf);
+    defer gl.glDeleteBuffers(1, &app.leak.buf);
+    gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, app.leak.buf);
+    gl.glBufferData(gl.GL_PIXEL_PACK_BUFFER, W * H * 8, null, gl.GL_STREAM_READ);
+    gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, 0);
+    sampler_gl.glGenSamplers(1, &app.leak.sampler);
+    defer sampler_gl.glDeleteSamplers(1, &app.leak.sampler);
+    sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+    sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    for (std.enums.values(Stage)) |stage| {
+        app.stage = stage;
+        app.fired = 0;
+        driver.stepOne();
+        try std.testing.expectEqual(@as(u32, 1), app.fired);
+        try near(BADGE, driver.probePixel(10, 10));
+        try near(ROOT, driver.probePixel(60, 50));
+        for (Leak.caps) |cap| {
+            try std.testing.expectEqual(@as(gl.GLboolean, gl.GL_FALSE), gl.glIsEnabled(cap));
+        }
+        try std.testing.expect(driver.renderer.retainedFrameValid());
+        // The host may run any GL between frames too. Start from red so a replay that draws nothing shows.
+        gl.glClearColor(1, 0, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        app.leak.all();
+        driver.renderer.replayStable(.{ 0, 0, 0, 1 });
+        try std.testing.expectEqual(@as(u32, if (stage == .prepare) 1 else 2), app.fired); // replay never reruns `prepare`
+        try near(BADGE, driver.probePixel(10, 10));
+        try near(ROOT, driver.probePixel(60, 50));
+        // This frame starts with a Kiln VAO still bound by the replay.
+        driver.stepOne();
+        try std.testing.expectEqual(@as(u32, 0), app.kiln_vaos_seen);
+    }
+
+    // Every readback path ignores leaked pack state instead of writing past its client buffer.
+    Leak.pixelStore(app.leak.buf);
+    const rgba = try kiln.headless.png.readFramebufferRgba(std.testing.allocator, driver.egl.fbo, W, H);
+    defer std.testing.allocator.free(rgba);
+    try near(BADGE, rgba[(10 * W + 10) * 4 ..][0..4].*);
+    try near(ROOT, rgba[(H * W - 1) * 4 ..][0..4].*);
+    var ring = try kiln.headless.readback.ReadbackRing.init(std.testing.allocator, W, H, .rgba8);
+    defer ring.deinit();
+    Leak.pixelStore(app.leak.buf);
+    try std.testing.expectEqual(null, try ring.pushAndPop(driver.egl.fbo));
+    try std.testing.expectEqualSlices(u8, rgba, (try ring.flushLast()).?);
+
+    // The GPU pack pass ignores a leaked mipmapping sampler, which would make its source texture incomplete.
+    var nv12 = try kiln.headless.readback.ReadbackRing.init(std.testing.allocator, W, H, .nv12);
+    defer nv12.deinit();
+    if (nv12.enableGpuQuantPack()) {
+        var first: [W * H * 3 / 2]u8 = undefined;
+        _ = try nv12.pushTextureAndPop(driver.egl.color_tex, driver.egl.fbo);
+        @memcpy(&first, (try nv12.flushLast()).?);
+        sampler_gl.glSamplerParameteri(app.leak.sampler, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
+        gl.glBindSampler(0, app.leak.sampler);
+        _ = try nv12.pushTextureAndPop(driver.egl.color_tex, driver.egl.fbo);
+        try std.testing.expectEqualSlices(u8, &first, (try nv12.flushLast()).?);
+    }
+
+    // Uploads ignore leaked unpack state, and the leaked NEAREST samplers never replace the texture's LINEAR filter.
+    Leak.pixelStore(app.leak.buf);
+    _ = try driver.renderer.textures.uploadRgba("leak/img", 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 }, .{ .mipmaps = false });
+    app.show_image = true;
+    driver.stepOne();
+    try near(.{ 255, 0, 0 }, driver.probePixel(42, 10));
+    try near(.{ 0, 0, 255 }, driver.probePixel(57, 10));
+    const mid = driver.probePixel(49, 10);
+    try std.testing.expect(mid[0] > 64 and mid[0] < 192 and mid[2] > 64 and mid[2] < 192);
+
+    // Resizing reallocates the FBO texture without sourcing it from the leaked (too small) unpack buffer.
+    Leak.pixelStore(app.leak.buf);
+    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0);
+    try driver.resize(W * 4, H * 4, 1.0);
+    driver.stepOne();
+    try near(BADGE, driver.probePixel(10, 10));
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "InitOptions.upload decides alone whether the atlas is uploaded, and uploaded glyphs reach the framebuffer" {
+    const TextAtlas = kiln.text.atlas.TextAtlas;
+    const TextApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *kiln.layout.clay.LayoutContext, _: *kiln.layout.semantics.SemanticTree) void {
+            const cl = kiln.layout.clay;
+            cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .backgroundColor = cl.rgba(0, 0, 0, 255) });
+            cl.text("KILN", .{ .textColor = cl.rgba(255, 255, 255, 255), .fontId = 1, .fontSize = 36 });
+            cl.closeElement();
+        }
+    };
+
+    // Asking for an upload without a context is an error, never a silently blank atlas.
+    try std.testing.expectError(error.NoGlContext, TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = true }));
+
+    var app: u8 = 0;
+    const W = 128;
+    const H = 64;
+    var driver = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{ .width = W, .height = H }, DEMO_ATLAS, .{ .ctx = &app, .update = TextApp.update, .layout = TextApp.layout });
+    defer driver.deinit();
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    const metrics_only = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
+    defer metrics_only.deinit();
+    try std.testing.expectEqual(@as(gl.GLuint, 0), metrics_only.tex_id);
+    if (@hasDecl(gl, "glTexStorage2D")) {
+        // A texture GL rejects is an error too, and leaves no name behind.
+        const width = metrics_only.width;
+        defer metrics_only.width = width;
+        metrics_only.width = 1 << 20;
+        try std.testing.expectError(error.GlAtlasUploadFailed, metrics_only.uploadGl(true));
+        try std.testing.expectEqual(@as(gl.GLuint, 0), metrics_only.tex_id);
+    }
+
+    const atlas = driver.renderer.text_atlas.?;
+    const uploaded = atlas.tex_id;
+    try std.testing.expect(uploaded != 0);
+    try std.testing.expectEqual(@hasDecl(gl, "glTexStorage2D") and driver.renderer.caps.has_r11_eac, atlas.uploaded_compressed);
+
+    // Both the live-caps upload and the GL_R8 fallback must put real coverage on screen.
+    const fallback = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = true, .use_r11_eac = false });
+    defer fallback.deinit();
+    try std.testing.expect(fallback.tex_id != 0 and !fallback.uploaded_compressed);
+    defer atlas.tex_id = uploaded;
+    for ([_]gl.GLuint{ uploaded, fallback.tex_id }) |tex| {
+        atlas.tex_id = tex;
+        driver.stepOne();
+        const rgba = try kiln.headless.png.readFramebufferRgba(std.testing.allocator, driver.egl.fbo, W, H);
+        defer std.testing.allocator.free(rgba);
+        var lit: usize = 0;
+        var dark: usize = 0;
+        var i: usize = 0;
+        while (i < rgba.len) : (i += 4) {
+            if (rgba[i] > 200) lit += 1;
+            if (rgba[i] < 8) dark += 1;
+        }
+        // Strokes of four 36 px capitals: well above noise, and far from a solid quad.
+        try std.testing.expect(lit > 200 and lit < W * H / 4);
+        try std.testing.expect(dark > W * H / 2);
+    }
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "ProgramCache reads back what it wrote, stays on the directory it opened, and never follows symlinks" {
+    const shaders = kiln.gfx.shaders;
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 16, .height = 16 });
+    defer egl.deinit();
+    const caps = gl_mod.GlCaps.probe();
+    if (!caps.has_program_binary) return error.SkipZigTest; // always on macOS
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const dir_a = try std.fs.path.join(alloc, &.{ root, "a" }); // created by the cache itself
+    defer alloc.free(dir_a);
+    defer shaders.setCacheDir("");
+
+    const Link = struct {
+        fn once(cache: *shaders.ProgramCache) !void {
+            const prog = try cache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
+            gl.glDeleteProgram(prog);
+        }
+        /// Links once on a fresh cache and returns `{hits, misses}`.
+        fn fresh(c: gl_mod.GlCaps) ![2]usize {
+            var cache = shaders.ProgramCache.init(std.testing.allocator, c);
+            defer cache.deinit(true);
+            try std.testing.expect(cache.enabled);
+            try once(&cache);
+            return .{ cache.hits, cache.misses };
+        }
+    };
+
+    // Retargeting (or disabling) the global directory after init must not move a live cache.
+    shaders.setCacheDir(dir_a);
+    {
+        var cache = shaders.ProgramCache.init(alloc, caps);
+        defer cache.deinit(true);
+        try tmp.dir.createDir(io, "b", .default_dir);
+        const dir_b = try std.fs.path.join(alloc, &.{ root, "b" });
+        defer alloc.free(dir_b);
+        shaders.setCacheDir(dir_b);
+        try Link.once(&cache);
+        try std.testing.expectEqual([2]usize{ 0, 1 }, .{ cache.hits, cache.misses });
+        try Link.once(&cache);
+        try std.testing.expectEqual([2]usize{ 1, 1 }, .{ cache.hits, cache.misses });
+    }
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps)); // "b" was still empty
+    shaders.setCacheDir(dir_a);
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+
+    // A symlinked entry is neither loaded nor written through; the save replaces the link.
+    var a = try tmp.dir.openDir(io, "a", .{ .iterate = true });
+    defer a.close(io);
+    var name_buf: [64]u8 = undefined;
+    var entry: []const u8 = "";
+    var it = a.iterate();
+    while (try it.next(io)) |e| {
+        try std.testing.expect(entry.len == 0); // exactly one file: no leftover `.tmp`
+        entry = try std.fmt.bufPrint(&name_buf, "{s}", .{e.name});
+    }
+    try std.testing.expect(std.mem.startsWith(u8, entry, "ksh1_") and std.mem.endsWith(u8, entry, ".bin"));
+    const good = try a.readFileAlloc(io, entry, alloc, .unlimited);
+    defer alloc.free(good);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.bin", .data = good });
+    try a.deleteFile(io, entry);
+    try a.symLink(io, "../outside.bin", entry, .{});
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+    const outside = try tmp.dir.readFileAlloc(io, "outside.bin", alloc, .unlimited);
+    defer alloc.free(outside);
+    try std.testing.expectEqualSlices(u8, good, outside);
+
+    // A truncated entry is relinked and repaired rather than trusted.
+    try a.writeFile(io, .{ .sub_path = entry, .data = good[0 .. good.len / 2] });
+    try std.testing.expectEqual([2]usize{ 0, 1 }, try Link.fresh(caps));
+    try std.testing.expectEqual([2]usize{ 1, 0 }, try Link.fresh(caps));
+
+    // A symlinked or unopenable directory disables the cache instead of redirecting it.
+    try tmp.dir.symLink(io, "a", "link", .{});
+    for ([_][]const u8{ "link", "outside.bin", "missing/child" }) |name| {
+        const path = try std.fs.path.join(alloc, &.{ root, name });
+        defer alloc.free(path);
+        shaders.setCacheDir(path);
+        var cache = shaders.ProgramCache.init(alloc, caps);
+        defer cache.deinit(true);
+        try std.testing.expect(!cache.enabled);
+        try Link.once(&cache);
+    }
 }

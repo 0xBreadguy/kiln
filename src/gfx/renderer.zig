@@ -552,13 +552,20 @@ pub const Renderer = struct {
         self.scissor_rect = null;
     }
 
+    /// Restores everything Kiln's clears and draws depend on after consumer GL code ran. Pixel-store
+    /// state is reset where it matters instead (`gl.resetPixelPack` / `gl.resetPixelUnpack`).
     fn restoreBaselineGlState(self: *Renderer) void {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
+        gl_mod.selectColorBuffer(self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
-        gl.glDisable(gl.GL_DEPTH_TEST);
-        gl.glDisable(gl.GL_CULL_FACE);
-        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
+        inline for (.{
+            gl.GL_DEPTH_TEST,         gl.GL_STENCIL_TEST,    gl.GL_CULL_FACE,                gl.GL_SCISSOR_TEST,
+            gl.GL_RASTERIZER_DISCARD, gl.GL_SAMPLE_COVERAGE, gl.GL_SAMPLE_ALPHA_TO_COVERAGE,
+        }) |cap| gl.glDisable(cap);
+        gl_mod.resetPolygonMode();
         gl.glEnable(gl.GL_BLEND);
+        gl.glBlendEquation(gl.GL_FUNC_ADD);
         setPremulBlend(false);
         self.invalidateGlState();
         self.blend_enabled = true;
@@ -1090,8 +1097,8 @@ pub const Renderer = struct {
         }
         self.in_frame = true;
         defer self.in_frame = false;
-        // Texture uploads between frames rebind unit 0 behind the binding cache.
-        self.invalidateGlState();
+        // The host may have run any GL between frames (texture uploads, its own scissor, ...).
+        self.restoreBaselineGlState();
         if (patch and self.dirty_rect_count > 0 and self.rect_instances.items.len > 0) {
             const rect_base = std.mem.sliceAsBytes(self.text_instances.items).len;
             const stride = @sizeOf(SdfInstance);
@@ -1193,6 +1200,7 @@ pub const Renderer = struct {
                 }
             }
         }
+        gl.glBindVertexArray(0); // the hook must not edit a Kiln VAO
         const fresh = gv.hooks.prepare(gv.hooks.ctx, vp_ctx);
         self.restoreBaselineGlState();
         if (keyed) |key| if (fresh == .texture) {
@@ -1703,6 +1711,7 @@ pub const Renderer = struct {
                 if (tex.premultiplied) setPremulBlend(false);
             },
             .direct_draw => if (vp.hooks.composite) |comp_fn| {
+                gl.glBindVertexArray(0);
                 comp_fn(vp.hooks.ctx, vp.ctx);
                 self.restoreAfterCallback(active_clip, rebind_vbo);
             },
@@ -1770,6 +1779,8 @@ pub const Renderer = struct {
     fn bindTextureUnit(self: *Renderer, unit: usize, tex: gl.GLuint) void {
         if (self.bound_tex[unit] == tex) return;
         self.setActiveUnit(unit);
+        // Unknown unit (first use, or consumer GL ran): a leaked sampler object would override Kiln's texture parameters.
+        if (self.bound_tex[unit] == null) gl.glBindSampler(@intCast(unit), 0);
         gl.glBindTexture(gl.GL_TEXTURE_2D, tex);
         self.bound_tex[unit] = tex;
     }

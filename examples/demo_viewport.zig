@@ -571,101 +571,104 @@ fn verifyHeadlessOverlayPointerRouting(allocator: std.mem.Allocator) !void {
         }
     };
 
-    var app = OverlayApp{};
-    var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
-        .ctx = &app,
-        .update = OverlayApp.update,
-        .layout = OverlayApp.layout,
-        .on_event = OverlayApp.onEvent,
-    });
-    defer driver.deinit();
-
     var resp: std.Io.Writer.Allocating = .init(allocator);
     defer resp.deinit();
 
-    // 1. Modal dialog over real GpuViewport (with ViewportHooks.describe beacon + modal closing on pointer_down)
-    app.show_modal = true;
-    app.close_modal_on_down = true;
-    driver.stepOne();
-    const beacon = driver.semantics().find("stage.focus_target") orelse return error.MissingBeacon;
-    if (!beacon.occluded) return error.BeaconNotOccludedByModal;
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"error\":\"target_occluded\"", error.OccludedBeaconClicked);
+    // Each driver is destroyed before the next one starts: `EglHeadless` allows one live instance.
+    {
+        var app = OverlayApp{};
+        var driver = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
+            .ctx = &app,
+            .update = OverlayApp.update,
+            .layout = OverlayApp.layout,
+            .on_event = OverlayApp.onEvent,
+        });
+        defer driver.deinit();
 
-    app.reset();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.cinematic_orbit\"}", "\"ok\":true", error.ModalClickFailed);
-    if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.ModalClickStolenByViewport;
-    if (app.app_downs != 1 or app.app_ups != 1) return error.ModalClickMissedApp;
+        // 1. Modal dialog over real GpuViewport (with ViewportHooks.describe beacon + modal closing on pointer_down)
+        app.show_modal = true;
+        app.close_modal_on_down = true;
+        driver.stepOne();
+        const beacon = driver.semantics().find("stage.focus_target") orelse return error.MissingBeacon;
+        if (!beacon.occluded) return error.BeaconNotOccludedByModal;
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"error\":\"target_occluded\"", error.OccludedBeaconClicked);
 
-    // 2. Modal backdrop raw click must NOT reach occluded GpuViewport.
-    app.show_modal = true;
-    app.close_modal_on_down = false;
-    driver.stepOne();
-    app.reset();
-    driver.dispatchPointer(.pointer_down, 16, 16, .{ 0, 0 }, 1, .{});
-    driver.dispatchPointer(.pointer_up, 16, 16, .{ 0, 0 }, 1, .{});
-    if (app.stage.downs != 0 or app.stage.ups != 0 or app.app_downs != 1 or app.app_ups != 1) return error.ModalBackdropStolenByViewport;
+        app.reset();
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"preset.cinematic_orbit\"}", "\"ok\":true", error.ModalClickFailed);
+        if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.ModalClickStolenByViewport;
+        if (app.app_downs != 1 or app.app_ups != 1) return error.ModalClickMissedApp;
 
-    // 3. Non-modal floating toast overlapping GpuViewport AND stage.focus_target + disabled overlay + floating slider drag.
-    app.show_modal = false;
-    app.show_toast = true;
-    app.show_disabled = true;
-    app.show_slider = true;
-    driver.stepOne();
-    app.reset();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"notice.undo\"}", "\"ok\":true", error.ToastClickFailed);
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"notice.bar\",\"dy\":-90}", "\"ok\":true", error.ToastWheelFailed);
-    // Raw click over notice.undo (270, 240 — also inside stage.focus_target!)
-    driver.dispatchPointer(.pointer_down, 270, 240, .{ 0, 0 }, 1, .{});
-    driver.dispatchPointer(.pointer_up, 270, 240, .{ 0, 0 }, 1, .{});
-    // Raw click over disabled overlay (80, 60)
-    driver.dispatchPointer(.pointer_down, 80, 60, .{ 0, 0 }, 1, .{});
-    driver.dispatchPointer(.pointer_up, 80, 60, .{ 0, 0 }, 1, .{});
-    if (app.stage.downs != 0 or app.stage.ups != 0 or app.stage.wheels != 0) return error.OverlayStolenByViewport;
-    if (app.app_downs != 3 or app.app_ups != 3 or app.app_wheels != 1) return error.OverlayMissedApp;
+        // 2. Modal backdrop raw click must NOT reach occluded GpuViewport.
+        app.show_modal = true;
+        app.close_modal_on_down = false;
+        driver.stepOne();
+        app.reset();
+        driver.dispatchPointer(.pointer_down, 16, 16, .{ 0, 0 }, 1, .{});
+        driver.dispatchPointer(.pointer_up, 16, 16, .{ 0, 0 }, 1, .{});
+        if (app.stage.downs != 0 or app.stage.ups != 0 or app.app_downs != 1 or app.app_ups != 1) return error.ModalBackdropStolenByViewport;
 
-    // Targeted drag from floating slider off onto GpuViewport
-    app.reset();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"overlay.slider\",\"dx\":300,\"dy\":150,\"steps\":4}", "\"ok\":true", error.OverlayDragFailed);
-    if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.OverlayDragStolenByViewport;
-    if (app.app_downs != 1 or app.app_moves != 5 or app.app_ups != 1) return error.OverlayDragMissedApp;
+        // 3. Non-modal floating toast overlapping GpuViewport AND stage.focus_target + disabled overlay + floating slider drag.
+        app.show_modal = false;
+        app.show_toast = true;
+        app.show_disabled = true;
+        app.show_slider = true;
+        driver.stepOne();
+        app.reset();
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"notice.undo\"}", "\"ok\":true", error.ToastClickFailed);
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"notice.bar\",\"dy\":-90}", "\"ok\":true", error.ToastWheelFailed);
+        // Raw click over notice.undo (270, 240 — also inside stage.focus_target!)
+        driver.dispatchPointer(.pointer_down, 270, 240, .{ 0, 0 }, 1, .{});
+        driver.dispatchPointer(.pointer_up, 270, 240, .{ 0, 0 }, 1, .{});
+        // Raw click over disabled overlay (80, 60)
+        driver.dispatchPointer(.pointer_down, 80, 60, .{ 0, 0 }, 1, .{});
+        driver.dispatchPointer(.pointer_up, 80, 60, .{ 0, 0 }, 1, .{});
+        if (app.stage.downs != 0 or app.stage.ups != 0 or app.stage.wheels != 0) return error.OverlayStolenByViewport;
+        if (app.app_downs != 3 or app.app_ups != 3 or app.app_wheels != 1) return error.OverlayMissedApp;
 
-    // 4. Unoccluded click, wheel, and drag on GpuViewport / viewport_object STILL route to viewport.
-    app.show_toast = false;
-    app.show_disabled = false;
-    app.show_slider = false;
-    driver.stepOne();
-    app.reset();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"ok\":true", error.BeaconClickFailed);
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"stage.viewport\",\"dy\":-120}", "\"ok\":true", error.ViewportWheelFailed);
-    if (app.stage.downs != 1 or app.stage.wheels != 1 or app.app_downs != 0 or app.app_wheels != 0) return error.UnoccludedViewportRoutingBroken;
+        // Targeted drag from floating slider off onto GpuViewport
+        app.reset();
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"overlay.slider\",\"dx\":300,\"dy\":150,\"steps\":4}", "\"ok\":true", error.OverlayDragFailed);
+        if (app.stage.downs != 0 or app.stage.moves != 0 or app.stage.ups != 0) return error.OverlayDragStolenByViewport;
+        if (app.app_downs != 1 or app.app_moves != 5 or app.app_ups != 1) return error.OverlayDragMissedApp;
 
-    // 5. Unannotated GpuViewport with no covering overlay still receives raw routed input.
-    app.annotate_viewport = false;
-    app.stage.emit_beacon = false;
-    driver.stepOne();
-    app.reset();
-    driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
-    driver.dispatchPointer(.pointer_up, 320, 240, .{ 0, 0 }, 1, .{});
-    if (app.stage.downs != 1 or app.stage.ups != 1 or app.app_downs != 0) return error.UnannotatedViewportRoutingBroken;
+        // 4. Unoccluded click, wheel, and drag on GpuViewport / viewport_object STILL route to viewport.
+        app.show_toast = false;
+        app.show_disabled = false;
+        app.show_slider = false;
+        driver.stepOne();
+        app.reset();
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.focus_target\"}", "\"ok\":true", error.BeaconClickFailed);
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"wheel\",\"target\":\"stage.viewport\",\"dy\":-120}", "\"ok\":true", error.ViewportWheelFailed);
+        if (app.stage.downs != 1 or app.stage.wheels != 1 or app.app_downs != 0 or app.app_wheels != 0) return error.UnoccludedViewportRoutingBroken;
 
-    // 6. H3: Viewport drag capture holds with clamped UVs after pointer leaves the viewport box
-    //    (e.g. drags onto sidebar/outside window) and NEVER leaks stray pointer_up to app.on_event.
-    app.annotate_viewport = true;
-    app.stage.emit_beacon = true;
-    driver.stepOne();
-    app.reset();
-    driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
-    driver.dispatchPointer(.pointer_move, -50, 700, .{ -370, 460 }, 1, .{});
-    driver.dispatchPointer(.pointer_up, -50, 700, .{ 0, 0 }, 1, .{});
-    if (app.stage.downs != 1 or app.stage.moves != 1 or app.stage.ups != 1) return error.OutOfBoundsViewportDragDropped;
-    if (app.app_downs != 0 or app.app_moves != 0 or app.app_ups != 0) return error.OutOfBoundsViewportDragLeakedToApp;
+        // 5. Unannotated GpuViewport with no covering overlay still receives raw routed input.
+        app.annotate_viewport = false;
+        app.stage.emit_beacon = false;
+        driver.stepOne();
+        app.reset();
+        driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
+        driver.dispatchPointer(.pointer_up, 320, 240, .{ 0, 0 }, 1, .{});
+        if (app.stage.downs != 1 or app.stage.ups != 1 or app.app_downs != 0) return error.UnannotatedViewportRoutingBroken;
 
-    // 7. M3: Targeted click on viewport whose `from` point lands on floating overlay returns `target_occluded`.
-    app.show_toast = true;
-    driver.stepOne();
-    app.reset();
-    _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.42,0.5]}", "\"error\":\"target_occluded\"", error.OccludedViewportPointNotRejected);
-    if (app.stage.downs != 0 or app.app_downs != 0) return error.OccludedViewportPointDispatched;
+        // 6. H3: Viewport drag capture holds with clamped UVs after pointer leaves the viewport box
+        //    (e.g. drags onto sidebar/outside window) and NEVER leaks stray pointer_up to app.on_event.
+        app.annotate_viewport = true;
+        app.stage.emit_beacon = true;
+        driver.stepOne();
+        app.reset();
+        driver.dispatchPointer(.pointer_down, 320, 240, .{ 0, 0 }, 1, .{});
+        driver.dispatchPointer(.pointer_move, -50, 700, .{ -370, 460 }, 1, .{});
+        driver.dispatchPointer(.pointer_up, -50, 700, .{ 0, 0 }, 1, .{});
+        if (app.stage.downs != 1 or app.stage.moves != 1 or app.stage.ups != 1) return error.OutOfBoundsViewportDragDropped;
+        if (app.app_downs != 0 or app.app_moves != 0 or app.app_ups != 0) return error.OutOfBoundsViewportDragLeakedToApp;
+
+        // 7. M3: Targeted click on viewport whose `from` point lands on floating overlay returns `target_occluded`.
+        app.show_toast = true;
+        driver.stepOne();
+        app.reset();
+        _ = try runDriverCmd(&driver, &resp, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"stage.viewport\",\"from\":[0.42,0.5]}", "\"error\":\"target_occluded\"", error.OccludedViewportPointNotRejected);
+        if (app.stage.downs != 0 or app.app_downs != 0) return error.OccludedViewportPointDispatched;
+    }
 
     // 8. ADV-A & ADV-F: Floating modal declared BEFORE background viewport + unannotated GpuViewport
     //    inside modal dialog + unannotated capturing floating overlay.
@@ -726,30 +729,32 @@ fn verifyHeadlessOverlayPointerRouting(allocator: std.mem.Allocator) !void {
         }
     };
 
-    var adv = AdvApp{ .bg_stage = .{ .emit_beacon = false }, .modal_stage = .{ .emit_beacon = false } };
-    var adv_drv = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
-        .ctx = &adv,
-        .update = AdvApp.update,
-        .layout = AdvApp.layout,
-        .on_event = AdvApp.onEvent,
-    });
-    defer adv_drv.deinit();
-    adv_drv.stepOne();
+    {
+        var adv = AdvApp{ .bg_stage = .{ .emit_beacon = false }, .modal_stage = .{ .emit_beacon = false } };
+        var adv_drv = try kiln.headless.driver.HeadlessDriver.init(allocator, .{ .width = 640, .height = 480, .dpr = 1.0 }, null, .{
+            .ctx = &adv,
+            .update = AdvApp.update,
+            .layout = AdvApp.layout,
+            .on_event = AdvApp.onEvent,
+        });
+        defer adv_drv.deinit();
+        adv_drv.stepOne();
 
-    // Background viewport declared AFTER modal in layout order must still be occluded by the higher-zIndex modal!
-    if (!(adv_drv.semantics().find("adv.bg_vp") orelse return error.MissingBgVp).occluded) return error.AdvABgVpNotOccluded;
-    // Backdrop click outside modal must NOT hit bg_stage!
-    adv_drv.dispatchPointer(.pointer_down, 550, 420, .{ 0, 0 }, 1, .{});
-    adv_drv.dispatchPointer(.pointer_up, 550, 420, .{ 0, 0 }, 1, .{});
-    if (adv.bg_stage.downs != 0 or adv.modal_stage.downs != 0 or adv.app_downs != 1) return error.AdvABackdropStolen;
-    // Click on unannotated viewport INSIDE modal works where unoccluded!
-    adv_drv.dispatchPointer(.pointer_down, 320, 220, .{ 0, 0 }, 1, .{});
-    adv_drv.dispatchPointer(.pointer_up, 320, 220, .{ 0, 0 }, 1, .{});
-    if (adv.modal_stage.downs != 1 or adv.bg_stage.downs != 0) return error.AdvFModalViewportBlocked;
-    // Click on unannotated higher-zIndex floating overlay over modal viewport is blocked!
-    adv_drv.dispatchPointer(.pointer_down, 220, 170, .{ 0, 0 }, 1, .{});
-    adv_drv.dispatchPointer(.pointer_up, 220, 170, .{ 0, 0 }, 1, .{});
-    if (adv.modal_stage.downs != 1 or adv.app_downs != 2) return error.UnannotatedFloatStolenByViewport;
+        // Background viewport declared AFTER modal in layout order must still be occluded by the higher-zIndex modal!
+        if (!(adv_drv.semantics().find("adv.bg_vp") orelse return error.MissingBgVp).occluded) return error.AdvABgVpNotOccluded;
+        // Backdrop click outside modal must NOT hit bg_stage!
+        adv_drv.dispatchPointer(.pointer_down, 550, 420, .{ 0, 0 }, 1, .{});
+        adv_drv.dispatchPointer(.pointer_up, 550, 420, .{ 0, 0 }, 1, .{});
+        if (adv.bg_stage.downs != 0 or adv.modal_stage.downs != 0 or adv.app_downs != 1) return error.AdvABackdropStolen;
+        // Click on unannotated viewport INSIDE modal works where unoccluded!
+        adv_drv.dispatchPointer(.pointer_down, 320, 220, .{ 0, 0 }, 1, .{});
+        adv_drv.dispatchPointer(.pointer_up, 320, 220, .{ 0, 0 }, 1, .{});
+        if (adv.modal_stage.downs != 1 or adv.bg_stage.downs != 0) return error.AdvFModalViewportBlocked;
+        // Click on unannotated higher-zIndex floating overlay over modal viewport is blocked!
+        adv_drv.dispatchPointer(.pointer_down, 220, 170, .{ 0, 0 }, 1, .{});
+        adv_drv.dispatchPointer(.pointer_up, 220, 170, .{ 0, 0 }, 1, .{});
+        if (adv.modal_stage.downs != 1 or adv.app_downs != 2) return error.UnannotatedFloatStolenByViewport;
+    }
 
     // 9. Round 2 #1, #3, #4, #5:
     //    - Top pass-through viewport declining click over intervening button must NOT fall through to bottom viewport.

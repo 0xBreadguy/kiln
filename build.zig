@@ -248,6 +248,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
         }),
     });
+    headless_gpu_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
     linkHeadless(headless_gpu_tests, target);
     const run_headless_gpu_tests = b.addRunArtifact(headless_gpu_tests);
 
