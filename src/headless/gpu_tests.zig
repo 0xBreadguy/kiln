@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const kiln = @import("kiln");
 const gl_mod = kiln.gfx.gl;
 const gl = gl_mod.c;
+const DEMO_ATLAS = @embedFile("demo_atlas");
 
 comptime {
     // Regression guard for issue #31: these tests MUST execute under `builtin.is_test == true`.
@@ -115,12 +116,11 @@ test "HeadlessDriver.init populates live Renderer.caps under builtin.is_test" {
         }
     };
 
-    // Pass `null` for `atlas_blob`: `TextAtlas.uploadGl` still short-circuits under `builtin.is_test`.
     var app = DummyApp{};
     var driver = try kiln.headless.driver.HeadlessDriver.init(
         std.testing.allocator,
         .{ .width = 128, .height = 128, .dpr = 1.0 },
-        null,
+        DEMO_ATLAS,
         .{ .ctx = &app, .update = DummyApp.update, .layout = DummyApp.layout },
     );
     defer driver.deinit();
@@ -979,5 +979,62 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
     try driver.resize(W * 4, H * 4, 1.0);
     driver.stepOne();
     try near(BADGE, driver.probePixel(10, 10));
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "InitOptions.upload decides alone whether the atlas is uploaded, and uploaded glyphs reach the framebuffer" {
+    const TextAtlas = kiln.text.atlas.TextAtlas;
+    const TextApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *kiln.layout.clay.LayoutContext, _: *kiln.layout.semantics.SemanticTree) void {
+            const cl = kiln.layout.clay;
+            cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } }, .backgroundColor = cl.rgba(0, 0, 0, 255) });
+            cl.text("KILN", .{ .textColor = cl.rgba(255, 255, 255, 255), .fontId = 1, .fontSize = 36 });
+            cl.closeElement();
+        }
+    };
+
+    // Asking for an upload without a context is an error, never a silently blank atlas.
+    try std.testing.expectError(error.NoGlContext, TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = true }));
+
+    var app: u8 = 0;
+    const W = 128;
+    const H = 64;
+    var driver = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{ .width = W, .height = H }, DEMO_ATLAS, .{ .ctx = &app, .update = TextApp.update, .layout = TextApp.layout });
+    defer driver.deinit();
+    while (gl.glGetError() != gl.GL_NO_ERROR) {}
+
+    const metrics_only = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
+    defer metrics_only.deinit();
+    try std.testing.expectEqual(@as(gl.GLuint, 0), metrics_only.tex_id);
+
+    const atlas = driver.renderer.text_atlas.?;
+    const uploaded = atlas.tex_id;
+    try std.testing.expect(uploaded != 0);
+    try std.testing.expectEqual(driver.renderer.caps.has_r11_eac, atlas.uploaded_compressed);
+
+    // Both the live-caps upload and the GL_R8 fallback must put real coverage on screen.
+    const fallback = try TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = true, .use_r11_eac = false });
+    defer fallback.deinit();
+    try std.testing.expect(fallback.tex_id != 0 and !fallback.uploaded_compressed);
+    defer atlas.tex_id = uploaded;
+    for ([_]gl.GLuint{ uploaded, fallback.tex_id }) |tex| {
+        atlas.tex_id = tex;
+        driver.stepOne();
+        const rgba = try kiln.headless.png.readFramebufferRgba(std.testing.allocator, driver.egl.fbo, W, H);
+        defer std.testing.allocator.free(rgba);
+        var lit: usize = 0;
+        var dark: usize = 0;
+        var i: usize = 0;
+        while (i < rgba.len) : (i += 4) {
+            if (rgba[i] > 200) lit += 1;
+            if (rgba[i] < 8) dark += 1;
+        }
+        // Strokes of four 36 px capitals: well above noise, and far from a solid quad.
+        try std.testing.expect(lit > 200 and lit < W * H / 4);
+        try std.testing.expect(dark > W * H / 2);
+    }
     try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
 }

@@ -8,7 +8,6 @@
 //! - Automatic `eac_r11.decodeImage` -> `GL_R8` fallback when desktop GL lacks `GL_COMPRESSED_R11_EAC`.
 //! - Signed quarter-pixel tracking encoded in Clay's `fontId` (bits 0..5 base font, bit 6 flag, bits 8..15 i8).
 const std = @import("std");
-const builtin = @import("builtin");
 const lz4 = @import("kiln-core").text.lz4;
 const eac_r11 = @import("eac_r11.zig"); // native superset of kiln-core codec
 const gl_mod = @import("../gfx/gl.zig");
@@ -384,6 +383,8 @@ pub const GlyphInstance = extern struct {
 };
 
 pub const InitOptions = struct {
+    /// `true` uploads the atlas texture (needs a current GL context); `false` keeps metrics only.
+    /// Passing comptime-known options with `false` also keeps every GL symbol out of the link.
     upload: bool = true,
     use_r11_eac: bool = true,
     auto_tracking: ?AutoTrackingFn = null,
@@ -395,7 +396,9 @@ pub const InitOptions = struct {
 pub const TextAtlas = struct {
     allocator: std.mem.Allocator,
     source_blob: []const u8,
-    tex_id: if (builtin.is_test) u32 else gl_mod.c.GLuint = 0,
+    tex_id: gl_mod.c.GLuint = 0,
+    /// Set by `uploadGl()`, so metrics-only atlases never reference GL symbols.
+    delete_texture: ?*const fn (*TextAtlas) void = null,
     font_count: usize,
     has_kerning: [MAX_FONTS]bool = @splat(false),
     faces: []BakedFace,
@@ -412,7 +415,17 @@ pub const TextAtlas = struct {
     upload_ns: u64 = 0,
     uploaded_compressed: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator, blob: []const u8, opts: InitOptions) !*TextAtlas {
+    /// Inline so a comptime-known `opts.upload == false` never analyzes `uploadGl()`.
+    pub inline fn init(allocator: std.mem.Allocator, blob: []const u8, opts: InitOptions) !*TextAtlas {
+        const self = try initMetrics(allocator, blob, opts);
+        if (opts.upload) {
+            errdefer self.deinitEx(false); // a failed upload leaves no texture behind
+            try self.uploadGl(opts.use_r11_eac);
+        }
+        return self;
+    }
+
+    fn initMetrics(allocator: std.mem.Allocator, blob: []const u8, opts: InitOptions) !*TextAtlas {
         const parsed = try parseAtlasBlob(blob);
         const self = try allocator.create(TextAtlas);
         errdefer allocator.destroy(self);
@@ -469,18 +482,15 @@ pub const TextAtlas = struct {
             self.has_kerning[fi] = std.mem.findNone(i16, &self.kern[fi], &.{0}) != null;
             for (0..stride) |sz| self.face_indices[fi * stride + sz] = @intCast(self.nearestFace(fi, @floatFromInt(sz)));
         }
-
-        if (opts.upload) {
-            try self.uploadGl(opts.use_r11_eac);
-        }
         return self;
     }
 
     /// Inflates on demand, uploads to GPU (`GL_COMPRESSED_R11_EAC` or `GL_R8` fallback),
     /// and immediately frees the transient CPU buffer so decoded pixels never stay in RSS.
+    /// Returns `error.NoGlContext` when no GL context is current.
     pub fn uploadGl(self: *TextAtlas, use_r11_eac: bool) !void {
-        if (comptime builtin.is_test) return;
         const gl = gl_mod.c;
+        if (gl_mod.getString(gl.GL_VERSION).len == 0) return error.NoGlContext;
 
         const t_inflate = tmp_name.monotonicNs();
         const parsed = try parseAtlasBlob(self.source_blob);
@@ -490,10 +500,8 @@ pub const TextAtlas = struct {
 
         const t_upload = tmp_name.monotonicNs();
         gl.glGenTextures(1, &self.tex_id);
-        errdefer {
-            gl.glDeleteTextures(1, &self.tex_id);
-            self.tex_id = 0;
-        }
+        self.delete_texture = deleteTexture;
+        errdefer deleteTexture(self);
         gl.glBindTexture(gl.GL_TEXTURE_2D, self.tex_id);
         inline for (.{
             .{ gl.GL_TEXTURE_BASE_LEVEL, 0 },               .{ gl.GL_TEXTURE_MAX_LEVEL, 0 },
@@ -528,12 +536,13 @@ pub const TextAtlas = struct {
         self.upload_ns = tmp_name.monotonicNs() -| t_upload;
     }
 
-    pub fn deinitEx(self: *TextAtlas, gl_valid: bool) void {
-        if (comptime !builtin.is_test) {
-            const gl = gl_mod.c;
-            if (self.tex_id != 0 and gl_valid) gl.glDeleteTextures(1, &self.tex_id);
-        }
+    fn deleteTexture(self: *TextAtlas) void {
+        gl_mod.c.glDeleteTextures(1, &self.tex_id);
         self.tex_id = 0;
+    }
+
+    pub fn deinitEx(self: *TextAtlas, gl_valid: bool) void {
+        if (gl_valid) if (self.delete_texture) |delete| delete(self);
         self.allocator.free(self.face_indices);
         self.allocator.free(self.kern);
         self.allocator.free(self.faces);
