@@ -74,22 +74,28 @@ pub const ListNav = struct {
     }
 
     pub fn page(self: *ListNav, page_size: usize, down: bool) bool {
-        const step: i32 = @intCast(@max(1, @min(page_size, std.math.maxInt(i32))));
-        return self.move(if (down) step else -step);
+        if (self.count == 0) return false;
+        const prev = self.active;
+        const mag = @max(@as(usize, 1), page_size);
+        self.active = if (down) self.stepForward(mag) else self.stepBackward(mag);
+        return prev != self.active;
     }
 
     pub fn commitActive(self: *ListNav) ?usize {
-        if (self.active) |a| {
-            self.selected = a;
-            return a;
-        }
-        return null;
+        const a = self.active orelse return null;
+        if (a >= self.count) return null;
+        self.selected = a;
+        return a;
     }
 
     /// Case-insensitive ASCII prefix match starting after `active` (wrapping around).
     /// Updates `active` and returns the matched index if found.
     pub fn typeahead(self: *ListNav, labels: []const []const u8, prefix: []const u8) ?usize {
-        if (labels.len == 0 or prefix.len == 0) return null;
+        if (labels.len == 0) {
+            self.setCount(0);
+            return null;
+        }
+        if (prefix.len == 0) return null;
         self.setCount(labels.len);
         const start = if (self.active) |a| (a + 1) % labels.len else 0;
         for (0..labels.len) |offset| {
@@ -155,4 +161,18 @@ test "ListNav move handles extreme counts and minInt(i32) deltas without overflo
     try std.testing.expect(nav.activate(max_count - 1));
     try std.testing.expect(!nav.move(std.math.maxInt(i32)));
     try std.testing.expectEqual(@as(?usize, max_count - 1), nav.active);
+
+    // page() honors full usize distances without i32 truncation
+    const large_page: usize = @as(usize, std.math.maxInt(i32)) + 1;
+    try std.testing.expect(nav.activate(0));
+    try std.testing.expect(nav.page(large_page, true));
+    try std.testing.expectEqual(@as(?usize, large_page), nav.active);
+
+    // Empty typeahead clears stale active/selected state; commitActive rejects stale indices
+    const empty: []const []const u8 = &.{};
+    try std.testing.expectEqual(@as(?usize, null), nav.typeahead(empty, "a"));
+    try std.testing.expectEqual(@as(?usize, null), nav.commitActive());
+    nav.count = 1;
+    nav.active = 4;
+    try std.testing.expectEqual(@as(?usize, null), nav.commitActive());
 }

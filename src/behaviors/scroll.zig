@@ -105,14 +105,21 @@ pub const ScrollState = struct {
             return false;
         }
         const m = self.maxScroll();
-        const prev = self.offset;
         const ox: f64 = if (std.math.isFinite(self.offset[0])) self.offset[0] else 0.0;
         const oy: f64 = if (std.math.isFinite(self.offset[1])) self.offset[1] else 0.0;
-        self.offset[0] = @floatCast(std.math.clamp(ox + @as(f64, self.velocity[0]) * @as(f64, dt), 0.0, @as(f64, m[0])));
-        self.offset[1] = @floatCast(std.math.clamp(oy + @as(f64, self.velocity[1]) * @as(f64, dt), 0.0, @as(f64, m[1])));
-        // Zero velocity on axes that hit a boundary.
-        if (self.offset[0] == prev[0] and @abs(self.velocity[0]) > 0.0) self.velocity[0] = 0.0;
-        if (self.offset[1] == prev[1] and @abs(self.velocity[1]) > 0.0) self.velocity[1] = 0.0;
+        const raw_x = ox + @as(f64, self.velocity[0]) * @as(f64, dt);
+        const raw_y = oy + @as(f64, self.velocity[1]) * @as(f64, dt);
+        const max_x: f64 = m[0];
+        const max_y: f64 = m[1];
+        self.offset[0] = @floatCast(std.math.clamp(raw_x, 0.0, max_x));
+        self.offset[1] = @floatCast(std.math.clamp(raw_y, 0.0, max_y));
+        // Zero outward velocity on axes that hit a boundary.
+        if ((raw_x <= 0.0 and self.velocity[0] < 0.0) or (raw_x >= max_x and self.velocity[0] > 0.0)) {
+            self.velocity[0] = 0.0;
+        }
+        if ((raw_y <= 0.0 and self.velocity[1] < 0.0) or (raw_y >= max_y and self.velocity[1] > 0.0)) {
+            self.velocity[1] = 0.0;
+        }
 
         const friction = if (std.math.isFinite(self.friction)) @max(0.1, self.friction) else 12.0;
         const decay = @exp(-friction * dt);
@@ -127,35 +134,37 @@ pub const ScrollState = struct {
     /// Adjusts vertical scroll offset minimally so `[item_y, item_y + item_h]` is visible with `margin`.
     pub fn ensureVisibleY(self: *ScrollState, item_y: f32, item_h: f32, margin: f32) bool {
         if (!std.math.isFinite(item_y) or !std.math.isFinite(item_h) or !std.math.isFinite(margin)) return false;
-        const m = @max(0.0, margin);
-        const h = @max(0.0, item_h);
-        const top = item_y - m;
-        const bot = item_y + h + m;
-        const vp = finiteNonNeg(self.viewport[1]);
-        var next_y = self.offset[1];
+        const m: f64 = @max(0.0, margin);
+        const h: f64 = @max(0.0, item_h);
+        const top = @as(f64, item_y) - m;
+        const bot = @as(f64, item_y) + h + m;
+        const vp: f64 = finiteNonNeg(self.viewport[1]);
+        var next_y: f64 = if (std.math.isFinite(self.offset[1])) self.offset[1] else 0.0;
         if (top < next_y) {
             next_y = top;
         } else if (bot > next_y + vp) {
             next_y = @min(top, bot - vp);
         }
-        return self.scrollTo(self.offset[0], next_y);
+        const clamped: f32 = @floatCast(std.math.clamp(next_y, 0.0, @as(f64, self.maxScroll()[1])));
+        return self.scrollTo(self.offset[0], clamped);
     }
 
     /// Adjusts horizontal scroll offset minimally so `[item_x, item_x + item_w]` is visible with `margin`.
     pub fn ensureVisibleX(self: *ScrollState, item_x: f32, item_w: f32, margin: f32) bool {
         if (!std.math.isFinite(item_x) or !std.math.isFinite(item_w) or !std.math.isFinite(margin)) return false;
-        const m = @max(0.0, margin);
-        const w = @max(0.0, item_w);
-        const left = item_x - m;
-        const right = item_x + w + m;
-        const vp = finiteNonNeg(self.viewport[0]);
-        var next_x = self.offset[0];
+        const m: f64 = @max(0.0, margin);
+        const w: f64 = @max(0.0, item_w);
+        const left = @as(f64, item_x) - m;
+        const right = @as(f64, item_x) + w + m;
+        const vp: f64 = finiteNonNeg(self.viewport[0]);
+        var next_x: f64 = if (std.math.isFinite(self.offset[0])) self.offset[0] else 0.0;
         if (left < next_x) {
             next_x = left;
         } else if (right > next_x + vp) {
             next_x = @min(left, right - vp);
         }
-        return self.scrollTo(next_x, self.offset[1]);
+        const clamped: f32 = @floatCast(std.math.clamp(next_x, 0.0, @as(f64, self.maxScroll()[0])));
+        return self.scrollTo(clamped, self.offset[1]);
     }
 
     fn clampOffset(self: *ScrollState) void {
@@ -219,4 +228,23 @@ test "ScrollState ignores non-finite inputs, avoids oversized-item oscillation, 
     sc.addImpulse(0.0, 3.0e38);
     sc.addImpulse(0.0, 3.0e38);
     try std.testing.expect(std.math.isFinite(sc.velocity[1]));
+
+    // Boundary impact zeroes outward velocity immediately, while tiny interior dt preserves it
+    var b = ScrollState{};
+    b.setExtents(100, 100, 100, 200);
+    _ = b.scrollTo(0.0, 99.0);
+    b.addImpulse(0.0, 200.0);
+    try std.testing.expect(!b.step(0.01));
+    try std.testing.expectEqual(@as(f32, 100.0), b.offset[1]);
+    try std.testing.expectEqual(@as(f32, 0.0), b.velocity[1]);
+
+    b.setExtents(100, 100, 100, 500);
+    _ = b.scrollTo(0.0, 100.0);
+    b.addImpulse(0.0, 200.0);
+    try std.testing.expect(b.step(1e-8));
+    try std.testing.expect(b.velocity[1] > 199.0);
+
+    // Extreme finite item/margin in ensureVisible clamps cleanly instead of overflowing to -Inf
+    try std.testing.expect(b.ensureVisibleY(-std.math.floatMax(f32), 0.0, std.math.floatMax(f32)));
+    try std.testing.expectEqual(@as(f32, 0.0), b.offset[1]);
 }

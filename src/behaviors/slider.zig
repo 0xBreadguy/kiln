@@ -53,8 +53,9 @@ pub const SliderState = struct {
         if (std.math.isFinite(self.step) and self.step > 0.0) {
             const lo64: f64 = b.lo;
             const step64: f64 = self.step;
-            const k = @round((@as(f64, v) - lo64) / step64);
-            v = @floatCast(std.math.clamp(lo64 + k * step64, lo64, @as(f64, b.hi)));
+            const origin = @rem(lo64, step64);
+            const k = @round((@as(f64, v) - origin) / step64);
+            v = @floatCast(std.math.clamp(origin + k * step64, lo64, @as(f64, b.hi)));
         }
         return v;
     }
@@ -73,7 +74,7 @@ pub const SliderState = struct {
         const b = self.validBounds() orelse return false;
         if (!std.math.isFinite(t)) return false;
         const clamped_t: f64 = std.math.clamp(t, 0.0, 1.0);
-        const raw: f32 = @floatCast(@as(f64, b.lo) + clamped_t * (@as(f64, b.hi) - @as(f64, b.lo)));
+        const raw: f32 = @floatCast((1.0 - clamped_t) * @as(f64, b.lo) + clamped_t * @as(f64, b.hi));
         return self.setValue(raw);
     }
 
@@ -110,13 +111,15 @@ pub const SliderState = struct {
             return self.value;
         }
         const t = std.math.clamp((@as(f64, pointer_x) - @as(f64, track_x)) / @as(f64, track_w), 0.0, 1.0);
-        const raw: f32 = @floatCast(@as(f64, b.lo) + t * (@as(f64, b.hi) - @as(f64, b.lo)));
+        const raw: f32 = @floatCast((1.0 - t) * @as(f64, b.lo) + t * @as(f64, b.hi));
         return self.quantize(raw);
     }
 
     pub fn beginDrag(self: *SliderState, pointer_x: f32, track_x: f32, track_w: f32) bool {
-        self.dragging = true;
-        self.drag_origin_value = self.value;
+        if (!self.dragging) {
+            self.dragging = true;
+            self.drag_origin_value = self.value;
+        }
         const next = self.valueFromPosition(pointer_x, track_x, track_w);
         if (!std.math.isFinite(next) or next == self.value) return false;
         self.value = next;
@@ -190,6 +193,14 @@ test "SliderState cancelDrag restores exact fine-nudged value and respects mutat
     try std.testing.expect(!s.cancelDrag());
     try std.testing.expectEqual(@as(f32, 35.5), s.value);
 
+    // Drag to a different value, repeat beginDrag while dragging, then cancel restores original 35.5
+    try std.testing.expect(s.beginDrag(120.0, 100.0, 200.0));
+    try std.testing.expectEqual(@as(f32, 10.0), s.value);
+    try std.testing.expect(s.beginDrag(140.0, 100.0, 200.0));
+    try std.testing.expectEqual(@as(f32, 20.0), s.value);
+    try std.testing.expect(s.cancelDrag());
+    try std.testing.expectEqual(@as(f32, 35.5), s.value);
+
     // Drag to a different value, then shrink bounds before cancelling
     try std.testing.expect(s.beginDrag(120.0, 100.0, 200.0));
     try std.testing.expectEqual(@as(f32, 10.0), s.value);
@@ -230,4 +241,11 @@ test "SliderState handles NaN, Inf, and degenerate bounds safely" {
     try std.testing.expectEqual(@as(f32, 0.5), wide.normalized());
     try std.testing.expect(wide.setNormalized(1.0));
     try std.testing.expectEqual(wide_hi, wide.value);
+
+    // Asymmetric extreme range preserves upper endpoint and fine quantization
+    var asym = SliderState.init(-0x1.0p80, 1.0, 0.0, 0.0);
+    try std.testing.expect(asym.setNormalized(1.0));
+    try std.testing.expectEqual(@as(f32, 1.0), asym.value);
+    var asym_step = SliderState.init(-0x1.0p80, 100.0, 0.0, 1.0);
+    try std.testing.expectEqual(@as(f32, 42.0), asym_step.quantize(42.0));
 }
