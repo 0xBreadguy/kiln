@@ -645,9 +645,8 @@ pub const AgentSession = struct {
             .target, .ref => {
                 // A nullable target from a typed client is absent. It cannot clear a supplied alias.
                 if (cur.rest.len > 0 and cur.rest[0] == 'n') return cur.skip();
-                const target = (try cur.optString()) orelse return error.InvalidActionParam;
-                if (spec.target) |old| allocator.free(old);
-                spec.target = target;
+                if (spec.target != null) return error.InvalidActionParam;
+                spec.target = (try cur.optString()) orelse return error.InvalidActionParam;
             },
             .key => spec.key_name = try cur.optString(),
             .text => spec.text = try cur.optString(),
@@ -1932,6 +1931,15 @@ test "AgentSession executes batched steps, semantic actions, policy gates, and d
         \\{"op":"act","action":"key","target":null,"key":"K"}
     , &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    for ([_][]const u8{
+        \\{"op":"act","action":"text","target":"Search","ref":"PIN","text":"x"}
+        ,
+        \\{"op":"act","action":"text","ref":"PIN","target":"Search","text":"x"}
+        ,
+    }) |ambiguous| {
+        try std.testing.expectError(error.InvalidActionParam, sess.handleCommandJson(backend.hooks(), ambiguous, &out.writer));
+    }
 
     // Capability enforcement: clicking slider without `.click` fails with `action_not_supported`
     out.clearRetainingCapacity();
