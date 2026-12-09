@@ -806,7 +806,13 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     defer rec.deinit();
 
     driver.stepOne(); // unrecorded: the fbo now holds unredacted private pixels
-    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE); // leaked host state must not skip redaction
+    // Leaked host GL state must not skip redaction.
+    driver.egl.bind();
+    gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
+    gl.glEnable(gl.GL_RASTERIZER_DISCARD);
+    gl.glDrawBuffers(1, &@as(gl.GLenum, 0)); // GL_NONE
+    gl.glReadBuffer(0);
+    rec.capture(driver.egl.fbo, driver.egl.color_tex, W, H, 1.0, driver.semantics(), driver.clear_color);
     driver.recorder = &rec;
     driver.seekFrames(3);
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -814,11 +820,11 @@ test "FrameRecorder streams every session-stepped frame top-down with GPU privac
     try driver.handleCommandJson("{\"op\":\"seek\",\"frames\":3}", &out.writer); // agent multi-tick frames are recorded too
     driver.recorder = null;
     driver.stepOne(); // not recorded
-    try std.testing.expectEqual(@as(u64, 6), try rec.finish());
+    try std.testing.expectEqual(@as(u64, 7), try rec.finish());
 
     const frame_bytes = W * H * 4;
-    try std.testing.expectEqual(6 * frame_bytes, sink.written().len);
-    for (0..6) |f| {
+    try std.testing.expectEqual(7 * frame_bytes, sink.written().len);
+    for (0..7) |f| {
         const px = sink.written()[f * frame_bytes ..][0..frame_bytes];
         const at = struct {
             fn get(buf: []const u8, x: usize, y: usize) [4]u8 {
@@ -848,8 +854,14 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
             gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
             inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glEnable(cap);
             gl.glBlendEquation(GL_MIN);
+            hideColorBuffer();
             for (0..9) |unit| gl.glBindSampler(@intCast(unit), self.sampler);
             pixelStore(self.buf);
+        }
+
+        fn hideColorBuffer() void {
+            gl.glDrawBuffers(1, &@as(gl.GLenum, 0)); // GL_NONE
+            gl.glReadBuffer(0);
         }
 
         fn pixelStore(buf: gl.GLuint) void {

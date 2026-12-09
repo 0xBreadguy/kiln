@@ -726,6 +726,14 @@ pub fn getString(name: c.GLenum) []const u8 {
     return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
 }
 
+/// Points draws, clears, and reads of the currently bound `fbo` at its one color target. Buffer
+/// selection is per-framebuffer state, so rebinding alone does not undo a leaked `glDrawBuffers`.
+pub fn selectColorBuffer(fbo: c.GLuint) void {
+    const buf: c.GLenum = if (fbo == 0) c.GL_BACK else c.GL_COLOR_ATTACHMENT0;
+    c.glDrawBuffers(1, &buf);
+    c.glReadBuffer(buf);
+}
+
 /// Resets the pixel-pack state a caller's GL code may have leaked, so the next `glReadPixels` writes
 /// exactly `width * height` tightly packed pixels to its client pointer (a leaked `GL_PACK_SKIP_*` or
 /// `GL_PACK_ROW_LENGTH` would write out of bounds, a leaked pack buffer would never write at all).

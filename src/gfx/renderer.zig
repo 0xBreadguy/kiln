@@ -556,6 +556,7 @@ pub const Renderer = struct {
     /// state is reset where it matters instead (`gl.resetPixelPack` / `gl.resetPixelUnpack`).
     fn restoreBaselineGlState(self: *Renderer) void {
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.main_fbo);
+        gl_mod.selectColorBuffer(self.main_fbo);
         gl.glViewport(0, 0, self.fb_w, self.fb_h);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         inline for (.{ gl.GL_DEPTH_TEST, gl.GL_STENCIL_TEST, gl.GL_CULL_FACE, gl.GL_SCISSOR_TEST, gl.GL_RASTERIZER_DISCARD }) |cap| gl.glDisable(cap);

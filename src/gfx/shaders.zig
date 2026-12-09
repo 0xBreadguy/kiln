@@ -522,6 +522,7 @@ pub fn decodeCachedBinary(raw: []const u8) ?DecodedBinary {
     return .{ .format = format, .bytes = raw[CACHE_HEADER_LEN..] };
 }
 
+/// Owns GL objects and a file descriptor: move or point to it, never `deinit` two copies.
 pub const ProgramCache = struct {
     allocator: std.mem.Allocator,
     is_gles: bool = true,
