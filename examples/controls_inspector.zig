@@ -1,4 +1,4 @@
-//! Controls Inspector example (~290 lines):
+//! Controls Inspector example:
 //! Demonstrates composing `kiln` (Clay layout, `KLA1` baked font metrics, `SemanticTree` clip/privacy
 //! truth, batched semantic `act`, `Spring` motion) with opt-in `kiln-behaviors` (`SliderState`,
 //! `TextEdit`, `ScrollState`, `TabFocusOrder`) — verified deterministically via `CpuDriver`.

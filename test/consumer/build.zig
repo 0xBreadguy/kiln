@@ -57,5 +57,6 @@ pub fn build(b: *std.Build) void {
     });
     wasm.entry = .disabled;
     wasm.root_module.export_symbol_names = &.{"probe"};
-    check.dependOn(&wasm.step);
+    // Installing forces codegen and linking; a bare step dependency is only analyzed.
+    check.dependOn(&b.addInstallArtifact(wasm, .{}).step);
 }

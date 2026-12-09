@@ -3,22 +3,23 @@
 # `zig fetch` keeps only `build.zig.zon`'s `.paths`, so a file missing from the package fails here.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 work="$(mktemp -d)"
+work="$(cd "$work" && pwd)"
 trap 'rm -rf "$work"' EXIT
+export ZIG_LOCAL_PKG_DIR="$work/pkg"
 
-# Tracked files only: a file that was never `git add`ed must not pass.
-cd "$here/../.."
+# Tracked files only, here and in the package: a file that was never `git add`ed must not pass.
+cd "$root"
 git ls-files -z | tar --null -T - -czf "$work/kiln.tar.gz"
+tar -xzf "$work/kiln.tar.gz" -C "$work" test/consumer
 
-mkdir "$work/consumer"
-cp "$here"/*.zig "$here/build.zig.zon" "$work/consumer"
-cd "$work/consumer"
+cd "$work/test/consumer"
 zig fetch --save=kiln "$work/kiln.tar.gz"
 zig build check --summary all
 
-# Every relative link in a packaged doc must resolve inside the package.
-cd zig-pkg/kiln-*/
+# Every relative inline link in a packaged doc must resolve inside the package.
+cd "$ZIG_LOCAL_PKG_DIR"/kiln-*/
 broken=0
 while IFS=: read -r doc link; do
     target="${link#*[\"(]}"
@@ -26,5 +27,5 @@ while IFS=: read -r doc link; do
         echo "error: $doc links to ${target%?}, which is not packaged" >&2
         broken=1
     fi
-done < <(grep -rHoE --include='*.md' '(\]\(|(src|srcset|href)=")[^)"#: ]+[)"#]' .)
+done < <(grep -rHoE --include='*.md' '(\]\(|(src|srcset|href)=")[^)"#: ]+[)"# ]' .)
 exit "$broken"

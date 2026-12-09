@@ -68,7 +68,9 @@ test "v1.1.0 KLA1 atlas decodes to its recorded header, metrics, kerning, and pi
 
     const pair = ('A' - atlas_mod.ASCII_FIRST) * atlas_mod.KERN_N + ('V' - atlas_mod.ASCII_FIRST);
     try testing.expectEqual(@as(i16, -60), atlas.kern[0][pair]);
-    try testing.expectEqual(@as(u32, 0xf13f7434), std.hash.Crc32.hash(std.mem.sliceAsBytes(&atlas.kern[0])));
+    var kern_crc = std.hash.Crc32.init();
+    for (atlas.kern[0]) |k| kern_crc.update(&std.mem.toBytes(std.mem.nativeToLittle(i16, k)));
+    try testing.expectEqual(@as(u32, 0xf13f7434), kern_crc.final());
     try testing.expectEqual([_]bool{ true, false }, atlas.has_kerning[0..2].*);
     try testing.expectEqual(@as(f32, 72), atlas.measureText("AVKiln—é", 0, 16, 0).width);
     try testing.expectEqual(@as(f32, 34), atlas.measureText("10.9", 1, 14, 0).width);
@@ -82,7 +84,7 @@ test "v1.1.0 KLA1 atlas decodes to its recorded header, metrics, kerning, and pi
 }
 
 // -----------------------------------------------------------------------------
-// Wire: alternating request and v1.1.0 response lines
+// Wire: alternating request and v1.1.0 response lines (less `render_ms`, which is wall-clock time)
 // -----------------------------------------------------------------------------
 const WIRE = @embedFile("wire_v1.1.0.ndjson");
 
@@ -168,6 +170,23 @@ const WireApp = struct {
     }
 };
 
+/// `CpuDriver` hooks plus a capture that succeeds, so `png` and `export_frame` replies are covered.
+fn wireBackend(drv: *CpuDriver) session_mod.BackendHooks {
+    const hooks = struct {
+        fn renderFrame(_: *anyopaque, _: clay.c.Clay_RenderCommandArray, _: *semantics.SemanticTree) void {}
+        fn viewportInfo(raw: *anyopaque) session_mod.ViewportInfo {
+            const d: *CpuDriver = @ptrCast(@alignCast(raw));
+            return .{ .width = d.width, .height = d.height, .dpr = d.dpr };
+        }
+        fn resize(raw: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void {
+            const d: *CpuDriver = @ptrCast(@alignCast(raw));
+            try d.resize(width, height, dpr);
+        }
+        fn capturePng(_: *anyopaque, _: []const u8, _: *const semantics.SemanticTree) anyerror!void {}
+    };
+    return .{ .ctx = drv, .render_frame = hooks.renderFrame, .viewport_info = hooks.viewportInfo, .resize = hooks.resize, .capture_png = hooks.capturePng };
+}
+
 test "v1.1.0 NDJSON requests still produce every recorded response field" {
     var app = WireApp{};
     var drv = try CpuDriver.init(testing.allocator, .{ .width = 640, .height = 480 }, null, app.callbacks());
@@ -176,8 +195,14 @@ test "v1.1.0 NDJSON requests still produce every recorded response field" {
     var lines = std.mem.tokenizeScalar(u8, WIRE, '\n');
     while (lines.next()) |request| {
         const recorded = lines.next().?;
-        const response = try drv.commandAlloc(testing.allocator, request);
-        defer testing.allocator.free(response);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try drv.session.handleCommandJson(wireBackend(&drv), request, &out.writer);
+        const response = out.written();
+
+        // One line per reply, and `truncated` only when the semantic tree is (never here).
+        try testing.expect(std.mem.endsWith(u8, response, "}\n") and std.mem.count(u8, response, "\n") == 1);
+        try testing.expect(std.mem.find(u8, response, "\"truncated\"") == null);
 
         const want = try std.json.parseFromSlice(std.json.Value, testing.allocator, recorded, .{});
         defer want.deinit();
@@ -191,13 +216,17 @@ test "v1.1.0 NDJSON requests still produce every recorded response field" {
 }
 
 /// Minor releases may add response fields; they may not drop, retype, or change recorded ones.
+/// Lists are positional, except that a node's `actions` are an unordered set.
 fn expectContains(want: std.json.Value, got: std.json.Value) !void {
     switch (want) {
         .object => |fields| {
             if (got != .object) return error.WireTypeChanged;
             var it = fields.iterator();
             while (it.next()) |field| {
-                try expectContains(field.value_ptr.*, got.object.get(field.key_ptr.*) orelse return error.WireFieldRemoved);
+                const current = got.object.get(field.key_ptr.*) orelse return error.WireFieldRemoved;
+                if (std.mem.eql(u8, field.key_ptr.*, "actions")) {
+                    try expectSameActions(field.value_ptr.*, current);
+                } else try expectContains(field.value_ptr.*, current);
             }
         },
         .array => |items| {
@@ -206,15 +235,21 @@ fn expectContains(want: std.json.Value, got: std.json.Value) !void {
             for (items.items, got.array.items) |w, g| try expectContains(w, g);
         },
         .string => |s| try testing.expectEqualStrings(s, if (got == .string) got.string else return error.WireTypeChanged),
-        .integer, .float => try testing.expectEqual(number(want), number(got)),
+        .float => |f| try testing.expectEqual(f, switch (got) {
+            .float => |g| g,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => return error.WireTypeChanged,
+        }),
         else => try testing.expectEqualDeep(want, got),
     }
 }
 
-fn number(value: std.json.Value) ?f64 {
-    return switch (value) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => null,
-    };
+fn expectSameActions(want: std.json.Value, got: std.json.Value) !void {
+    if (got != .array) return error.WireTypeChanged;
+    try testing.expectEqual(want.array.items.len, got.array.items.len);
+    for (want.array.items) |w| {
+        for (got.array.items) |g| {
+            if (g == .string and std.mem.eql(u8, w.string, g.string)) break;
+        } else return error.WireActionRemoved;
+    }
 }
