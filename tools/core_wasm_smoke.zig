@@ -37,9 +37,9 @@ fn checkJsonScan(a: std.mem.Allocator, seed: u32) !bool {
     var s = core.json.scan.Scanner{ .bytes = src };
     defer s.deinit(a);
     if (try s.nextAllocMax(a, .alloc_if_needed, 64) != .object_begin) return false;
-    if (!std.mem.eql(u8, (try s.nextAllocMax(a, .alloc_if_needed, 64)).allocated_string, "k")) return false;
+    if (!std.mem.eql(u8, (try s.nextAllocMax(a, .alloc_if_needed, 64)).string, "k")) return false;
     if (try s.nextAllocMax(a, .alloc_if_needed, 64) != .array_begin) return false;
-    const n = (try s.nextAllocMax(a, .alloc_if_needed, 64)).allocated_number;
+    const n = (try s.nextAllocMax(a, .alloc_if_needed, 64)).number;
     if ((std.fmt.parseUnsigned(u32, n, 10) catch return false) != seed) return false;
     if (try s.nextAllocMax(a, .alloc_if_needed, 64) != .true) return false;
     if (!std.mem.eql(u8, (try s.nextAllocMax(a, .alloc_if_needed, 64)).allocated_string, "s\n")) return false;

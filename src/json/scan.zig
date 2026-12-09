@@ -47,7 +47,7 @@ pub const Scanner = struct {
         }
     }
 
-    fn string(self: *Scanner, arena: Allocator, max_len: usize) AllocError!Token {
+    fn string(self: *Scanner, arena: Allocator, when: std.json.AllocWhen, max_len: usize) AllocError!Token {
         const start = self.pos + 1;
         var i = start;
         const Vec = @Vector(16, u8);
@@ -66,16 +66,17 @@ pub const Scanner = struct {
             if (b == '"') {
                 if (i - start > max_len) return error.ValueTooLong;
                 self.pos = i + 1;
-                return .{ .allocated_string = @constCast(self.bytes[start..i]) };
+                const bytes = self.bytes[start..i];
+                return if (when == .alloc_always) .{ .allocated_string = try arena.dupe(u8, bytes) } else .{ .string = bytes };
             }
             if (b < 32) return error.SyntaxError;
             if (b == '\\' or b >= 128) {
                 var fallback = std.json.Scanner.initCompleteInput(arena, self.bytes[self.pos..]);
                 defer fallback.deinit();
-                const token = try fallback.nextAllocMax(arena, .alloc_if_needed, max_len);
+                const token = try fallback.nextAllocMax(arena, when, max_len);
                 self.pos += fallback.cursor;
                 return switch (token) {
-                    .string => |s| .{ .allocated_string = @constCast(s) },
+                    .string => |s| if (s.len <= max_len) token else error.ValueTooLong,
                     .allocated_string => token,
                     else => error.SyntaxError,
                 };
@@ -93,7 +94,7 @@ pub const Scanner = struct {
         while (isDigit(self.peek())) self.pos += 1;
     }
 
-    fn number(self: *Scanner, max_len: usize) AllocError!Token {
+    fn number(self: *Scanner, arena: Allocator, when: std.json.AllocWhen, max_len: usize) AllocError!Token {
         const start = self.pos;
         if (self.peek() == '-') self.pos += 1;
         if (self.peek() == '0') {
@@ -110,7 +111,8 @@ pub const Scanner = struct {
             try self.digits();
         }
         if (self.pos - start > max_len) return error.ValueTooLong;
-        return .{ .allocated_number = @constCast(self.bytes[start..self.pos]) };
+        const bytes = self.bytes[start..self.pos];
+        return if (when == .alloc_always) .{ .allocated_number = try arena.dupe(u8, bytes) } else .{ .number = bytes };
     }
 
     fn literal(self: *Scanner, comptime spelling: []const u8, comptime token: Token) AllocError!Token {
@@ -147,7 +149,7 @@ pub const Scanner = struct {
         return null;
     }
 
-    pub fn nextAllocMax(self: *Scanner, arena: Allocator, _: std.json.AllocWhen, max_len: usize) AllocError!Token {
+    pub fn nextAllocMax(self: *Scanner, arena: Allocator, when: std.json.AllocWhen, max_len: usize) AllocError!Token {
         self.skipWhitespace();
         if (self.state == .end) return if (self.pos == self.bytes.len) .end_of_document else error.SyntaxError;
         if (self.pos == self.bytes.len) return error.UnexpectedEndOfInput;
@@ -164,7 +166,7 @@ pub const Scanner = struct {
                 }
                 if (b != '"') return error.SyntaxError;
                 self.state = .colon;
-                return self.string(arena, max_len);
+                return self.string(arena, when, max_len);
             },
             .value_or_end => if (b == ']') {
                 self.pos += 1;
@@ -179,13 +181,13 @@ pub const Scanner = struct {
             .value, .value_or_end => .array_tail,
             else => unreachable,
         };
-        return self.scanValue(arena, b, max_len);
+        return self.scanValue(arena, b, when, max_len);
     }
 
-    fn scanValue(self: *Scanner, arena: Allocator, b: u8, max_len: usize) AllocError!Token {
+    fn scanValue(self: *Scanner, arena: Allocator, b: u8, when: std.json.AllocWhen, max_len: usize) AllocError!Token {
         return switch (b) {
-            '"' => self.string(arena, max_len),
-            '-', '0'...'9' => self.number(max_len),
+            '"' => self.string(arena, when, max_len),
+            '-', '0'...'9' => self.number(arena, when, max_len),
             't' => self.literal("true", .true),
             'f' => self.literal("false", .false),
             'n' => self.literal("null", .null),
@@ -213,12 +215,12 @@ test "json_scan tokenizes nested objects, SIMD ASCII strings, escapes, and numbe
     defer s.deinit(a);
     try std.testing.expectEqual(Token.object_begin, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     const k = try s.nextAllocMax(a, .alloc_if_needed, 1024);
-    try std.testing.expectEqualStrings("long_ascii_key_0123456789", k.allocated_string);
+    try std.testing.expectEqualStrings("long_ascii_key_0123456789", k.string);
     try std.testing.expectEqual(Token.array_begin, try s.nextAllocMax(a, .alloc_if_needed, 1024));
-    try std.testing.expectEqualStrings("hello world 0123456789abcdef", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).allocated_string);
+    try std.testing.expectEqualStrings("hello world 0123456789abcdef", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).string);
     try std.testing.expectEqualStrings("a\nb", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).allocated_string);
-    try std.testing.expectEqualStrings("42", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).allocated_number);
-    try std.testing.expectEqualStrings("-3.5", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).allocated_number);
+    try std.testing.expectEqualStrings("42", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).number);
+    try std.testing.expectEqualStrings("-3.5", (try s.nextAllocMax(a, .alloc_if_needed, 1024)).number);
     try std.testing.expectEqual(Token.true, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.false, try s.nextAllocMax(a, .alloc_if_needed, 1024));
     try std.testing.expectEqual(Token.null, try s.nextAllocMax(a, .alloc_if_needed, 1024));
@@ -236,4 +238,29 @@ test "json_scan tokenizes nested objects, SIMD ASCII strings, escapes, and numbe
     try scanAll("[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]", a);
     inline for (.{ "[1,]", "{\"a\":1,}", "01" }) |bad| try std.testing.expectError(error.SyntaxError, scanAll(bad, a));
     inline for (.{ "-", "1.", "1e+", "\"abc" }) |bad| try std.testing.expectError(error.UnexpectedEndOfInput, scanAll(bad, a));
+}
+
+test "scanner tags identify borrowed input and independently freeable decoded values" {
+    const a = std.testing.allocator;
+    const input = "[\"ascii\",123,\"café\",\"a\\nb\"]";
+    for ([_]std.json.AllocWhen{ .alloc_if_needed, .alloc_always }) |when| {
+        var s: Scanner = .{ .bytes = input };
+        defer s.deinit(a);
+        _ = try s.nextAllocMax(a, when, 16);
+        for ([_][]const u8{ "ascii", "123", "café", "a\nb" }, [_]usize{ 2, 9, 14, 22 }, 0..) |expected, offset, i| {
+            const token = try s.nextAllocMax(a, when, 16);
+            if (when == .alloc_always or i == 3) {
+                const bytes = if (i == 1) token.allocated_number else token.allocated_string;
+                defer a.free(bytes);
+                try std.testing.expect(bytes.ptr != input[offset..].ptr);
+                try std.testing.expectEqualStrings(expected, bytes);
+            } else {
+                const bytes = if (i == 1) token.number else token.string;
+                try std.testing.expect(bytes.ptr == input[offset..].ptr);
+                try std.testing.expectEqualStrings(expected, bytes);
+            }
+        }
+    }
+    var unicode_string: Scanner = .{ .bytes = "\"café\"" };
+    try std.testing.expectError(error.ValueTooLong, unicode_string.nextAllocMax(a, .alloc_if_needed, 4));
 }
