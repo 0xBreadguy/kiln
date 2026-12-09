@@ -694,7 +694,7 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, gpu: *BenchG
         med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count, ui_frames,
     });
 
-    // Retained dirty-patch replay benchmark (scrubbing active clip highlight via O(dirty) glBufferSubData)
+    // Retained dirty-patch replay benchmark (scrubbing active clip highlight via non-blocking VBO orphan upload)
     const cl = kiln.layout.clay;
     var clip_slots: [400]usize = undefined;
     for (0..400) |ci| clip_slots[ci] = renderer.findRectSlot(cl.idIndexed("clp", @intCast(ci)).id) orelse return error.ClipSlotNotFound;

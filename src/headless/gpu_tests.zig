@@ -845,6 +845,13 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
         extern "c" fn glDeleteSamplers(n: gl.GLsizei, samplers: [*c]const gl.GLuint) void;
         extern "c" fn glSamplerParameteri(sampler: gl.GLuint, pname: gl.GLenum, param: gl.GLint) void;
     };
+    const desktop_gl = if (gl_mod.is_macos) struct {
+        const GL_FRONT_AND_BACK: gl.GLenum = 0x0408;
+        const GL_LINE: gl.GLenum = 0x1B01;
+        const GL_UNPACK_SWAP_BYTES: gl.GLenum = 0x0CF0;
+        const GL_PACK_SWAP_BYTES: gl.GLenum = 0x0D00;
+        extern "c" fn glPolygonMode(face: gl.GLenum, mode: gl.GLenum) void;
+    } else struct {};
     const Leak = struct {
         const GL_MIN = 0x8007;
         const caps = [_]gl.GLenum{
@@ -857,6 +864,7 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
         fn all(self: @This()) void {
             gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
             inline for (caps) |cap| gl.glEnable(cap);
+            if (comptime gl_mod.is_macos) desktop_gl.glPolygonMode(desktop_gl.GL_FRONT_AND_BACK, desktop_gl.GL_LINE);
             gl.glEnable(gl.GL_SCISSOR_TEST);
             gl.glScissor(0, 0, 1, 1);
             gl.glBlendEquation(GL_MIN);
@@ -873,6 +881,10 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
         fn pixelStore(buf: gl.GLuint) void {
             gl.glBindBuffer(gl.GL_PIXEL_PACK_BUFFER, buf);
             gl.glBindBuffer(gl.GL_PIXEL_UNPACK_BUFFER, buf);
+            if (comptime gl_mod.is_macos) {
+                gl.glPixelStorei(desktop_gl.GL_PACK_SWAP_BYTES, 1);
+                gl.glPixelStorei(desktop_gl.GL_UNPACK_SWAP_BYTES, 1);
+            }
             inline for (.{
                 .{ gl.GL_PACK_ALIGNMENT, 8 },   .{ gl.GL_UNPACK_ALIGNMENT, 8 },
                 .{ gl.GL_PACK_ROW_LENGTH, 7 },  .{ gl.GL_UNPACK_ROW_LENGTH, 7 },
@@ -1000,6 +1012,11 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
     Leak.pixelStore(app.leak.buf);
     const rgba = try kiln.headless.png.readFramebufferRgba(std.testing.allocator, driver.egl.fbo, W, H);
     defer std.testing.allocator.free(rgba);
+    if (comptime gl_mod.is_macos) {
+        var swap: gl.GLint = 1;
+        gl.glGetIntegerv(desktop_gl.GL_PACK_SWAP_BYTES, &swap);
+        try std.testing.expectEqual(@as(gl.GLint, 0), swap);
+    }
     try near(BADGE, rgba[(10 * W + 10) * 4 ..][0..4].*);
     try near(ROOT, rgba[(H * W - 1) * 4 ..][0..4].*);
     var ring = try kiln.headless.readback.ReadbackRing.init(std.testing.allocator, W, H, .rgba8);
@@ -1024,6 +1041,11 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
     // Uploads ignore leaked unpack state, and the leaked NEAREST samplers never replace the texture's LINEAR filter.
     Leak.pixelStore(app.leak.buf);
     _ = try driver.renderer.textures.uploadRgba("leak/img", 2, 1, &.{ 255, 0, 0, 255, 0, 0, 255, 255 }, .{ .mipmaps = false });
+    if (comptime gl_mod.is_macos) {
+        var swap: gl.GLint = 1;
+        gl.glGetIntegerv(desktop_gl.GL_UNPACK_SWAP_BYTES, &swap);
+        try std.testing.expectEqual(@as(gl.GLint, 0), swap);
+    }
     app.show_image = true;
     driver.stepOne();
     try near(.{ 255, 0, 0 }, driver.probePixel(42, 10));
