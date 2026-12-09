@@ -16,7 +16,7 @@ Run the checks that cover your change before opening a pull request:
 
 ```bash
 # Formatting check
-zig fmt --check build.zig build.zig.zon src tools examples
+zig fmt --check build.zig build.zig.zon src tools examples test
 
 # AST lint gate (function size, branches, nesting, discriminated unions, TLS and GL hot-loop guards)
 zig build lint -- --stats
@@ -32,6 +32,9 @@ zig build -Doptimize=ReleaseFast test-headless
 # Freestanding wasm32 zero-import smoke checks for kiln-core and kiln-behaviors
 zig build smoke-core
 zig build smoke-behaviors
+
+# Packaged-tarball consumer check (required when build.zig, build.zig.zon, or examples change)
+test/consumer/check.sh
 
 # ReleaseFast benchmark & correctness gates (required for hot-path renderer/text/PNG/readback changes)
 zig build bench

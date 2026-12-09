@@ -90,12 +90,14 @@ kiln/
 ├── skills/
 │   └── kiln/
 │       └── SKILL.md                 # Consumer-facing AI coding agent skill for building Kiln apps
-└── examples/
-    ├── minimal_ui.zig               # Minimal pure-CPU counter example (`CpuDriver`, zero EGL)
-    ├── controls_inspector.zig       # Multi-control inspector (`kiln-behaviors`, clipping, privacy, batched `act`)
-    ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
-    ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
-    └── gpu_checks_tex_banding.zig   # Headless GPU checks for TextureCache uploads/mipmaps/ETC2 gate and dark-gradient dithering
+├── examples/
+│   ├── minimal_ui.zig               # Minimal pure-CPU counter example (`CpuDriver`, zero EGL; `zig build examples`)
+│   ├── controls_inspector.zig       # Multi-control inspector (`kiln-behaviors`, clipping, privacy, batched `act`)
+│   ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
+│   ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
+│   └── gpu_checks_tex_banding.zig   # Headless GPU checks for TextureCache uploads/mipmaps/ETC2 gate and dark-gradient dithering
+└── test/
+    └── consumer/                    # External project built against the packaged tarball (`test/consumer/check.sh`; not packaged)
 ```
 
 ---

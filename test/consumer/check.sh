@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Fetches Kiln the way an external project would and builds this consumer against it.
+# `zig fetch` keeps only `build.zig.zon`'s `.paths`, so a file missing from the package fails here.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# Tracked files only: a file that was never `git add`ed must not pass.
+cd "$here/../.."
+git ls-files -z | tar --null -T - -czf "$work/kiln.tar.gz"
+
+mkdir "$work/consumer"
+cp "$here"/*.zig "$here/build.zig.zon" "$work/consumer"
+cd "$work/consumer"
+zig fetch --save=kiln "$work/kiln.tar.gz"
+zig build check --summary all

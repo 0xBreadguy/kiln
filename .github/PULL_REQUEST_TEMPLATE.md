@@ -4,7 +4,7 @@
 
 ## Verification
 
-- [ ] `zig fmt --check build.zig build.zig.zon src tools examples`
+- [ ] `zig fmt --check build.zig build.zig.zon src tools examples test`
 - [ ] `zig build lint -- --stats` (AST lint gate)
 - [ ] `zig build test` (Debug & ReleaseFast)
 - [ ] `zig build test-headless` (Debug & ReleaseFast)

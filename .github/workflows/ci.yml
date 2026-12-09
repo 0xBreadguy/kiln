@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,7 +25,7 @@ jobs:
           version: 0.17.1
 
       - name: Check formatting (zig fmt)
-        run: zig fmt --check build.zig build.zig.zon src tools examples
+        run: zig fmt --check build.zig build.zig.zon src tools examples test
 
       - name: AST lint gate (kiln-lint)
         run: zig build lint -- --stats
@@ -37,6 +40,9 @@ jobs:
 
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
+
+      - name: Packaged consumer check (fetched tarball, exported modules, baker, starters, wasm32)
+        run: test/consumer/check.sh
 
       - name: Headless EGL GPU verification (Debug, Mesa llvmpipe)
         env:
