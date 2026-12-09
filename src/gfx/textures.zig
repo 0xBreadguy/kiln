@@ -262,6 +262,7 @@ pub const TextureCache = struct {
         // Allocate a fresh texture ID when replacing an existing key (required for immutable
         // `glTexStorage2D` storage and keeps revision-based cache tracking clean).
         const tid = try self.createBoundTexture(levels, opts);
+        gl_mod.resetPixelUnpack();
         {
             const cropped = width != src_w or height != src_h;
             if (cropped) {
@@ -316,6 +317,7 @@ pub const TextureCache = struct {
         const tid = try self.createBoundTexture(@intCast(levels), .{});
         errdefer gl.glDeleteTextures(1, &tid);
 
+        gl_mod.resetPixelUnpack();
         gl.glTexStorage2D(gl.GL_TEXTURE_2D, levels, gl_mod.GL_COMPRESSED_RGB8_ETC2, width, height);
 
         var w: usize = @intCast(width);

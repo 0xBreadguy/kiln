@@ -32,9 +32,11 @@ pub const TextEdit = struct {
     pub const Range = struct { start: usize, end: usize };
 
     pub fn selectedRange(self: *const TextEdit) Range {
+        const c = @min(self.cursor, self.buf.items.len);
+        const a = @min(self.anchor, self.buf.items.len);
         return .{
-            .start = @min(self.cursor, self.anchor),
-            .end = @max(self.cursor, self.anchor),
+            .start = @min(c, a),
+            .end = @max(c, a),
         };
     }
 
@@ -50,8 +52,16 @@ pub const TextEdit = struct {
     }
 
     pub fn setText(self: *TextEdit, allocator: std.mem.Allocator, value: []const u8) !void {
-        self.clear();
-        _ = try self.insertText(allocator, value);
+        var sanitized: std.ArrayList(u8) = .empty;
+        defer sanitized.deinit(allocator);
+        if (self.max_bytes > 0 and value.len > 0) {
+            try sanitizeSingleLineUtf8(allocator, &sanitized, value, self.max_bytes);
+        }
+        try self.buf.ensureTotalCapacity(allocator, sanitized.items.len);
+        self.buf.clearRetainingCapacity();
+        self.buf.appendSliceAssumeCapacity(sanitized.items);
+        self.cursor = self.buf.items.len;
+        self.anchor = self.cursor;
     }
 
     pub fn selectAll(self: *TextEdit) void {
@@ -76,39 +86,28 @@ pub const TextEdit = struct {
     /// splits a multi-byte UTF-8 codepoint when hitting `max_bytes`.
     /// Returns `true` if the buffer content changed.
     pub fn insertText(self: *TextEdit, allocator: std.mem.Allocator, raw: []const u8) !bool {
-        var changed = self.deleteSelection();
+        const r = self.selectedRange();
+        const sel_len = r.end - r.start;
+        const base_len = self.buf.items.len - sel_len;
+        const room = if (self.max_bytes > base_len) self.max_bytes - base_len else 0;
 
         var sanitized: std.ArrayList(u8) = .empty;
         defer sanitized.deinit(allocator);
-
-        const room = if (self.max_bytes > self.buf.items.len) self.max_bytes - self.buf.items.len else 0;
-        if (room == 0) return changed;
-
-        var i: usize = 0;
-        while (i < raw.len) {
-            const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
-                i += 1;
-                continue;
-            };
-            if (i + seq_len > raw.len) break;
-            const seq = raw[i .. i + seq_len];
-            i += seq_len;
-            if (seq_len == 1) {
-                const b = seq[0];
-                if (b < 0x20 or b == 0x7f) continue;
-            } else {
-                _ = std.unicode.utf8Decode(seq) catch continue;
-            }
-            if (sanitized.items.len + seq.len > room) break;
-            try sanitized.appendSlice(allocator, seq);
+        if (room > 0 and raw.len > 0) {
+            try sanitizeSingleLineUtf8(allocator, &sanitized, raw, room);
         }
 
-        if (sanitized.items.len == 0) return changed;
-        try self.buf.insertSlice(allocator, self.cursor, sanitized.items);
-        self.cursor += sanitized.items.len;
+        if (sanitized.items.len == 0) return self.deleteSelection();
+        if (sel_len == sanitized.items.len and std.mem.eql(u8, self.buf.items[r.start..r.end], sanitized.items)) {
+            self.cursor = r.end;
+            self.anchor = r.end;
+            return false;
+        }
+        try self.buf.ensureTotalCapacity(allocator, base_len + sanitized.items.len);
+        self.buf.replaceRangeAssumeCapacity(r.start, sel_len, sanitized.items);
+        self.cursor = r.start + sanitized.items.len;
         self.anchor = self.cursor;
-        changed = true;
-        return changed;
+        return true;
     }
 
     pub fn deleteSelection(self: *TextEdit) bool {
@@ -160,14 +159,16 @@ pub const TextEdit = struct {
     }
 
     pub fn killToLineStart(self: *TextEdit) bool {
-        if (self.cursor == 0 and self.anchor == 0) return false;
+        if (self.deleteSelection()) return true;
+        if (self.cursor == 0) return false;
         self.anchor = self.cursor;
         self.cursor = 0;
         return self.deleteSelection();
     }
 
     pub fn killToLineEnd(self: *TextEdit) bool {
-        if (self.cursor >= self.buf.items.len and self.anchor >= self.buf.items.len) return false;
+        if (self.deleteSelection()) return true;
+        if (self.cursor >= self.buf.items.len) return false;
         self.anchor = self.cursor;
         self.cursor = self.buf.items.len;
         return self.deleteSelection();
@@ -212,6 +213,38 @@ pub const TextEdit = struct {
     }
 };
 
+fn sanitizeSingleLineUtf8(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+    room: usize,
+) !void {
+    var i: usize = 0;
+    while (i < raw.len and out.items.len < room) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (seq_len > raw.len - i) {
+            i += 1;
+            continue;
+        }
+        const seq = raw[i .. i + seq_len];
+        if (seq_len == 1) {
+            i += 1;
+            if (seq[0] < 0x20 or seq[0] == 0x7f) continue;
+        } else {
+            _ = std.unicode.utf8Decode(seq) catch {
+                i += 1;
+                continue;
+            };
+            i += seq_len;
+        }
+        if (out.items.len + seq.len > room) break;
+        try out.appendSlice(allocator, seq);
+    }
+}
+
 fn isUtf8Continuation(b: u8) bool {
     return (b & 0b1100_0000) == 0b1000_0000;
 }
@@ -223,8 +256,9 @@ fn snapToBoundary(s: []const u8, idx: usize) usize {
 }
 
 pub fn prevCharBoundary(s: []const u8, idx: usize) usize {
-    if (idx == 0) return 0;
-    var i = @min(idx, s.len) - 1;
+    const clamped = @min(idx, s.len);
+    if (clamped == 0) return 0;
+    var i = clamped - 1;
     while (i > 0 and isUtf8Continuation(s[i])) : (i -= 1) {}
     return i;
 }
@@ -303,4 +337,52 @@ test "TextEdit handles UTF-8 editing, selection replacement, word jumps, and max
     ed.max_bytes = 3;
     try std.testing.expect(try ed.insertText(std.testing.allocator, "éé"));
     try std.testing.expectEqualStrings("é", ed.text());
+}
+
+test "TextEdit handles empty boundaries, malformed UTF-8 recovery, kill-line selections, and OOM" {
+    // prevCharBoundary must not underflow on empty strings with idx > 0
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary("", 0));
+    try std.testing.expectEqual(@as(usize, 0), prevCharBoundary("", 5));
+    try std.testing.expectEqual(@as(usize, 0), prevWordBoundary("", 5));
+    try std.testing.expectEqual(@as(usize, 0), nextCharBoundary("", 5));
+
+    // Malformed UTF-8 lead bytes must not eat following valid bytes or truncate prematurely
+    var ed = TextEdit{ .max_bytes = 64 };
+    defer ed.deinit(std.testing.allocator);
+    try std.testing.expect(try ed.insertText(std.testing.allocator, "\xC3a\xF0b\xC3\xC3\xA9"));
+    try std.testing.expectEqualStrings("abé", ed.text());
+
+    // killToLineStart / killToLineEnd delete active selections even when cursor is at an edge
+    try ed.setText(std.testing.allocator, "hello");
+    ed.moveEnd(false);
+    ed.moveHome(true); // anchor=5, cursor=0
+    try std.testing.expect(ed.killToLineStart());
+    try std.testing.expectEqualStrings("", ed.text());
+
+    try ed.setText(std.testing.allocator, "world");
+    ed.selectAll(); // anchor=0, cursor=5
+    try std.testing.expect(ed.killToLineEnd());
+    try std.testing.expectEqualStrings("", ed.text());
+
+    // OOM during insertText preserves existing buffer and selection
+    try ed.setText(std.testing.allocator, "keep");
+    ed.selectAll();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ed.insertText(failing.allocator(), "replacement"));
+    try std.testing.expectEqualStrings("keep", ed.text());
+    try std.testing.expectEqualStrings("keep", ed.selectedText());
+
+    // OOM during setText and aliased setText(ed.text()) preserve buffer integrity
+    var failing2 = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, ed.setText(failing2.allocator(), "replacement"));
+    try std.testing.expectEqualStrings("keep", ed.text());
+    try std.testing.expectEqualStrings("keep", ed.selectedText());
+    try ed.setText(std.testing.allocator, ed.text());
+    try std.testing.expectEqualStrings("keep", ed.text());
+
+    // Identical replacement collapses selection and reports unchanged content
+    ed.selectAll();
+    try std.testing.expect(!(try ed.insertText(std.testing.allocator, "keep")));
+    try std.testing.expect(!ed.hasSelection());
+    try std.testing.expectEqualStrings("keep", ed.text());
 }

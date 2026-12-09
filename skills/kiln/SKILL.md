@@ -79,7 +79,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 2. **Pixel-accurate headless GPU tests (`HeadlessDriver`):**
    - Uses surfaceless Mesa EGL (Linux) or headless CGL (macOS) with zero SDL3 dependency.
    - Configure `SessionConfig.max_elements` (default `2048`, valid `16..=262_144`, matching `CpuDriver.Config.max_elements`) when verifying high-element-count layouts.
-   - Always confine PNG captures via `SessionConfig.output_dir`; paths are relative-only and symlink-jailed.
+   - Always point `SessionConfig.output_dir` at a dedicated capture folder (such as `"captures"` or a temp dir) rather than a project root; paths are relative-only and symlink-jailed, and captures atomically overwrite existing files at the same relative path.
    - For high-throughput frame export, use `ReadbackRing` (`nv12` / `p010` / `rgba16_from_half_float`) or stateful `PngStreamEncoder`.
    - For a local offscreen movie, set `driver.recorder = &rec` (a `driver.FrameRecorder` over a caller-owned writer) and step normally; every session-stepped frame, including agent `act`/`seek` ticks pumped via `server.pollOnce(&driver.session, driver.backendHooks())`, is captured top-down with `.secret`/`.hidden` regions masked. Use raw `rgba` at the configured FPS, omit a vertical flip, and call `rec.finish()` to drain the last frame.
 3. **Live interactive apps (`kiln-agent`):**
@@ -87,6 +87,7 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
    - Treat response `frame` as the session clock cursor after a command. At 60 Hz the first render uses index 0 and advances the cursor to 1. Log the display or recording index separately.
    - Prevent `AgentSession.stepOne()` from rewinding your live app's monotonic clock by setting `AppCallbacks.now_secs` (auto-synced before stepping frames) or calling `session.syncClock(elapsed_secs)` before `pollOnce()` (preserves deterministic `VirtualClock` timing when unused; explicit `seek`/`export_frame` `time_ms` still targets the requested timestamp). After `pollOnce()`, pass `@max(elapsed_secs, session.timeSecs())` to your live `update()` loop so host frames never step behind multi-tick agent commands.
    - Coalesce multi-step `{"op":"act","steps":[...]}` commands into one undo entry using optional `AppCallbacks.on_batch_begin` / `on_batch_end` (`BatchBegin` / `BatchEnd`, always paired for non-empty `steps` arrays even on mid-batch errors or policy refusals; skipped for empty `steps: []` and single-step `act`). Batches stop at the first failure without undoing earlier steps, so roll back yourself when `BatchEnd.ok == false` if you need all-or-nothing edits.
+   - Omit `target` for key actions. Keys go to current focus. Targeted text requires the host's `on_action` callback.
    - Route trusted host events with `session.injectEvent(.{ .renderer = renderer }, event)`. Forward focus loss so the session releases any held buttons. For agent hover use `kiln_act` with `target` and `move_to:[u,v]`, omitting `action`.
    - Kiln never owns scroll state. To let agents reach fully clipped targets, supply `AppCallbacks.scroll_into_view`: change your scroll state synchronously and return true, and Kiln re-layouts and re-resolves the target (the borrowed node expires after the callback; see `examples/controls_inspector.zig` with `ScrollState.ensureVisibleY`). Without the callback, or when the node is still clipped, the action fails with `target_clipped`.
    - `png` snapshots and `export_frame` need a `BackendHooks.capture_png` hook. Semantics-only sessions (`CpuDriver`, or a live host without capture) return `capture_unsupported`.
@@ -95,12 +96,13 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 
 ## 6. Target Purity Guardrails
 
-- **Wasm (`wasm32-freestanding`):** Import only `kiln-core` and/or `kiln-behaviors`. Verify zero imports with `zig build smoke-core` and `zig build smoke-behaviors`.
-- **Android NDK (API < 29):** Keep layout, text atlas, renderer, and shared runtime paths free of Zig `threadlocal` globals (`std.Io.Threaded`, `std.Thread.getCurrentId()`, Debug mutex owner tracking, `kiln.pool`, `kiln.headless.png`). Build in release mode with TLS-free panic/log handlers and check with `zig build smoke-android`.
+- **Wasm (`wasm32-freestanding`):** Import only `kiln-core` and/or `kiln-behaviors`, with `link_libc = false` on your module. The `smoke-*` steps belong to Kiln's own `build.zig` and are not available in your project.
+- **Android NDK (API < 29):** Keep layout, text atlas, renderer, and shared runtime paths free of Zig `threadlocal` globals (`std.Io.Threaded`, `std.Thread.getCurrentId()`, Debug mutex owner tracking, `kiln.pool`, `kiln.headless.png`). Build in release mode with TLS-free panic/log handlers and check your own `-shared` library for native TLS.
 
 ## 7. Common Mistakes to Avoid
 
 - **Passing stack-allocated strings to `clay.text(...)` or `sem.annotate(...)`:** Clay renders *after* your layout function returns; stack buffers become dangling pointers. Always use string literals or `l.fmt(...)` / `l.dupeStr(...)`.
+- **Keeping borrowed callback slices:** `SemanticAction` and `ResolvedNode` strings are valid only until the callback returns. Store your own static id, enum, or copy instead.
 - **Using a bare `union` in `CustomElement`:** Keep `CustomElement.payload` a tagged union (`union(CustomKind)`).
 - **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `drag` / `focus` / `text` with `action_not_supported` unless the node's `ActionFlags` advertises that capability (`wheel` does not require a flag).
 - **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.

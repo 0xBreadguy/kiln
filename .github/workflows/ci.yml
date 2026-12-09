@@ -5,6 +5,9 @@ on:
     branches: [master, main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -14,15 +17,17 @@ jobs:
     name: Linux (x86_64, Mesa EGL / GLES3)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 
       - name: Check formatting (zig fmt)
-        run: zig fmt --check build.zig build.zig.zon src tools examples
+        run: zig fmt --check build.zig build.zig.zon src tools examples test
 
       - name: AST lint gate (kiln-lint)
         run: zig build lint -- --stats
@@ -37,6 +42,9 @@ jobs:
 
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
+
+      - name: Packaged consumer check (fetched tarball, exported modules, baker, starters, wasm32)
+        run: test/consumer/check.sh
 
       - name: Headless EGL GPU verification (Debug, Mesa llvmpipe)
         env:
@@ -60,10 +68,12 @@ jobs:
     name: kiln-core (wasm32-freestanding, mvp + simd128, no libc)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
           use-cache: false
@@ -99,10 +109,12 @@ jobs:
     name: Android NDK (aarch64 + armv7a, API 28)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 
@@ -177,10 +189,12 @@ jobs:
     name: macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
 

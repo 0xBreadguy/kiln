@@ -452,19 +452,37 @@ const CACHE_MAGIC = "KSH1";
 const CACHE_HEADER_LEN: usize = 12;
 const MAX_CACHED_BINARY_BYTES: usize = 4 * 1024 * 1024;
 
-var cache_dir_buf: [512]u8 = undefined;
+var cache_dir_buf: [512]u8 = undefined; // NUL-terminated at `cache_dir_len`
 var cache_dir_len: usize = 0;
 
+/// Sets the program-binary cache directory for every `ProgramCache` (and so `Renderer`) created
+/// afterwards; caches that already exist keep the directory they opened. `dir` must be an absolute
+/// path that fits 511 bytes: anything else, like `""`, turns the cache off (`cacheDir()` then returns
+/// `""`). Not synchronized with concurrent `ProgramCache.init()` calls.
+///
+/// Cached files are handed to the GL driver as program binaries, so pick a directory only this
+/// user or app can write. Kiln creates it (mode 0700) if missing and never follows a symlink at
+/// `dir` itself or at a cache file inside it.
 pub fn setCacheDir(dir: []const u8) void {
     const trimmed = std.mem.trimEnd(u8, dir, "/");
-    if (trimmed.len == 0 or trimmed.len > cache_dir_buf.len) {
-        cache_dir_len = 0;
-        return;
-    }
-    @memcpy(cache_dir_buf[0..trimmed.len], trimmed);
+    cache_dir_len = 0;
+    if (trimmed.len == 0) return;
+    if (trimmed[0] != '/' or trimmed.len >= cache_dir_buf.len or std.mem.findScalar(u8, trimmed, 0) != null) return;
+    @memmove(cache_dir_buf[0..trimmed.len], trimmed); // `dir` may be a `cacheDir()` slice
+    cache_dir_buf[trimmed.len] = 0;
     cache_dir_len = trimmed.len;
 }
 
+/// Creates (if missing) and opens the configured cache directory.
+fn openCacheDir() ?std.c.fd_t {
+    if (cache_dir_len == 0) return null;
+    const dir_z = cache_dir_buf[0..cache_dir_len :0];
+    _ = std.c.mkdir(dir_z, 0o700); // usually exists already; `open` reports any real failure
+    const fd = std.c.open(dir_z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true });
+    return if (fd < 0) null else fd;
+}
+
+/// Directory the next `ProgramCache` will use (`""` = disabled). Valid until the next `setCacheDir()`.
 pub fn cacheDir() []const u8 {
     return cache_dir_buf[0..cache_dir_len];
 }
@@ -501,11 +519,13 @@ pub fn decodeCachedBinary(raw: []const u8) ?DecodedBinary {
     return .{ .format = format, .bytes = raw[CACHE_HEADER_LEN..] };
 }
 
+/// Owns GL objects and a file descriptor: move or point to it, never `deinit` two copies.
 pub const ProgramCache = struct {
     allocator: std.mem.Allocator,
     is_gles: bool = true,
     enabled: bool = false,
-    dir: []const u8 = "",
+    /// Open cache directory while `enabled`: later `setCacheDir()` calls or path swaps cannot redirect it.
+    dir_fd: std.c.fd_t = -1,
     driver_sig_buf: [384]u8 = undefined,
     driver_sig_len: usize = 0,
     shared_quad_vs: gl.GLuint = 0,
@@ -514,13 +534,7 @@ pub const ProgramCache = struct {
 
     pub fn init(allocator: std.mem.Allocator, caps: gl_mod.GlCaps) ProgramCache {
         var self = ProgramCache{ .allocator = allocator, .is_gles = caps.is_gles };
-        const dir = cacheDir();
-        if (dir.len == 0 or !caps.has_program_binary) return self;
-
-        var dir_z_buf: [512]u8 = undefined;
-        const dir_z = std.mem.printSentinel(&dir_z_buf, "{s}", .{dir}, 0) catch return self;
-        const rc = std.c.mkdir(dir_z.ptr, 0o755);
-        if (rc != 0 and std.c.errno(rc) != .EXIST) return self;
+        if (!caps.has_program_binary) return self;
 
         const sig = std.fmt.bufPrint(&self.driver_sig_buf, "{s}|{s}|{s}|{s}", .{
             gl_mod.getString(gl.GL_VENDOR),
@@ -529,14 +543,17 @@ pub const ProgramCache = struct {
             gl_mod.getString(gl.GL_SHADING_LANGUAGE_VERSION),
         }) catch return self;
         self.driver_sig_len = sig.len;
-        self.dir = dir;
-        self.enabled = self.driver_sig_len > 0;
+        self.dir_fd = openCacheDir() orelse return self;
+        self.enabled = true;
         return self;
     }
 
     pub fn deinit(self: *ProgramCache, gl_valid: bool) void {
         if (self.shared_quad_vs != 0 and gl_valid) gl.glDeleteShader(self.shared_quad_vs);
         self.shared_quad_vs = 0;
+        if (self.enabled) _ = std.c.close(self.dir_fd);
+        self.enabled = false;
+        self.dir_fd = -1;
     }
 
     fn driverSig(self: *const ProgramCache) []const u8 {
@@ -552,14 +569,14 @@ pub const ProgramCache = struct {
     }
 
     fn linkInternal(self: *ProgramCache, vert_src: []const u8, frag_src: []const u8, is_quad: bool) !gl.GLuint {
-        var path_buf: [600]u8 = undefined;
-        var cache_path: ?[]const u8 = null;
+        var name_buf: [32]u8 = undefined;
+        var cache_name: ?[:0]const u8 = null;
 
         if (self.enabled) {
             const key = programCacheKey(self.driverSig(), vert_src, frag_src);
-            if (std.fmt.bufPrint(&path_buf, "{s}/ksh1_{x:0>16}.bin", .{ self.dir, key })) |path| {
-                cache_path = path;
-                if (self.tryLoadBinary(path)) |prog| {
+            if (std.mem.printSentinel(&name_buf, "ksh1_{x:0>16}.bin", .{key}, 0)) |name| {
+                cache_name = name;
+                if (self.tryLoadBinary(name)) |prog| {
                     self.hits += 1;
                     return prog;
                 }
@@ -578,18 +595,16 @@ pub const ProgramCache = struct {
             break :blk try linkWithVertexShader(self.allocator, vs, frag_src, self.enabled, self.is_gles);
         };
 
-        if (cache_path) |path| self.trySaveBinary(prog, path);
+        if (cache_name) |name| self.trySaveBinary(prog, name);
         return prog;
     }
 
-    fn tryLoadBinary(self: *ProgramCache, path: []const u8) ?gl.GLuint {
+    fn tryLoadBinary(self: *ProgramCache, name: [:0]const u8) ?gl.GLuint {
         if (comptime gl_mod.is_macos) return null;
         if (comptime !@hasDecl(gl, "glProgramBinary")) return null;
-        if (path.len == 0 or path[0] != '/') return null;
 
-        var path_z_buf: [640]u8 = undefined;
-        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return null;
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        // NONBLOCK: opening a planted FIFO must not hang startup.
+        const fd = std.c.openat(self.dir_fd, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
         if (fd < 0) return null;
         defer _ = std.c.close(fd);
 
@@ -622,7 +637,7 @@ pub const ProgramCache = struct {
         return prog;
     }
 
-    fn trySaveBinary(self: *ProgramCache, prog: gl.GLuint, path: []const u8) void {
+    fn trySaveBinary(self: *ProgramCache, prog: gl.GLuint, name: [:0]const u8) void {
         if (comptime gl_mod.is_macos) return;
         if (comptime !@hasDecl(gl, "glGetProgramBinary")) return;
         var bin_len: gl.GLint = 0;
@@ -641,18 +656,15 @@ pub const ProgramCache = struct {
         defer self.allocator.free(encoded);
 
         // TLS-free: `std.Io.Threaded` and `std.Thread.getCurrentId()` pull native ELF TLS on Android < 29.
-        var tmp_buf: [640]u8 = undefined;
-        var path_z_buf: [640]u8 = undefined;
+        var tmp_buf: [128]u8 = undefined;
         const sfx = tmp_name.next();
-        const tmp_path_z = std.mem.printSentinel(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ path, sfx.pid, sfx.seq, sfx.ns }, 0) catch return;
-        const path_z = std.mem.printSentinel(&path_z_buf, "{s}", .{path}, 0) catch return;
-        const fd = std.c.open(tmp_path_z.ptr, .{
+        const tmp = std.mem.printSentinel(&tmp_buf, "{s}.{d}.{d}.{d}.tmp", .{ name, sfx.pid, sfx.seq, sfx.ns }, 0) catch return;
+        const fd = std.c.openat(self.dir_fd, tmp, .{
             .ACCMODE = .WRONLY,
             .CREAT = true,
-            .TRUNC = true,
             .EXCL = true,
             .CLOEXEC = true,
-        }, @as(c_uint, 0o644));
+        }, @as(c_uint, 0o600));
         if (fd < 0) return;
 
         var off: usize = 0;
@@ -667,9 +679,9 @@ pub const ProgramCache = struct {
         }
         const close_rc = std.c.close(fd);
         if (off == encoded.len and close_rc == 0) {
-            if (std.c.rename(tmp_path_z.ptr, path_z.ptr) != 0) _ = std.c.unlink(tmp_path_z.ptr);
+            if (std.c.renameat(self.dir_fd, tmp, self.dir_fd, name) != 0) _ = std.c.unlinkat(self.dir_fd, tmp, 0);
         } else {
-            _ = std.c.unlink(tmp_path_z.ptr);
+            _ = std.c.unlinkat(self.dir_fd, tmp, 0);
         }
     }
 };
@@ -685,6 +697,25 @@ test "program binary cache container round-trips and GLSL 410 adapter strips ES 
     defer if (adapted.owned) std.testing.allocator.free(adapted.text);
     try std.testing.expect(std.mem.startsWith(u8, adapted.text, "#version 410 core\n"));
     try std.testing.expect(std.mem.find(u8, adapted.text, "precision mediump") == null);
+}
+
+test "setCacheDir accepts only absolute paths and tolerates its own cacheDir() slice" {
+    defer setCacheDir("");
+    const longest = "/" ++ @as([cache_dir_buf.len - 2]u8, @splat('d'));
+    for ([_][]const u8{ "/var/cache/app", longest }) |good| {
+        setCacheDir(good);
+        try std.testing.expectEqualStrings(good, cacheDir());
+        setCacheDir(cacheDir());
+        try std.testing.expectEqualStrings(good, cacheDir());
+    }
+    setCacheDir("/var/cache/app//");
+    try std.testing.expectEqualStrings("/var/cache/app", cacheDir());
+
+    for ([_][]const u8{ "", "/", "cache", "./cache", "../cache", "~/cache", longest ++ "d", "/var/\x00/cache" }) |bad| {
+        setCacheDir("/var/cache/app");
+        setCacheDir(bad);
+        try std.testing.expectEqualStrings("", cacheDir());
+    }
 }
 
 test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache key is preserved" {

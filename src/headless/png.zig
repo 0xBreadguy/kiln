@@ -2,7 +2,8 @@
 //! (adaptive Sub/Up zero-count row filter, distance-1 run-length + per-chunk dynamic Huffman
 //! RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32, sRGB tagging, shared worker pool).
 const std = @import("std");
-const gl = @import("../gfx/gl.zig").c;
+const gl_mod = @import("../gfx/gl.zig");
+const gl = gl_mod.c;
 const pool = @import("../pool.zig");
 const tmp_name = @import("../tmp_name.zig");
 
@@ -14,7 +15,7 @@ fn readFramebufferRaw(allocator: std.mem.Allocator, fbo: gl.GLuint, width: i32, 
     const byte_count = std.math.mul(usize, px_count, 4) catch return error.InvalidSize;
     const raw = try allocator.alloc(u8, byte_count);
     gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
-    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+    gl_mod.resetPixelPack();
     gl.glReadPixels(0, 0, width, height, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
     return raw;
 }
@@ -39,7 +40,7 @@ pub fn probePixel(fbo: gl.GLuint, width: i32, height: i32, x: i32, y: i32) [4]u8
     if (x < 0 or y < 0 or x >= width or y >= height) return .{ 0, 0, 0, 0 };
     var px = [_]u8{ 0, 0, 0, 0 };
     gl.glBindFramebuffer(gl.GL_READ_FRAMEBUFFER, fbo);
-    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
+    gl_mod.resetPixelPack();
     gl.glReadPixels(x, height - 1 - y, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &px);
     return px;
 }

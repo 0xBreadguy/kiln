@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kiln-banner-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset=".github/assets/kiln-banner-light.svg" />
-  <img alt="Kiln" src=".github/assets/kiln-banner-dark.svg" width="332" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-light.svg" />
+  <img alt="Kiln" src="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-dark.svg" width="332" />
 </picture>
 
 # Kiln
@@ -18,18 +18,18 @@ It's built for apps that want sub-millisecond UI frames, single-digit draw calls
 
 ## Performance
 
-Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build -Doptimize=ReleaseFast bench` (measured below in `ReleaseFast`, 5-run medians on macOS `arm64`, Apple M4 Pro + OpenGL 4.1 Core via CGL):
+In CI, `zig build -Doptimize=ReleaseFast bench` fails on wrong output, lost quality, or extra draw calls. It reports elapsed time but never fails on it, because shared runners vary too much. The times below are `ReleaseFast` 5-run medians on macOS `arm64` (Apple M4 Pro, OpenGL 4.1 Core via CGL):
 
 | Workload | Result | Gate |
 | --- | --- | --- |
-| Dense UI — 400-clip timeline (1,200+ commands) | **112.7 µs/frame** (layout 71.5 µs, render 40.2 µs, **5 draws**) | Pixel + semantic OK |
-| Retained dirty-patch replay (`replayPatched`) | **432.0 µs/frame** (**0.3×** vs rebuild on CGL flush-bound readback, **5 draws**) | Pixel-identical |
-| Batchable `CustomPass` — 400 cards (rect + pass + text) | **62.6 µs/frame** (**3 draws**, 1 pass draw, **3.3 µs** replay) | Pixel-identical |
-| Instanced image lane — 256 images / 16 textures | **32.4 µs/frame** (render 10.9 µs, **3 draws**, **5.3 µs** replay) | Bit-exact |
+| Dense UI — 400-clip timeline (1,200+ commands) | **112.7 µs/frame** (layout 71.5 µs, render 40.2 µs, **5 draws**) | Sampled pixel, semantics, ≤ 5 draws |
+| Retained dirty-patch replay (`replayPatched`) | **432.0 µs/frame** (**0.3×** vs rebuild on CGL flush-bound readback, **5 draws**) | Sampled pixel |
+| Batchable `CustomPass` — 400 cards (rect + pass + text) | **62.6 µs/frame** (**3 draws**, 1 pass draw, **3.3 µs** replay) | Sampled pixel, 3 draws |
+| Instanced image lane — 256 images / 16 textures | **32.4 µs/frame** (render 10.9 µs, **3 draws**, **5.3 µs** replay) | Sampled pixels, ≤ 3 draws |
 | 4K HDR PBO readback (`NV12` / `P010` GPU pack) | **0.61 ms** (`NV12`, −81.3% BW) / **0.76 ms** (`P010`, −62.5% BW) | `GPU_EXACT_65536+BT709` |
 | 4K `RGBA16F → RGBA16LE` CPU conversion (SIMD + pool) | **0.53–0.61 ms** (**217–249 GB/s**) | `EXACT_65536` |
 | 4K PNG encode (pure-Zig SIMD + parallel / 10% damage stream) | **2.36 ms** (3.52 GPix/s) / **0.51 ms** (**16.16 GPix/s**, 806 KiB) | `BIT_EXACT` |
-| `KLA1` font atlas bake (`2048×432`, 3 fonts / 13 faces) | **4.21 ms** EAC-R11 + **0.22 ms** LZ4 (291 KiB) | `rmse=0.503`, `zero_leaks=0` |
+| `KLA1` font atlas bake (`2048×432`, 3 fonts / 13 faces) | **4.21 ms** EAC-R11 + **0.22 ms** LZ4 (291 KiB), `rmse=0.503` | `rmse ≤ 2.65`, `zero_leaks=0` |
 
 **Footprint:** the full `kiln-headless-verify` binary (Clay, instanced GL renderer, headless CGL/EGL + NDJSON driver, PNG/readback stack, plus an embedded 293 KiB 13-face font atlas) strips to **954 KB** (**932 KiB**) in `ReleaseFast` on macOS `arm64`; the zero-import `wasm32-freestanding` `kiln-core` probe builds to **78 KiB** (`simd128`) / **103 KiB** (`mvp`).
 
@@ -49,6 +49,8 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln.headless` | Renderer-agnostic `AgentSession` (with optional batch begin/end hooks and monotonic live-host clock sync), pure-CPU `CpuDriver` (`TestHarness`), surfaceless EGL (Linux) / headless CGL (macOS) offscreen host up to 4K+, exact rational `VirtualClock`, async PBO `ReadbackRing`, pure-Zig parallel PNG encoder, and an NDJSON `snapshot / act / seek / resize / export_frame` driver with privacy masking and policy gates. |
 | `kiln-agent` | Opt-in live per-user `0o700`/`0o600` Unix-domain socket attachment (`LiveSocketServer.pollOnce`, `sendLine`, `discoverSocket`) with verified directory/socket ownership, strict mode enforcement, and peer-UID checks (`SO_PEERCRED`/`getpeereid`), plus an embeddable stdio JSON-RPC 2.0 `McpServer` exposing built-in `kiln_*` tools and consumer-defined `CustomTool`s. |
 | `kiln.host.sdl3` | Thin SDL3 desktop host for Wayland/X11 + GLES 3.2 on Linux and Cocoa + Retina HiDPI + OpenGL 4.1 Core on macOS, with `text_input`, clipboard/paste, cursor hints, file drop, and 4 Hz idle event pacing. |
+
+When migrating a `kiln-core` scanner caller, use the token tag to determine ownership. With `.alloc_if_needed`, `nextAllocMax` returns borrowed `.string` and `.number` tokens when possible. Free only `.allocated_string` and `.allocated_number` payloads. Use `.alloc_always` for owned strings and numbers.
 
 A few highlights worth calling out:
 
@@ -89,6 +91,9 @@ zig build bench
 # Build freestanding kiln-core and kiln-behaviors for wasm32-freestanding (mvp + generic+simd128, zero imports)
 zig build smoke-core
 zig build smoke-behaviors
+
+# Build and run the pure-CPU starter examples (minimal_ui, controls_inspector)
+zig build examples
 
 # Build or run the interactive SDL3 multi-pass HDR viewport demo
 zig build build-demo
@@ -159,8 +164,8 @@ exe.root_module.addImport("kiln-agent", kiln_dep.module("kiln-agent"));
 
 Starter examples and consumer agent guidance:
 
-- [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver` (~105 lines).
-- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping with `scroll_into_view` reveal, privacy redaction, and batched semantic `act` (~250 lines).
+- [examples/minimal_ui.zig](examples/minimal_ui.zig) — minimal button + counter verified on pure CPU with `CpuDriver`.
+- [examples/controls_inspector.zig](examples/controls_inspector.zig) — `kiln-behaviors` (`SliderState`, `TextEdit`, `ScrollState`, `TabFocusOrder`), scroll clipping with `scroll_into_view` reveal, privacy redaction, and batched semantic `act`.
 - [skills/kiln/SKILL.md](skills/kiln/SKILL.md) — concise consumer skill for AI coding agents building with Kiln.
 
 **Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
@@ -179,7 +184,9 @@ From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its st
 
 ## Contributing & security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and guidelines. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/0xBreadguy/kiln/blob/master/CONTRIBUTING.md) for local checks and guidelines. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+Only bake fonts you trust: `kiln-bake-atlas` parses them on your build host with `stb_truetype`, which does not bounds-check font data. [SECURITY.md](SECURITY.md#untrusted-fonts) covers third-party fonts.
 
 ## License
 

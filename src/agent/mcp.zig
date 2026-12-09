@@ -8,6 +8,7 @@ const std = @import("std");
 const kiln = @import("kiln");
 const cursor_mod = kiln.json.cursor;
 const socket_mod = @import("socket.zig");
+const limits = kiln.headless.session;
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = socket_mod.DEFAULT_MAX_LINE_BYTES;
 pub const HARD_MAX_LINE_BYTES: usize = socket_mod.HARD_MAX_LINE_BYTES;
@@ -61,16 +62,18 @@ pub const ServerConfig = struct {
     /// Optional top-level MCP `initialize` `result.instructions` guidance string.
     /// Omitted from the `initialize` response when `null`.
     instructions: ?[]const u8 = null,
-    /// Maximum JSON-RPC request line length (and default `unix_socket` response line limit)
-    /// in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    /// Maximum request line and raw tool result size before JSON-RPC escaping, excluding
+    /// a final LF or CRLF. Unix-socket transports may override their result limit.
     max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
     transport: Transport,
     custom_tools: []const CustomTool = &.{},
 };
 
+const BuiltinOp = enum { snapshot, act, seek, resize, export_frame };
+
 const BuiltinTool = struct {
     name: []const u8,
-    op: []const u8,
+    op: BuiltinOp,
     description: []const u8,
     schema: []const u8,
 };
@@ -81,37 +84,42 @@ const BuiltinTool = struct {
 const ACT_STEP_COMMON_PROPERTIES: []const u8 =
     "\"action\":{\"type\":\"string\",\"description\":\"Action name: click, drag, wheel, key, text, focus, adjust, or a custom consumer semantic action.\"}," ++
     "\"move_to\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Hover at [u,v] inside target visible bounds. Omit action.\"}," ++
-    "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label.\"}," ++
+    "\"target\":{\"type\":\"string\",\"description\":\"Target semantic node id or label. Omit for key actions, which go to current focus.\"}," ++
     "\"key\":{\"type\":\"string\",\"description\":\"Key name or chord (e.g. ctrl+shift+k) for the key action.\"}," ++
     "\"text\":{\"type\":\"string\",\"description\":\"UTF-8 text payload for the text action (also fallback value for custom actions).\"}," ++
     "\"value\":{\"type\":\"string\",\"description\":\"String value payload for adjust, focus, text fallback, or custom actions.\"}," ++
-    "\"delta\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Numeric delta for adjust or custom actions (clamped to [-16384, 16384]).\"}," ++
+    "\"delta\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Numeric delta for adjust or custom actions.\"}," ++
     "\"mods\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"control\",\"shift\",\"alt\",\"option\",\"super\",\"cmd\",\"meta\"]},\"description\":\"Modifier keys applied to pointer, wheel, or key actions.\"}," ++
-    "\"dx\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Horizontal delta for drag or wheel actions (clamped to [-16384, 16384]).\"}," ++
-    "\"dy\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Vertical delta for drag or wheel actions (clamped to [-16384, 16384]).\"}," ++
+    "\"dx\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Horizontal delta for drag or wheel actions.\"}," ++
+    "\"dy\":{\"type\":\"number\",\"minimum\":-16384,\"maximum\":16384,\"description\":\"Vertical delta for drag or wheel actions.\"}," ++
     "\"from\":{\"type\":\"array\",\"items\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1},\"minItems\":2,\"maxItems\":2,\"description\":\"Normalized [u, v] start point within target visible_bounds (default [0.5, 0.5]).\"}," ++
     "\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":16,\"description\":\"Optional string arguments passed to semantic actions (max 16).\"}";
+
+const ACT_STEP_FORMS =
+    "{\"required\":[\"action\"],\"if\":{\"properties\":{\"action\":{\"const\":\"key\"}}}," ++
+    "\"then\":{\"required\":[\"key\"],\"not\":{\"required\":[\"target\"]}}}," ++
+    "{\"required\":[\"move_to\",\"target\"],\"not\":{\"required\":[\"action\"]}}";
 
 const ACT_STEP_ITEM_SCHEMA: []const u8 =
     "{\"type\":\"object\",\"properties\":{" ++
     ACT_STEP_COMMON_PROPERTIES ++
-    ",\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120,\"description\":\"Number of interpolation frames for a drag action (1..120; clamped at runtime).\"}" ++
-    "},\"anyOf\":[{\"required\":[\"action\"]},{\"required\":[\"move_to\",\"target\"]}]}";
+    ",\"steps\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":120,\"description\":\"Number of interpolation frames for a drag action (1..120).\"}" ++
+    "},\"anyOf\":[" ++ ACT_STEP_FORMS ++ "]}";
 
 const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_snapshot",
-        .op = "snapshot",
+        .op = .snapshot,
         .description = "Inspect the current semantic tree, focus state, layout bounds, optional pixel probes, and optional jailed PNG capture (capture_unsupported when the host has no GPU capture backend).",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
-            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes in the snapshot.\"}," ++
+            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes in the snapshot. Privacy-hidden nodes stay omitted.\"}," ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
             "\"probe\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"minItems\":2,\"maxItems\":2},\"description\":\"Physical [x, y] pixel coordinates to sample as RGBA8 (returned in response probes when the backend supports pixel probing).\"}" ++
             "}}",
     },
     .{
         .name = "kiln_act",
-        .op = "act",
+        .op = .act,
         .description = "Perform one semantic or input action (click, drag, wheel, key, text, focus, adjust, or custom) or a batched `steps` array, returning semantic changes. To hover, supply target and move_to [u,v] with no action. The host can reveal clipped controls. A target still outside the visible area fails with target_clipped. Batches stop at the first failure without undoing earlier steps.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             ACT_STEP_COMMON_PROPERTIES ++
@@ -121,23 +129,23 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
             "{\"type\":\"array\",\"minItems\":1,\"maxItems\":64,\"items\":" ++ ACT_STEP_ITEM_SCHEMA ++ ",\"description\":\"Ordered batch of action step objects (1..64); stops on first failure.\"}" ++
             "]}," ++
             "\"include_snapshot\":{\"type\":\"boolean\",\"description\":\"Include an inline semantic snapshot in the response.\"}," ++
-            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include hidden semantic nodes when include_snapshot is true.\"}" ++
-            "}}",
+            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes in the inline snapshot. Privacy-hidden nodes stay omitted.\"}" ++
+            "},\"anyOf\":[" ++ ACT_STEP_FORMS ++ ",{\"required\":[\"steps\"],\"properties\":{\"steps\":{\"type\":\"array\"}}}]}",
     },
     .{
         .name = "kiln_seek",
-        .op = "seek",
+        .op = .seek,
         .description = "Advance virtual time by frames or milliseconds (time_ms takes precedence over frames), and/or settle until animations stop.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
-            "\"frames\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3600,\"description\":\"Number of frames to step (ignored if time_ms is set; clamped to 3600).\"}," ++
+            "\"frames\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":3600,\"description\":\"Number of frames to step (ignored if time_ms is set).\"}," ++
             "\"time_ms\":{\"type\":\"number\",\"minimum\":0,\"description\":\"Target virtual clock time in milliseconds; steps one frame at that timestamp.\"}," ++
             "\"settle\":{\"type\":\"boolean\",\"description\":\"Continue stepping until animations settle (up to max_frames).\"}," ++
-            "\"max_frames\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600,\"description\":\"Maximum frames to run when settle is true (default 180; clamped to 600).\"}" ++
+            "\"max_frames\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":600,\"description\":\"Maximum frames to run when settle is true (default 180).\"}" ++
             "}}",
     },
     .{
         .name = "kiln_resize",
-        .op = "resize",
+        .op = .resize,
         .description = "Resize the Kiln viewport dimensions (each side 1..8192; width*height <= 35,389,440, i.e. 8192x4320) and optional device pixel ratio.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8192,\"description\":\"Framebuffer width in physical pixels (1..8192; width*height <= 35,389,440).\"}," ++
@@ -147,7 +155,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     },
     .{
         .name = "kiln_export_frame",
-        .op = "export_frame",
+        .op = .export_frame,
         .description = "Export a rendered frame as a PNG relative to the trusted capture directory, with optional temporary width/height (each side 1..8192; width*height <= 35,389,440), dpr, and time_ms overrides restored after capture. Returns capture_unsupported when the host has no GPU capture backend.",
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
@@ -163,7 +171,7 @@ const RpcErr = struct { code: i32, msg: []const u8 };
 
 const ParsedRpc = struct {
     id_raw: ?[]const u8 = null,
-    method: []u8,
+    method: []const u8,
     params_raw: ?[]const u8 = null,
 
     fn deinit(self: ParsedRpc, a: std.mem.Allocator) void {
@@ -197,6 +205,12 @@ const McpMethod = enum {
     @"tools/call",
 };
 
+fn matchesVersion(cur: *cursor_mod.Cursor) cursor_mod.Error!bool {
+    var buf: [3]u8 = undefined;
+    const version = try cur.text();
+    return std.mem.eql(u8, version.view(&buf) catch "", "2.0");
+}
+
 fn parseRpcRequest(allocator: std.mem.Allocator, line: []const u8) error{OutOfMemory}!RpcParseOutcome {
     var cur = cursor_mod.Cursor{ .a = allocator, .rest = line };
     cur.space();
@@ -206,7 +220,8 @@ fn parseRpcRequest(allocator: std.mem.Allocator, line: []const u8) error{OutOfMe
         return .{ .err = .{ .code = -32600, .msg = "Invalid Request" } };
     }
 
-    const RpcField = enum { id, method, params };
+    const RpcField = enum { id, jsonrpc, method, params };
+    var version_ok = false;
     var obj = cursor_mod.Object{};
     defer obj.deinit(allocator);
 
@@ -221,6 +236,7 @@ fn parseRpcRequest(allocator: std.mem.Allocator, line: []const u8) error{OutOfMe
             const raw = captureRawValue(&cur) catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
             if (isValidJsonRpcId(raw)) id_raw = raw else invalid_id = true;
         },
+        .jsonrpc => version_ok = matchesVersion(&cur) catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error"),
         .method => {
             method_owned = cur.string() catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
         },
@@ -230,8 +246,8 @@ fn parseRpcRequest(allocator: std.mem.Allocator, line: []const u8) error{OutOfMe
     };
     cur.finish() catch |err| return mapCursorErr(RpcParseOutcome, err, -32700, "Parse error");
 
-    if (invalid_id) return .{ .err = .{ .code = -32600, .msg = "Invalid Request" } };
-    const method = method_owned orelse return .{ .err = .{ .id = id_raw, .code = -32600, .msg = "Missing method" } };
+    if (invalid_id or !version_ok) return .{ .err = .{ .id = id_raw, .code = -32600, .msg = "Invalid Request" } };
+    const method = method_owned orelse &.{};
     if (method.len == 0) return .{ .err = .{ .id = id_raw, .code = -32600, .msg = "Missing method" } };
     method_owned = null;
     return .{ .ok = .{ .id_raw = id_raw, .method = method, .params_raw = params_raw } };
@@ -255,6 +271,7 @@ fn parseToolCallParams(allocator: std.mem.Allocator, raw: []const u8) error{OutO
         .name => name_owned = cur.string() catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Tool name must be string"),
         .arguments => args_raw = captureRawValue(&cur) catch |err| return mapCursorErr(CallParseOutcome, err, -32602, "Invalid arguments"),
     };
+    if (args_raw[0] != '{') return .{ .err = .{ .code = -32602, .msg = "Arguments must be an object" } };
     const name = name_owned orelse return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
     if (name.len == 0) return .{ .err = .{ .code = -32602, .msg = "Missing tool name" } };
     name_owned = null;
@@ -301,6 +318,9 @@ pub const McpServer = struct {
         const method = std.meta.stringToEnum(McpMethod, req.method) orelse {
             return writeJsonRpcError(writer, id_raw, -32601, "Method not found");
         };
+        if (req.params_raw) |params| {
+            if (params[0] != '{') return writeJsonRpcError(writer, id_raw, -32602, "Params must be an object");
+        }
         switch (method) {
             .initialize => try self.writeInitialize(id_raw, writer),
             .ping => try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{}}}}\n", .{id_raw}),
@@ -323,10 +343,17 @@ pub const McpServer = struct {
     }
 
     fn writeToolsList(self: *const McpServer, id_raw: []const u8, writer: *std.Io.Writer) !void {
+        for (self.cfg.custom_tools) |tool| {
+            if (!try isCompleteJsonObject(self.allocator, tool.input_schema)) {
+                const message = try std.fmt.allocPrint(self.allocator, "Invalid inputSchema for custom tool {s}", .{tool.name});
+                defer self.allocator.free(message);
+                return writeJsonRpcError(writer, id_raw, -32603, message);
+            }
+        }
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[", .{id_raw});
         var first = true;
-        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema);
-        for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema);
+        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema, false);
+        for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema, true);
         try writer.writeAll("]}}\n");
     }
 
@@ -339,32 +366,38 @@ pub const McpServer = struct {
         defer call.deinit(self.allocator);
 
         if (findBuiltinTool(call.name)) |bt| {
-            const ndjson_cmd = try buildKilnOpCommand(self.allocator, bt.op, call.args_raw);
+            const ndjson_cmd = buildKilnOpCommand(self.allocator, bt.op, call.args_raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return writeJsonRpcError(writer, id_raw, -32602, "Invalid tool arguments"),
+            };
             defer self.allocator.free(ndjson_cmd);
-            const resp = self.dispatchKilnCommand(ndjson_cmd) catch |err| {
+            if (self.cfg.transport == .in_process) return self.runLocalTool(null, ndjson_cmd, id_raw, writer);
+            const resp = self.dispatchSocketCommand(ndjson_cmd) catch |err| {
                 return writeToolResult(writer, id_raw, @errorName(err), true);
             };
             defer self.allocator.free(resp);
             return self.writeTrimmedToolResult(writer, id_raw, resp);
         }
-        if (self.findCustomTool(call.name)) |ct| return self.runCustomTool(ct, call.args_raw, id_raw, writer);
+        if (self.findCustomTool(call.name)) |ct| return self.runLocalTool(ct, call.args_raw, id_raw, writer);
         return writeJsonRpcError(writer, id_raw, -32602, "Unknown tool");
     }
 
-    fn runCustomTool(self: *McpServer, ct: CustomTool, args_raw: []const u8, id_raw: []const u8, writer: *std.Io.Writer) !void {
-        var out: std.Io.Writer.Allocating = .init(self.allocator);
-        defer out.deinit();
-        ct.handler(ct.ctx, self.allocator, args_raw, &out.writer) catch |err| {
-            const text = switch (err) {
-                error.OutOfMemory, error.WriteFailed => @errorName(err),
-                else => blk: {
-                    const written = std.mem.trimEnd(u8, out.written(), "\r\n");
-                    break :blk if (try isCompleteJsonObject(self.allocator, written)) written else @errorName(err);
-                },
-            };
-            return writeToolResult(writer, id_raw, text, true);
+    fn runLocalTool(self: *McpServer, custom: ?CustomTool, input: []const u8, id_raw: []const u8, writer: *std.Io.Writer) !void {
+        var out: ToolOutput = .{ .allocator = self.allocator, .limit = self.cfg.max_line_bytes };
+        defer self.allocator.free(out.writer.buffer);
+        const result = if (custom) |ct|
+            ct.handler(ct.ctx, self.allocator, input, &out.writer)
+        else blk: {
+            const ip = self.cfg.transport.in_process;
+            break :blk ip.handle(ip.ctx, input, &out.writer);
         };
-        return self.writeTrimmedToolResult(writer, id_raw, out.written());
+        const raw = out.result() catch |err| return writeToolResult(writer, id_raw, @errorName(err), true);
+        result catch |err| {
+            if (custom != null and err != error.OutOfMemory and err != error.WriteFailed and try isCompleteJsonObject(self.allocator, raw))
+                return writeToolResult(writer, id_raw, raw, true);
+            return writeToolResult(writer, id_raw, @errorName(err), true);
+        };
+        return self.writeTrimmedToolResult(writer, id_raw, raw);
     }
 
     fn writeTrimmedToolResult(self: *const McpServer, writer: *std.Io.Writer, id_raw: []const u8, raw: []const u8) !void {
@@ -380,34 +413,25 @@ pub const McpServer = struct {
         return null;
     }
 
-    fn dispatchKilnCommand(self: *McpServer, ndjson_cmd: []const u8) ![]u8 {
-        switch (self.cfg.transport) {
-            .in_process => |ip| {
-                var out: std.Io.Writer.Allocating = .init(self.allocator);
-                errdefer out.deinit();
-                try ip.handle(ip.ctx, ndjson_cmd, &out.writer);
-                return try out.toOwnedSlice();
-            },
-            .unix_socket => |us| {
-                const max_line_bytes = try socket_mod.validateMaxLineBytes(us.max_line_bytes orelse self.cfg.max_line_bytes);
-                return socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
-                    .timeout_ms = us.timeout_ms,
-                    .max_line_bytes = max_line_bytes,
-                }) catch |err| {
-                    const code = switch (err) {
-                        error.SocketNotFound => "socket_not_found",
-                        error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout => "host_unresponsive",
-                        else => return err,
-                    };
-                    return std.json.Stringify.valueAlloc(self.allocator, .{
-                        .ok = false,
-                        .@"error" = code,
-                        .cause = @errorName(err),
-                        .socket_path = us.socket_path,
-                    }, .{});
-                };
-            },
-        }
+    fn dispatchSocketCommand(self: *McpServer, ndjson_cmd: []const u8) ![]u8 {
+        const us = self.cfg.transport.unix_socket;
+        const max_line_bytes = try socket_mod.validateMaxLineBytes(us.max_line_bytes orelse self.cfg.max_line_bytes);
+        return socket_mod.sendLineWithOptions(self.allocator, us.socket_path, ndjson_cmd, .{
+            .timeout_ms = us.timeout_ms,
+            .max_line_bytes = max_line_bytes,
+        }) catch |err| {
+            const code = switch (err) {
+                error.SocketNotFound => "socket_not_found",
+                error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout => "host_unresponsive",
+                else => return err,
+            };
+            return std.json.Stringify.valueAlloc(self.allocator, .{
+                .ok = false,
+                .@"error" = code,
+                .cause = @errorName(err),
+                .socket_path = us.socket_path,
+            }, .{});
+        };
     }
 
     /// Runs the blocking newline-delimited JSON-RPC 2.0 loop over stdin/stdout until EOF.
@@ -463,6 +487,44 @@ pub const McpServer = struct {
     }
 };
 
+/// Grow on demand up to the configured result limit plus room for a CRLF terminator.
+const ToolOutput = struct {
+    writer: std.Io.Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .rebase = grow, .flush = std.Io.Writer.noopFlush } },
+    allocator: std.mem.Allocator,
+    limit: usize,
+    failure: ?error{ OutOfMemory, ResponseTooLong } = null,
+
+    fn grow(w: *std.Io.Writer, _: usize, extra: usize) std.Io.Writer.Error!void {
+        const self: *ToolOutput = @fieldParentPtr("writer", w);
+        const max = self.limit + 2;
+        if (extra > max - w.end) {
+            self.failure = error.ResponseTooLong;
+            return error.WriteFailed;
+        }
+        const capacity = @min(max, @max(w.end + extra, w.buffer.len * 2, 128));
+        w.buffer = self.allocator.realloc(w.buffer, capacity) catch {
+            self.failure = error.OutOfMemory;
+            return error.WriteFailed;
+        };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        try grow(w, w.end, std.Io.Writer.countSplat(data, splat));
+        return w.writeSplat(data, splat);
+    }
+
+    fn result(self: *ToolOutput) ![]const u8 {
+        if (self.failure) |err| return err;
+        var bytes = self.writer.buffered();
+        if (std.mem.endsWith(u8, bytes, "\n")) {
+            bytes.len -= 1;
+            if (std.mem.endsWith(u8, bytes, "\r")) bytes.len -= 1;
+        }
+        if (bytes.len > self.limit) return error.ResponseTooLong;
+        return bytes;
+    }
+};
+
 fn findBuiltinTool(name: []const u8) ?BuiltinTool {
     for (BUILTIN_TOOLS) |bt| {
         if (std.mem.eql(u8, name, bt.name)) return bt;
@@ -470,23 +532,177 @@ fn findBuiltinTool(name: []const u8) ?BuiltinTool {
     return null;
 }
 
-fn writeToolEntry(writer: *std.Io.Writer, first: *bool, name: []const u8, description: []const u8, schema: []const u8) !void {
+fn writeToolEntry(writer: *std.Io.Writer, first: *bool, name: []const u8, description: []const u8, schema: []const u8, compact: bool) !void {
     if (!first.*) try writer.writeByte(',');
     first.* = false;
     try writer.writeAll("{\"name\":");
     try writeJsonStringUtf8Safe(writer, name);
     try writer.writeAll(",\"description\":");
     try writeJsonStringUtf8Safe(writer, description);
-    try writer.print(",\"inputSchema\":{s}}}", .{schema});
+    try writer.writeAll(",\"inputSchema\":");
+    if (compact) try writeCompactJson(writer, schema) else try writer.writeAll(schema);
+    try writer.writeByte('}');
 }
 
-fn buildKilnOpCommand(allocator: std.mem.Allocator, op: []const u8, args_raw: []const u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, args_raw, " \t\r\n");
-    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
-        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-        if (inner.len > 0) return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ op, inner });
+/// Input has already passed the cursor. Preserve string and number spellings exactly.
+fn writeCompactJson(writer: *std.Io.Writer, raw: []const u8) !void {
+    var start: usize = 0;
+    var i: usize = 0;
+    var quoted = false;
+    while (i < raw.len) : (i += 1) switch (raw[i]) {
+        '"' => quoted = !quoted,
+        '\\' => if (quoted) {
+            i += 1;
+        },
+        ' ', '\r', '\n', '\t' => if (!quoted) {
+            try writer.writeAll(raw[start..i]);
+            start = i + 1;
+        },
+        else => {},
+    };
+    try writer.writeAll(raw[start..]);
+}
+
+fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []const u8) ![]u8 {
+    var cur: cursor_mod.Cursor = .{ .a = allocator, .rest = args_raw };
+    try validateBuiltinArgs(&cur, op, false);
+    const inner = std.mem.trim(u8, args_raw[1 .. args_raw.len - 1], " \t\r\n");
+    if (inner.len == 0) return std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{@tagName(op)});
+    const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ @tagName(op), inner });
+    // Raw line breaks in validated JSON can occur only between tokens.
+    std.mem.replaceScalar(u8, cmd, '\n', ' ');
+    std.mem.replaceScalar(u8, cmd, '\r', ' ');
+    return cmd;
+}
+
+const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe };
+const ArgError = cursor_mod.Error || error{InvalidArguments};
+
+fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
+    return switch (field) {
+        .op => false,
+        .include_hidden => op == .snapshot or (op == .act and !nested),
+        .include_snapshot => op == .act and !nested,
+        .probe => op == .snapshot,
+        .png => op == .snapshot or op == .export_frame,
+        .width, .height, .dpr => op == .resize or op == .export_frame,
+        .time_ms => op == .seek or op == .export_frame,
+        .frames, .max_frames, .settle => op == .seek,
+        else => op == .act,
+    };
+}
+
+const Args = struct {
+    seen: std.EnumSet(ArgField) = .empty,
+    width: i32 = 0,
+    height: i32 = 0,
+    batch: bool = false,
+    action: enum { key, text, click, drag, wheel, focus, adjust, custom } = .custom,
+
+    fn check(self: Args, op: BuiltinOp) ArgError!void {
+        if (self.seen.contains(.target) and self.seen.contains(.ref)) return error.InvalidArguments;
+        if (op == .resize or self.seen.contains(.height) or self.seen.contains(.width))
+            _ = limits.validateViewport(self.width, self.height, 1) catch return error.InvalidArguments;
+        if (op == .export_frame and !self.seen.contains(.png)) return error.InvalidArguments;
+        if (op != .act or self.batch) return;
+        const target = self.seen.contains(.target) or self.seen.contains(.ref);
+        if (!self.seen.contains(.action) and !(self.seen.contains(.move_to) and target)) return error.InvalidArguments;
+        switch (self.action) {
+            .key => if (!self.seen.contains(.key) or target) return error.InvalidArguments,
+            .text => if (!self.seen.contains(.text) and !self.seen.contains(.value)) return error.InvalidArguments,
+            .click, .drag, .wheel, .focus, .adjust => if (!target) return error.InvalidArguments,
+            .custom => {},
+        }
     }
-    return try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{op});
+};
+
+fn validateBuiltinArgs(cur: *cursor_mod.Cursor, op: BuiltinOp, nested: bool) ArgError!void {
+    if (!try cur.begin('{')) return error.InvalidArguments;
+    var obj: cursor_mod.Object = .{};
+    defer obj.deinit(cur.a);
+    var args: Args = .{};
+    while (try cur.field(ArgField, &obj)) |field| {
+        if (!allowedField(op, nested, field)) return error.InvalidArguments;
+        args.seen.insert(field);
+        try readArgument(cur, field, nested, &args);
+    }
+    try args.check(op);
+}
+
+fn readArgument(cur: *cursor_mod.Cursor, field: ArgField, nested: bool, args: *Args) ArgError!void {
+    switch (field) {
+        .op => unreachable,
+        .action => {
+            const name = try readString(cur);
+            var buf: [8]u8 = undefined;
+            if (name.len == 0) return error.InvalidArguments;
+            args.action = std.meta.stringToEnum(@TypeOf(args.action), name.view(&buf) catch "") orelse .custom;
+        },
+        .target, .ref, .key, .png => if ((try readString(cur)).len == 0) return error.InvalidArguments,
+        .text, .value => _ = try readString(cur),
+        .include_hidden, .include_snapshot, .settle => _ = (try cur.boolean()) orelse return error.InvalidArguments,
+        .frames => _ = try readNumber(cur, true, 0, limits.MAX_SEEK_FRAMES),
+        .max_frames => _ = try readNumber(cur, true, 0, limits.MAX_SETTLE_FRAMES),
+        .width => args.width = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
+        .height => args.height = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
+        .time_ms => _ = try readNumber(cur, false, 0, std.math.floatMax(f64)),
+        .dpr => _ = try readNumber(cur, false, limits.MIN_VIEWPORT_DPR, limits.MAX_VIEWPORT_DPR),
+        .delta, .dx, .dy => _ = try readNumber(cur, false, -limits.MAX_ACTION_DELTA, limits.MAX_ACTION_DELTA),
+        .steps => if (!nested and cur.rest[0] == '[') {
+            args.batch = true;
+            try validateArray(cur, field, limits.MAX_BATCH_STEPS);
+        } else {
+            _ = try readNumber(cur, true, 1, limits.MAX_DRAG_STEPS);
+        },
+        .args => try validateArray(cur, field, limits.MAX_ACTION_ARGS),
+        .mods => try validateArray(cur, field, std.math.maxInt(usize)),
+        .probe => try validateArray(cur, field, limits.MAX_PROBES_PER_SNAPSHOT),
+        .from, .move_to => try validatePair(cur, false),
+    }
+}
+
+fn validateArray(cur: *cursor_mod.Cursor, field: ArgField, max_count: usize) ArgError!void {
+    if (!try cur.begin('[')) return error.InvalidArguments;
+    var arr: cursor_mod.Array = .{};
+    var count: usize = 0;
+    while (try cur.nextElement(&arr)) {
+        if (count == max_count) return error.InvalidArguments;
+        count += 1;
+        switch (field) {
+            .steps => try validateBuiltinArgs(cur, .act, true),
+            .probe => try validatePair(cur, true),
+            .mods => {
+                const Modifier = enum { ctrl, control, shift, alt, option, super, cmd, meta };
+                var buf: [8]u8 = undefined;
+                const name = try readString(cur);
+                _ = std.meta.stringToEnum(Modifier, name.view(&buf) catch "") orelse return error.InvalidArguments;
+            },
+            .args => _ = try readString(cur),
+            else => unreachable,
+        }
+    }
+    if (field == .steps and count == 0) return error.InvalidArguments;
+}
+
+fn validatePair(cur: *cursor_mod.Cursor, integer: bool) ArgError!void {
+    if (!try cur.begin('[')) return error.InvalidArguments;
+    var arr: cursor_mod.Array = .{};
+    for (0..2) |_| {
+        if (!try cur.nextElement(&arr)) return error.InvalidArguments;
+        _ = try readNumber(cur, integer, 0, if (integer) std.math.maxInt(i32) else 1);
+    }
+    if (try cur.nextElement(&arr)) return error.InvalidArguments;
+}
+
+fn readString(cur: *cursor_mod.Cursor) ArgError!cursor_mod.String {
+    if (cur.rest[0] != '"') return error.InvalidArguments;
+    return cur.text();
+}
+
+fn readNumber(cur: *cursor_mod.Cursor, integer: bool, min: f64, max: f64) ArgError!f64 {
+    const n = (try cur.real()) orelse return error.InvalidArguments;
+    if (n < min or n > max or (integer and @trunc(n) != n)) return error.InvalidArguments;
+    return n;
 }
 
 fn isValidJsonRpcId(raw: []const u8) bool {
@@ -724,6 +940,128 @@ test "McpServer handles initialize, notifications, tools/list, built-in kiln too
     }
     try std.testing.expectEqual(@as(usize, 5), line_idx);
     try std.testing.expect(app.toggled);
+}
+
+test "MCP validates custom schemas before writing a single listing record" {
+    const Noop = struct {
+        fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) !void {}
+        fn custom(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) !void {}
+    };
+    var dummy: u8 = 0;
+    var custom = [_]CustomTool{.{ .name = "custom", .description = "", .handler = Noop.custom }};
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Noop.handle } },
+        .custom_tools = &custom,
+    });
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/list\"}";
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    custom[0].input_schema = "{\r\n  \"type\" : \"object\",\n \"description\": \"a b\\n\\\"c\\\"\"\n}";
+    try mcp.processLine(list, &out.writer);
+    var parsed = try parseTestJsonRpcLine(out.written());
+    defer parsed.deinit();
+    const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
+    const schema = tools[BUILTIN_TOOLS.len].object.get("inputSchema").?.object;
+    try std.testing.expectEqualStrings("a b\n\"c\"", schema.get("description").?.string);
+    for ([_][]const u8{ "{", "[]", "{}\n{}", "{\"q\":\"\xff\"}" }) |raw| {
+        custom[0].input_schema = raw;
+        out.clearRetainingCapacity();
+        try mcp.processLine(list, &out.writer);
+        var bad = try parseTestJsonRpcLine(out.written());
+        defer bad.deinit();
+        try std.testing.expectEqual(@as(i64, 17), bad.value.object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, -32603), bad.value.object.get("error").?.object.get("code").?.integer);
+    }
+}
+
+test "MCP rejects malformed arguments before invoking either transport or custom tool" {
+    const NeverCalled = struct {
+        fn handle(_: *anyopaque, _: []const u8, _: *std.Io.Writer) !void {
+            unreachable;
+        }
+        fn custom(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) !void {
+            unreachable;
+        }
+    };
+    var dummy: u8 = 0;
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = NeverCalled.handle } },
+        .custom_tools = &.{.{ .name = "custom", .description = "", .handler = NeverCalled.custom }},
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_][2][]const u8{
+        .{ "kiln_resize", "{\"width\":640}" },
+        .{ "kiln_resize", "{\"width\":8192,\"height\":8192}" },
+        .{ "kiln_export_frame", "{}" },
+        .{ "kiln_export_frame", "{\"png\":\"a.png\",\"height\":32}" },
+        .{ "kiln_seek", "{\"frames\":3601}" },
+        .{ "kiln_snapshot", "{\"frames\":1}" },
+        .{ "kiln_act", "{\"action\":\"key\",\"key\":\"K\",\"target\":\"search\"}" },
+        .{ "kiln_act", "{\"steps\":[{}]}" },
+        .{ "kiln_act", "{\"steps\":[]}" },
+        .{ "kiln_act", "{\"action\":\"x\",\"args\":[\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\",\"\"]}" },
+        .{ "kiln_act", "{\"action\":\"x\",\"mods\":[\"other\"]}" },
+        .{ "kiln_act", "{\"action\":\"drag\",\"target\":\"btn\",\"from\":[1,2]}" },
+        .{ "custom", "null" },
+        .{ "custom", "[]" },
+        .{ "kiln_seek", "\"one\"" },
+        .{ "kiln_seek", "{\"frames\":1.5}" },
+        .{ "kiln_snapshot", "{\"include_hidden\":\"true\"}" },
+        .{ "kiln_snapshot", "{\"probe\":[[1]]}" },
+        .{ "kiln_act", "{\"steps\":[{\"mods\":[1]}]}" },
+        .{ "kiln_act", "{\"steps\":[false]}" },
+        .{ "kiln_snapshot", "{\"o\\u0070\":\"seek\"}" },
+    }) |case| {
+        const cmd = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ case[0], case[1] });
+        defer std.testing.allocator.free(cmd);
+        out.clearRetainingCapacity();
+        try mcp.processLine(cmd, &out.writer);
+        var parsed = try parseTestJsonRpcLine(out.written());
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, -32602), parsed.value.object.get("error").?.object.get("code").?.integer);
+    }
+}
+
+test "custom and in-process responses share the raw payload limit" {
+    const Handler = struct {
+        size: usize = 128,
+        newline: []const u8 = "",
+        fn builtin(ctx: *anyopaque, _: []const u8, w: *std.Io.Writer) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try w.splatByteAll('x', self.size);
+            try w.writeAll(self.newline);
+        }
+        fn custom(ctx: ?*anyopaque, _: std.mem.Allocator, raw: []const u8, w: *std.Io.Writer) !void {
+            // Even a callback that swallows the write error cannot return a truncated success.
+            builtin(ctx.?, raw, w) catch {};
+        }
+    };
+    var handler: Handler = .{};
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .max_line_bytes = 128,
+        .transport = .{ .in_process = .{ .ctx = &handler, .handle = Handler.builtin } },
+        .custom_tools = &.{.{ .name = "custom", .description = "", .handler = Handler.custom, .ctx = &handler }},
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    inline for (.{ "custom", "kiln_snapshot" }) |name| {
+        const command = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" ++ name ++ "\"}}";
+        for ([_]usize{ 128, 129, 8192 }) |size| {
+            for ([_][]const u8{ "", "\n", "\r\n" }) |newline| {
+                handler.size = size;
+                handler.newline = newline;
+                out.clearRetainingCapacity();
+                try mcp.processLine(command, &out.writer);
+                var parsed = try parseTestJsonRpcLine(out.written());
+                defer parsed.deinit();
+                const res = parsed.value.object.get("result").?.object;
+                try std.testing.expectEqual(size > 128, res.get("isError").?.bool);
+                const payload = res.get("content").?.array.items[0].object.get("text").?.string;
+                if (size > 128) try std.testing.expectEqualStrings("ResponseTooLong", payload) else try std.testing.expectEqual(size, payload.len);
+            }
+        }
+    }
 }
 
 test "McpServer tools/list schemas are valid JSON and match AgentSession wire contract" {
@@ -1246,6 +1584,10 @@ test "McpServer emits strictly valid JSON-RPC for all error codes, id forms, and
         .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":[1,2],\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
         .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
         .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":[\n1\n],\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .null_id },
+        .{ .input = "{\"id\":7,\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .int_id, .int_val = 7 },
+        .{ .input = "{\"id\":7,\"jsonrpc\":2,\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .int_id, .int_val = 7 },
+        .{ .input = "{\"id\":7,\"jsonrpc\":\"1.0\",\"method\":\"ping\"}", .expected_code = -32600, .expected_id = .int_id, .int_val = 7 },
+        .{ .input = "{\"id\":7,\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":1}", .expected_code = -32602, .expected_id = .int_id, .int_val = 7 },
         // -32601 Method not found
         .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":-5,\"method\":\"nope\"}", .expected_code = -32601, .expected_id = .int_id, .int_val = -5 },
         .{ .input = "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"nope\"}", .expected_code = -32601, .expected_id = .null_id },
@@ -1689,7 +2031,7 @@ test "McpServer detects top-level ok:false without false positives and preserves
     backend.response = "{\"ok\":false,\"error\":\"action_refused\",\"snapshot\":{\"label\":\"bad:\xff\"}}";
     out.clearRetainingCapacity();
     try mcp.processLine(
-        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_act\",\"arguments\":{\"action\":\"test\"}}}",
         &out.writer,
     );
     {
@@ -1814,7 +2156,7 @@ test "McpServer configurable max_line_bytes validation, enforcement, and >256 Ki
     defer srv.deinit();
 
     var idle = McpServer.init(alloc, .{ .transport = .{ .unix_socket = .{ .socket_path = srv.path(), .timeout_ms = 10 } } });
-    const idle_response = try idle.dispatchKilnCommand("{\"op\":\"snapshot\"}");
+    const idle_response = try idle.dispatchSocketCommand("{\"op\":\"snapshot\"}");
     defer alloc.free(idle_response);
     const idle_payload = try std.json.parseFromSlice(std.json.Value, alloc, idle_response, .{});
     defer idle_payload.deinit();

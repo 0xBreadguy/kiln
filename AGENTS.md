@@ -15,7 +15,7 @@ Run the checks relevant to your change before finishing (all require Zig `0.17.1
 
 ```bash
 # Formatting check
-zig fmt --check build.zig build.zig.zon src tools examples
+zig fmt --check build.zig build.zig.zon src tools examples test
 
 # Zero-dependency Zig AST static analyzer (TigerStyle / AI guardrails on src/)
 zig build lint -- --stats
@@ -34,6 +34,9 @@ zig build smoke-behaviors
 
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench
+
+# Packaged-tarball consumer check: exported modules, baker, wasm32, and both starters
+test/consumer/check.sh
 
 # Default install (`kiln-bake-atlas` + `kiln-headless-verify`)
 zig build
