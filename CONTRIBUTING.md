@@ -33,7 +33,7 @@ zig build -Doptimize=ReleaseFast test-headless
 zig build smoke-core
 zig build smoke-behaviors
 
-# Packaged-tarball consumer check (required when build.zig, build.zig.zon, or examples change)
+# Packaged-tarball consumer check (required when build.zig, build.zig.zon, packaged docs, or examples change)
 test/consumer/check.sh
 
 # ReleaseFast benchmark & correctness gates (required for hot-path renderer/text/PNG/readback changes)

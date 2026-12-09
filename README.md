@@ -1,7 +1,7 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kiln-banner-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset=".github/assets/kiln-banner-light.svg" />
-  <img alt="Kiln" src=".github/assets/kiln-banner-dark.svg" width="332" />
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-light.svg" />
+  <img alt="Kiln" src="https://raw.githubusercontent.com/0xBreadguy/kiln/master/.github/assets/kiln-banner-dark.svg" width="332" />
 </picture>
 
 # Kiln
@@ -18,7 +18,7 @@ It's built for apps that want sub-millisecond UI frames, single-digit draw calls
 
 ## Performance
 
-Kiln's hot paths are heavily optimized and regression-gated in CI via `zig build -Doptimize=ReleaseFast bench` (measured below in `ReleaseFast`, 5-run medians on macOS `arm64`, Apple M4 Pro + OpenGL 4.1 Core via CGL):
+In CI, `zig build -Doptimize=ReleaseFast bench` fails on wrong output, lost quality, or extra draw calls. It reports elapsed time but never fails on it, because shared runners vary too much. The times below are `ReleaseFast` 5-run medians on macOS `arm64` (Apple M4 Pro, OpenGL 4.1 Core via CGL):
 
 | Workload | Result | Gate |
 | --- | --- | --- |
@@ -182,7 +182,9 @@ From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its st
 
 ## Contributing & security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and guidelines. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/0xBreadguy/kiln/blob/master/CONTRIBUTING.md) for local checks and guidelines. Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
+
+Only bake fonts you trust: `kiln-bake-atlas` parses them on your build host with `stb_truetype`, which does not bounds-check font data. [SECURITY.md](SECURITY.md#untrusted-fonts) covers third-party fonts.
 
 ## License
 

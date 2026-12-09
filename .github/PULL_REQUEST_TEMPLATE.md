@@ -9,6 +9,7 @@
 - [ ] `zig build test` (Debug & ReleaseFast)
 - [ ] `zig build test-headless` (Debug & ReleaseFast)
 - [ ] `zig build smoke-core` & `zig build smoke-behaviors`
+- [ ] `test/consumer/check.sh` (if `build.zig`, `build.zig.zon`, packaged docs, or examples changed)
 - [ ] `zig build bench` (if renderer, text, PNG, or readback hot paths changed)
 
 ## Checklist

@@ -95,12 +95,13 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 
 ## 6. Target Purity Guardrails
 
-- **Wasm (`wasm32-freestanding`):** Import only `kiln-core` and/or `kiln-behaviors`. Verify zero imports with `zig build smoke-core` and `zig build smoke-behaviors`.
-- **Android NDK (API < 29):** Keep layout, text atlas, renderer, and shared runtime paths free of Zig `threadlocal` globals (`std.Io.Threaded`, `std.Thread.getCurrentId()`, Debug mutex owner tracking, `kiln.pool`, `kiln.headless.png`). Build in release mode with TLS-free panic/log handlers and check with `zig build smoke-android`.
+- **Wasm (`wasm32-freestanding`):** Import only `kiln-core` and/or `kiln-behaviors`, with `link_libc = false` on your module. The `smoke-*` steps belong to Kiln's own `build.zig` and are not available in your project.
+- **Android NDK (API < 29):** Keep layout, text atlas, renderer, and shared runtime paths free of Zig `threadlocal` globals (`std.Io.Threaded`, `std.Thread.getCurrentId()`, Debug mutex owner tracking, `kiln.pool`, `kiln.headless.png`). Build in release mode with TLS-free panic/log handlers and check your own `-shared` library for native TLS.
 
 ## 7. Common Mistakes to Avoid
 
 - **Passing stack-allocated strings to `clay.text(...)` or `sem.annotate(...)`:** Clay renders *after* your layout function returns; stack buffers become dangling pointers. Always use string literals or `l.fmt(...)` / `l.dupeStr(...)`.
+- **Keeping borrowed callback slices:** `SemanticAction` and `ResolvedNode` strings are valid only until the callback returns. Store your own static id, enum, or copy instead.
 - **Using a bare `union` in `CustomElement`:** Keep `CustomElement.payload` a tagged union (`union(CustomKind)`).
 - **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `drag` / `focus` / `text` with `action_not_supported` unless the node's `ActionFlags` advertises that capability (`wheel` does not require a flag).
 - **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.

@@ -13,10 +13,10 @@ kiln/
 ├── LICENSE
 ├── README.md
 ├── ARCHITECTURE.md
-├── AGENTS.md                        # Repository rules for AI coding agents (CLAUDE.md / GEMINI.md point here)
-├── CONTRIBUTING.md
-├── SECURITY.md
-├── .github/                         # CI workflow (`workflows/ci.yml`), PR template, brand assets (README banner, square mark, small-size icon, social preview)
+├── SECURITY.md                      # Vulnerability reporting and security boundaries
+├── AGENTS.md                        # Repository rules for AI coding agents (CLAUDE.md / GEMINI.md point here; not packaged)
+├── CONTRIBUTING.md                  # Local checks and guidelines (not packaged)
+├── .github/                         # Not packaged: CI workflow (`workflows/ci.yml`), PR template, brand assets (README banner, square mark, small-size icon, social preview)
 ├── deps/
 │   ├── clay.h                       # Patched Clay v0.14
 │   ├── clay_impl.c                  # C11 implementation, ABI-safe MeasureText trampoline, context detach
@@ -83,7 +83,7 @@ kiln/
 │       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
-│   ├── bench.zig                    # ReleaseFast benchmark & correctness gate suite (`zig build bench`)
+│   ├── bench.zig                    # ReleaseFast benchmarks; gates correctness, quality, and draw counts, not elapsed time (`zig build bench`)
 │   ├── lint.zig                     # Zero-dependency Zig AST static analyzer (`zig build lint`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
 │   ├── behaviors_wasm_smoke.zig     # Zero-import wasm32-freestanding smoke probe (`zig build smoke-behaviors`)
@@ -308,7 +308,7 @@ pub const GpuViewport = struct {
 
 ## 5. `KLA1` Font Pipeline (`kiln.text`, `tools/bake_atlas.zig`)
 
-Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake_atlas.zig`). Target runtimes never link `stb_truetype` or ship `.ttf` files. Before calling `stbtt_InitFont`, the baker validates SFNT headers, table directory bounds, `cmap` formats `0/4/6/12/13`, `hmtx`, `loca`/`glyf` bounds, and `kern`.
+Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake_atlas.zig`). Target runtimes never link `stb_truetype` or ship `.ttf` files. Before calling `stbtt_InitFont`, the baker validates SFNT headers, table directory bounds, `cmap` formats `0/4/6/12/13`, `hmtx`, `loca`/`glyf` bounds, and `kern`. Glyph outlines, CFF, and GPOS data reach `stb_truetype` unchecked, so bake only trusted fonts (see [SECURITY.md](SECURITY.md#untrusted-fonts)).
 
 ### Build-Time Options (`build.zig`)
 

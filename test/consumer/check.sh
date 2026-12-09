@@ -16,3 +16,15 @@ cp "$here"/*.zig "$here/build.zig.zon" "$work/consumer"
 cd "$work/consumer"
 zig fetch --save=kiln "$work/kiln.tar.gz"
 zig build check --summary all
+
+# Every relative link in a packaged doc must resolve inside the package.
+cd zig-pkg/kiln-*/
+broken=0
+while IFS=: read -r doc link; do
+    target="${link#*[\"(]}"
+    if [[ ! -e "$(dirname "$doc")/${target%?}" ]]; then
+        echo "error: $doc links to ${target%?}, which is not packaged" >&2
+        broken=1
+    fi
+done < <(grep -rHoE --include='*.md' '(\]\(|(src|srcset|href)=")[^)"#: ]+[)"#]' .)
+exit "$broken"
