@@ -1,6 +1,7 @@
 //! Framebuffer RGBA readback, pixel probing, and ultra-fast pure-Zig parallel PNG encoding
-//! (adaptive Sub/Up zero-count row filter, distance-1 run-length + per-chunk dynamic Huffman
-//! RFC 1950/1951 deflate, SIMD Adler-32 + combine, slicing-by-8 CRC-32, sRGB tagging, shared worker pool).
+//! (sampled Up/Sub row filter, sparse edge-triggered LZ77 with a 32 KiB window, per-band
+//! dynamic/fixed/stored Huffman RFC 1950/1951 deflate with code-length RLE, single-IDAT GF(2)
+//! CRC-32 coalescing, SIMD Adler-32 + combine, slicing-by-8 CRC-32, sRGB tagging, shared worker pool).
 const std = @import("std");
 const gl_mod = @import("../gfx/gl.zig");
 const gl = gl_mod.c;
@@ -132,114 +133,151 @@ fn crc32Slice8(init: u32, data: []const u8) u32 {
 }
 
 // -----------------------------------------------------------------------------
-// Fast Pixel-Aware RLE + Dynamic-Huffman Deflate Encoder
+// Deflate primitives: bit writer, RFC 1951 tables, length-limited Huffman
 // -----------------------------------------------------------------------------
 const BitWriter = struct {
     buf: [*]u8,
     pos: usize = 0,
     bits: u64 = 0,
-    nbits: u6 = 0,
+    n: u32 = 0,
 
-    inline fn put(self: *BitWriter, value: u64, len: u6) void {
-        self.bits |= value << self.nbits;
-        const total: u32 = @as(u32, self.nbits) + len;
-        if (total >= 32) {
-            std.mem.writeInt(u32, self.buf[self.pos..][0..4], @truncate(self.bits), .little);
-            self.pos += 4;
-            self.bits >>= 32;
-            self.nbits = @intCast(total - 32);
-        } else {
-            self.nbits = @intCast(total);
-        }
+    /// Appends `len <= 56` LSB-first bits (`value` must not exceed `len` bits). Needs 8 bytes of slack.
+    inline fn put(self: *BitWriter, value: u64, len: u32) void {
+        self.bits |= value << @intCast(self.n);
+        self.n += len;
+        std.mem.writeInt(u64, self.buf[self.pos..][0..8], self.bits, .little);
+        const adv = self.n >> 3;
+        self.pos += adv;
+        self.bits >>= @intCast(adv * 8);
+        self.n &= 7;
     }
 
     fn alignByte(self: *BitWriter) void {
-        while (self.nbits > 0) {
+        if (self.n > 0) {
             self.buf[self.pos] = @truncate(self.bits);
             self.pos += 1;
-            self.bits >>= 8;
-            self.nbits -|= 8;
         }
+        self.bits = 0;
+        self.n = 0;
     }
 };
 
 const LEN_BASE = [29]u16{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
-const LEN_EXTRA = [29]u4{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+const LEN_EXTRA = [29]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
 const LEN_SYM: [259]u8 = blk: {
     @setEvalBranchQuota(10_000);
-    var t: [259]u8 = undefined;
+    var t: [259]u8 = @splat(0);
     for (3..259) |l| {
         var s: usize = 28;
         while (LEN_BASE[s] > l) s -= 1;
         t[l] = @intCast(s);
     }
-    t[0] = 0;
-    t[1] = 0;
-    t[2] = 0;
+    break :blk t;
+};
+const DIST_BASE = [30]u16{ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+const DIST_EXTRA = [30]u8{ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+const DIST_SYM: [512]u8 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [512]u8 = undefined;
+    for (0..512) |k| {
+        const x: usize = if (k < 256) k else (k - 256) << 7;
+        var s: usize = 0;
+        while (s < 29 and DIST_BASE[s + 1] - 1 <= x) s += 1;
+        t[k] = @intCast(s);
+    }
     break :blk t;
 };
 
-inline fn bitrev(code: u16, len: u5) u16 {
-    return @bitReverse(code) >> @intCast(16 - @as(u5, len));
+/// Distance symbol for `d1 = distance - 1` (zlib `d_code`).
+inline fn distSym(d1: u32) u32 {
+    return if (d1 < 256) DIST_SYM[d1] else DIST_SYM[256 + (d1 >> 7)];
 }
 
-noinline fn buildLengths(counts_in: []const u32, lens: []u8, max_len: u8) void {
-    const n = counts_in.len;
-    var counts: [288]u32 = undefined;
-    @memcpy(counts[0..n], counts_in);
-    while (true) {
-        var order: [288]u16 = undefined;
-        var m: usize = 0;
-        for (0..n) |i| {
-            if (counts[i] != 0) {
-                order[m] = @intCast(i);
-                m += 1;
+const CL_ORDER = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+const CL_EXTRA = [19]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7 };
+const MAX_SYMS: usize = 288;
+const WIN: usize = 32768;
+
+inline fn bitrev(code: u16, len: u8) u16 {
+    return @bitReverse(code) >> @intCast(16 - @as(u5, @intCast(len)));
+}
+
+fn huffDepthCounts(keys: []const u64, bl_count: *[33]u32) void {
+    const m = keys.len;
+    var weight: [2 * MAX_SYMS]u64 = undefined;
+    var parent: [2 * MAX_SYMS]u16 = undefined;
+    for (keys, 0..) |k, i| weight[i] = k >> 16;
+    var leaf: usize = 0;
+    var inode: usize = m;
+    var next: usize = m;
+    while (next < 2 * m - 1) : (next += 1) {
+        var w: u64 = 0;
+        inline for (0..2) |_| {
+            const take_leaf = leaf < m and (inode >= next or weight[leaf] <= weight[inode]);
+            const idx = if (take_leaf) &leaf else &inode;
+            w += weight[idx.*];
+            parent[idx.*] = @intCast(next);
+            idx.* += 1;
+        }
+        weight[next] = w;
+    }
+    var depth: [2 * MAX_SYMS]u16 = undefined;
+    depth[2 * m - 2] = 0;
+    var k: usize = 2 * m - 2;
+    while (k > 0) {
+        k -= 1;
+        depth[k] = depth[parent[k]] + 1;
+        if (k < m) bl_count[@min(depth[k], 32)] += 1;
+    }
+}
+
+/// miniz-style Kraft repair after clamping over-long codes to `max_len`.
+fn limitCounts(bl_count: *[33]u32, max_len: usize) void {
+    for (max_len + 1..33) |i| {
+        bl_count[max_len] += bl_count[i];
+        bl_count[i] = 0;
+    }
+    var total: u64 = 0;
+    for (1..max_len + 1) |i| total += @as(u64, bl_count[i]) << @intCast(max_len - i);
+    const target = @as(u64, 1) << @intCast(max_len);
+    while (total > target) : (total -= 1) {
+        bl_count[max_len] -= 1;
+        var i = max_len - 1;
+        while (i > 0) : (i -= 1) {
+            if (bl_count[i] != 0) {
+                bl_count[i] -= 1;
+                bl_count[i + 1] += 2;
+                break;
             }
         }
-        @memset(lens[0..n], 0);
-        if (m == 0) return;
-        if (m == 1) {
-            lens[order[0]] = 1;
-            return;
-        }
-        const Ctx = struct {
-            c: []const u32,
-            fn less(ctx: @This(), a: u16, b: u16) bool {
-                return if (ctx.c[a] != ctx.c[b]) ctx.c[a] < ctx.c[b] else a < b;
-            }
-        };
-        std.sort.heap(u16, order[0..m], Ctx{ .c = &counts }, Ctx.less);
-        var weight: [576]u64 = undefined;
-        var parent: [576]u16 = undefined;
-        for (0..m) |i| weight[i] = counts[order[i]];
-        var leaf: usize = 0;
-        var inode: usize = m;
-        var next: usize = m;
-        while (next < 2 * m - 1) : (next += 1) {
-            var w: u64 = 0;
-            inline for (0..2) |_| {
-                const idx = if (leaf < m and (inode >= next or weight[leaf] <= weight[inode])) &leaf else &inode;
-                w += weight[idx.*];
-                parent[idx.*] = @intCast(next);
-                idx.* += 1;
-            }
-            weight[next] = w;
-        }
-        var depth: [576]u8 = undefined;
-        depth[2 * m - 2] = 0;
-        var k: usize = 2 * m - 2;
-        var maxd: u8 = 0;
-        while (k > 0) {
-            k -= 1;
-            depth[k] = depth[parent[k]] + 1;
-            if (k < m) {
-                lens[order[k]] = depth[k];
-                maxd = @max(maxd, depth[k]);
-            }
-        }
-        if (maxd <= max_len) return;
-        for (0..n) |i| {
-            if (counts[i] != 0) counts[i] = (counts[i] + 1) / 2;
+    }
+}
+
+/// Builds complete length-limited Huffman code lengths (single-symbol alphabets get a 1-bit sibling).
+fn buildLengths(freqs: []const u32, lens: []u8, max_len: usize) void {
+    var keys: [MAX_SYMS]u64 = undefined;
+    var m: usize = 0;
+    for (freqs, 0..) |f, i| {
+        keys[m] = (@as(u64, f) << 16) | i;
+        m += @intFromBool(f != 0);
+    }
+    @memset(lens, 0);
+    if (m <= 1) {
+        const s: usize = if (m == 1) @intCast(keys[0] & 0xFFFF) else 0;
+        lens[s] = 1;
+        lens[if (s == 0) 1 else 0] = 1;
+        return;
+    }
+    std.mem.sortUnstable(u64, keys[0..m], {}, std.sort.asc(u64));
+    var bl_count: [33]u32 = @splat(0);
+    huffDepthCounts(keys[0..m], &bl_count);
+    limitCounts(&bl_count, max_len);
+    var idx: usize = 0;
+    var l: usize = max_len;
+    while (l >= 1) : (l -= 1) {
+        for (0..bl_count[l]) |_| {
+            lens[@intCast(keys[idx] & 0xFFFF)] = @intCast(l);
+            idx += 1;
         }
     }
 }
@@ -255,67 +293,394 @@ fn canonical(lens: []const u8, codes: []u16) void {
         next_code[b] = code;
     }
     for (lens, 0..) |l, i| {
-        if (l != 0) {
-            codes[i] = bitrev(next_code[l], @intCast(l));
-            next_code[l] += 1;
+        codes[i] = if (l != 0) bitrev(next_code[l], l) else 0;
+        next_code[l] +%= @intFromBool(l != 0);
+    }
+}
+
+fn rleLengths(lens: []const u8, out: []u16) usize {
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < lens.len) {
+        const l = lens[i];
+        var run: usize = 1;
+        while (i + run < lens.len and lens[i + run] == l) run += 1;
+        i += run;
+        if (l == 0) {
+            while (run >= 11) : (k += 1) {
+                const r: usize = @min(run, 138);
+                out[k] = @intCast(18 | ((r - 11) << 5));
+                run -= r;
+            }
+            if (run >= 3) {
+                out[k] = @intCast(17 | ((run - 3) << 5));
+                k += 1;
+                run = 0;
+            }
         } else {
-            codes[i] = 0;
+            out[k] = l;
+            k += 1;
+            run -= 1;
+            while (run >= 3) : (k += 1) {
+                const r: usize = @min(run, 6);
+                out[k] = @intCast(16 | ((r - 3) << 5));
+                run -= r;
+            }
+        }
+        for (0..run) |_| {
+            out[k] = l;
+            k += 1;
         }
     }
+    return k;
 }
 
+const Freqs = struct {
+    lit: [286]u32 = @splat(0),
+    dist: [30]u32 = @splat(0),
+};
+
+const Plan = struct {
+    llens: [286]u8 = undefined,
+    dlens: [30]u8 = undefined,
+    lcodes: [286]u16 = undefined,
+    dcodes: [30]u16 = undefined,
+    cl_lens: [19]u8 = undefined,
+    cl_codes: [19]u16 = undefined,
+    rle: [316]u16 = undefined,
+    nrle: usize = 0,
+    hlit: usize = 0,
+    hdist: usize = 0,
+    hclen: usize = 0,
+};
+
+fn dataBits(f: *const Freqs, llens: []const u8, dlens: []const u8) u64 {
+    var bits: u64 = 0;
+    for (0..286) |s| bits += @as(u64, f.lit[s]) * llens[s];
+    for (0..29) |s| bits += @as(u64, f.lit[257 + s]) * LEN_EXTRA[s];
+    for (0..30) |s| bits += @as(u64, f.dist[s]) * (@as(u64, dlens[s]) + DIST_EXTRA[s]);
+    return bits;
+}
+
+/// Plans a dynamic-Huffman block and returns its exact size in bits (including the 3-bit block header).
+fn planDynamic(p: *Plan, f: *const Freqs) u64 {
+    buildLengths(&f.lit, &p.llens, 15);
+    buildLengths(&f.dist, &p.dlens, 15);
+    canonical(&p.llens, &p.lcodes);
+    canonical(&p.dlens, &p.dcodes);
+    var hlit: usize = 286;
+    while (hlit > 257 and p.llens[hlit - 1] == 0) hlit -= 1;
+    var hdist: usize = 30;
+    while (hdist > 1 and p.dlens[hdist - 1] == 0) hdist -= 1;
+    var all: [316]u8 = undefined;
+    @memcpy(all[0..hlit], p.llens[0..hlit]);
+    @memcpy(all[hlit..][0..hdist], p.dlens[0..hdist]);
+    p.nrle = rleLengths(all[0 .. hlit + hdist], &p.rle);
+    var clf: [19]u32 = @splat(0);
+    for (p.rle[0..p.nrle]) |r| clf[r & 31] += 1;
+    buildLengths(&clf, &p.cl_lens, 7);
+    canonical(&p.cl_lens, &p.cl_codes);
+    var hclen: usize = 19;
+    while (hclen > 4 and p.cl_lens[CL_ORDER[hclen - 1]] == 0) hclen -= 1;
+    p.hlit = hlit;
+    p.hdist = hdist;
+    p.hclen = hclen;
+    var bits: u64 = 3 + 14 + 3 * @as(u64, hclen);
+    for (0..19) |s| bits += @as(u64, clf[s]) * (@as(u64, p.cl_lens[s]) + CL_EXTRA[s]);
+    return bits + dataBits(f, &p.llens, &p.dlens);
+}
+
+const FIXED_LLENS: [288]u8 = blk: {
+    var t: [288]u8 = undefined;
+    for (0..288) |i| t[i] = if (i < 144) 8 else if (i < 256) 9 else if (i < 280) 7 else 8;
+    break :blk t;
+};
+const FIXED_DLENS: [30]u8 = @splat(5);
+
+fn storedBits(n: usize) u64 {
+    const pieces = n / 65535 + 1;
+    return @as(u64, n) * 8 + @as(u64, pieces) * 42;
+}
+
+/// Packed per-block emission tables: literal codes, combined length code+extra per match length, distance codes.
+const SymTable = struct {
+    lit: [257]u32 = undefined,
+    litn: [257]u8 = undefined,
+    mcode: [259]u32 = undefined,
+    mlen: [259]u8 = undefined,
+    dcode: [30]u32 = undefined,
+    dlen: [30]u8 = undefined,
+
+    fn init(t: *SymTable, llens: []const u8, lcodes: []const u16, dlens: []const u8, dcodes: []const u16) void {
+        for (0..257) |s| {
+            t.lit[s] = lcodes[s];
+            t.litn[s] = llens[s];
+        }
+        for (3..259) |l| {
+            const sy = LEN_SYM[l];
+            const extra: u32 = @intCast(l - LEN_BASE[sy]);
+            const ls = 257 + @as(usize, sy);
+            t.mcode[l] = @as(u32, lcodes[ls]) | (extra << @intCast(llens[ls]));
+            t.mlen[l] = llens[ls] + LEN_EXTRA[sy];
+        }
+        for (0..30) |s| {
+            t.dcode[s] = dcodes[s];
+            t.dlen[s] = dlens[s];
+        }
+    }
+};
+
+/// Token layout: literal = byte value (< 256); match = bit31 | dsym << 24 | (dist - 1) << 9 | len.
+inline fn writeTokens(bw: *BitWriter, toks: []const u32, t: *const SymTable) void {
+    for (toks) |tk| {
+        if (tk < 0x8000_0000) {
+            bw.put(t.lit[tk], t.litn[tk]);
+            continue;
+        }
+        const l = tk & 0x1FF;
+        const d1 = (tk >> 9) & 0x7FFF;
+        const ds = (tk >> 24) & 31;
+        const dl = t.dlen[ds];
+        const dv: u64 = t.dcode[ds] | (@as(u64, d1 + 1 - DIST_BASE[ds]) << @intCast(dl));
+        bw.put(t.mcode[l] | (dv << @intCast(t.mlen[l])), @as(u32, t.mlen[l]) + dl + DIST_EXTRA[ds]);
+    }
+    bw.put(t.lit[256], t.litn[256]);
+}
+
+fn writeStored(bw: *BitWriter, data: []const u8, final: bool) void {
+    var off: usize = 0;
+    while (true) {
+        const len = @min(data.len - off, 65535);
+        const last = off + len == data.len;
+        bw.put(@intFromBool(final and last), 1);
+        bw.put(0, 2);
+        bw.alignByte();
+        bw.put(@as(u64, len) | (@as(u64, ~len & 0xFFFF) << 16), 32);
+        @memcpy(bw.buf[bw.pos..][0..len], data[off..][0..len]);
+        bw.pos += len;
+        off += len;
+        if (last) break;
+    }
+}
+
+fn writeDynHeader(bw: *BitWriter, p: *const Plan, final: bool) void {
+    bw.put(@as(u64, @intFromBool(final)) | 4, 3);
+    bw.put(p.hlit - 257, 5);
+    bw.put(p.hdist - 1, 5);
+    bw.put(p.hclen - 4, 4);
+    for (CL_ORDER[0..p.hclen]) |s| bw.put(p.cl_lens[s], 3);
+    for (p.rle[0..p.nrle]) |r| {
+        const s = r & 31;
+        bw.put(p.cl_codes[s], p.cl_lens[s]);
+        if (s >= 16) bw.put(r >> 5, CL_EXTRA[s]);
+    }
+}
+
+/// Emits one deflate block choosing the cheapest of dynamic / fixed / stored. Returns true if
+/// the stream is left byte-aligned (stored block).
+fn writeBlock(bw: *BitWriter, toks: []const u32, f: *Freqs, raw: []const u8, final: bool) bool {
+    f.lit[256] = 1;
+    var p: Plan = .{};
+    const dyn = planDynamic(&p, f);
+    const fix = 3 + dataBits(f, FIXED_LLENS[0..286], &FIXED_DLENS);
+    if (storedBits(raw.len) < @min(dyn, fix)) {
+        writeStored(bw, raw, final);
+        return true;
+    }
+    var t: SymTable = undefined;
+    if (fix <= dyn) {
+        var fcodes: [288]u16 = undefined;
+        var dcodes: [30]u16 = undefined;
+        canonical(&FIXED_LLENS, &fcodes);
+        canonical(&FIXED_DLENS, &dcodes);
+        t.init(&FIXED_LLENS, &fcodes, &FIXED_DLENS, &dcodes);
+        bw.put(@as(u64, @intFromBool(final)) | 2, 3);
+    } else {
+        t.init(&p.llens, &p.lcodes, &p.dlens, &p.dcodes);
+        writeDynHeader(bw, &p, final);
+    }
+    writeTokens(bw, toks, &t);
+    return false;
+}
+
+// -----------------------------------------------------------------------------
+// PNG row filters (SIMD Sub / Up) and fast sampled row filter selection
+// -----------------------------------------------------------------------------
 const V32 = @Vector(32, u8);
 
-inline fn countZeros(buf: []const u8) usize {
-    var total: usize = 0;
-    var i: usize = 0;
-    while (i + 32 <= buf.len) : (i += 32) {
-        const v: V32 = buf[i..][0..32].*;
-        total += @popCount(@as(u32, @bitCast(v == @as(V32, @splat(0)))));
+fn filterSub(dst: []u8, cur: []const u8) void {
+    const n = cur.len;
+    const first = @min(4, n);
+    @memcpy(dst[0..first], cur[0..first]);
+    var i: usize = 4;
+    while (i + 32 <= n) : (i += 32) {
+        const c: V32 = cur[i..][0..32].*;
+        const l: V32 = cur[i - 4 ..][0..32].*;
+        dst[i..][0..32].* = c -% l;
     }
-    while (i < buf.len) : (i += 1) total += @intFromBool(buf[i] == 0);
-    return total;
+    while (i < n) : (i += 1) dst[i] = cur[i] -% cur[i - 4];
 }
 
-fn filterUpRow(out: []u8, cur: []const u8, prev: []const u8) void {
+fn filterUp(dst: []u8, cur: []const u8, prev: []const u8) void {
     var i: usize = 0;
     while (i + 32 <= cur.len) : (i += 32) {
         const c: V32 = cur[i..][0..32].*;
         const p: V32 = prev[i..][0..32].*;
-        out[i..][0..32].* = c -% p;
+        dst[i..][0..32].* = c -% p;
     }
-    while (i < cur.len) : (i += 1) out[i] = cur[i] -% prev[i];
+    while (i < cur.len) : (i += 1) dst[i] = cur[i] -% prev[i];
 }
 
-fn filterSubOnly(out: []u8, src_row: []const u8) void {
-    const row_bytes = src_row.len;
-    const first_n = @min(4, row_bytes);
-    @memcpy(out[0..first_n], src_row[0..first_n]);
-    if (row_bytes <= 4) return;
+fn verticalOrSub(cur: []const u8, prev: []const u8) u8 {
+    // Prefer Up for persistent content. On a vertical discontinuity,
+    // a horizontal predictor avoids a dense row of changed pixels.
     var i: usize = 4;
-    while (i + 32 <= row_bytes) : (i += 32) {
-        const cur: V32 = src_row[i..][0..32].*;
-        const left: V32 = src_row[i - 4 ..][0..32].*;
-        out[i..][0..32].* = cur -% left;
+    var changes: usize = 0;
+    while (i + 4 <= cur.len) : (i += 64) {
+        const pixel = std.mem.readInt(u32, cur[i..][0..4], .little);
+        const above = std.mem.readInt(u32, prev[i..][0..4], .little);
+        changes += @intFromBool(pixel != above);
     }
-    while (i < row_bytes) : (i += 1) out[i] = src_row[i] -% src_row[i - 4];
+    return if (changes * 128 > cur.len) 1 else 2;
 }
 
-inline fn runLen(buf: []const u8, start: usize, end: usize) usize {
-    const b = buf[start - 1];
-    var i = start;
-    const sp: V32 = @splat(b);
-    while (i + 32 <= end) {
-        const v: V32 = buf[i..][0..32].*;
-        const neq: u32 = @bitCast(v != sp);
-        if (neq != 0) return i + @ctz(neq) - start;
-        i += 32;
+// -----------------------------------------------------------------------------
+// Sparse edge-triggered LZ77 match finder (byte runs, RGBA pixel runs, 4-change mask)
+// -----------------------------------------------------------------------------
+const HASH_BITS = 15;
+
+const Match = struct { len: u32 = 0, dist: u32 = 0 };
+
+inline fn matchLen(v: [*]const u8, a: usize, b: usize, maxl: usize) u32 {
+    var l: usize = 0;
+    while (l < maxl) : (l += 8) {
+        const x = std.mem.readInt(u64, v[a + l ..][0..8], .little) ^ std.mem.readInt(u64, v[b + l ..][0..8], .little);
+        if (x != 0) return @intCast(@min(l + @ctz(x) / 8, maxl));
     }
-    while (i < end and buf[i] == b) i += 1;
-    return i - start;
+    return @intCast(maxl);
 }
+
+const Lz = struct {
+    v: [*]const u8,
+    end: usize,
+    head: []u32,
+    base: u32,
+    toks: []u32,
+    nt: usize = 0,
+    f: *Freqs,
+
+    inline fn lit(s: *Lz, p: usize) void {
+        const b = s.v[p];
+        s.toks[s.nt] = b;
+        s.nt += 1;
+        s.f.lit[b] += 1;
+    }
+
+    inline fn matchToken(s: *Lz, m: Match) void {
+        const d1 = m.dist - 1;
+        const ds = distSym(d1);
+        s.toks[s.nt] = 0x8000_0000 | (ds << 24) | (d1 << 9) | m.len;
+        s.nt += 1;
+        s.f.lit[257 + @as(usize, LEN_SYM[m.len])] += 1;
+        s.f.dist[ds] += 1;
+    }
+
+    inline fn changeMask(s: *const Lz, p: usize) u64 {
+        const vec: @Vector(64, u8) = s.v[p..][0..64].*;
+        return @bitCast(vec != @as(@Vector(64, u8), @splat(0)));
+    }
+
+    inline fn sparseKey(mask: u64) u64 {
+        var rest = mask;
+        inline for (0..4) |_| rest &= rest -% 1;
+        return mask ^ rest;
+    }
+
+    inline fn remember(s: *Lz, p: usize, key: u64) [4]u32 {
+        const h = ((key ^ (key >> 29)) *% 0x9e3779b97f4a7c15) >> (64 - HASH_BITS + 2);
+        const bucket = s.head[4 * h ..][0..4];
+        const old = bucket.*;
+        bucket.* = .{ s.base + @as(u32, @intCast(p)), old[0], old[1], old[2] };
+        return old;
+    }
+
+    // Key sparse residuals by the offsets of up to four changes.
+    // Skip dense/noisy 64-byte windows where >40 bytes are non-zero (avoids bucket collapse).
+    inline fn sparse(s: *Lz, p: usize, limit: usize, l: *u32, d: *u32) void {
+        const mask = s.changeMask(p);
+        if (@popCount(mask) > 40) return;
+        const key = sparseKey(mask);
+        const positions = s.remember(p, key);
+        if (@popCount(key) < 3) return;
+        const me = s.base + @as(u32, @intCast(p));
+        const need: u32 = if (@popCount(key) < 4) 64 else 64 - @clz(key);
+        const threshold = @max(l.* + 22, need);
+        var best: u32 = 0;
+        for (positions) |pos| {
+            const dist = me -% pos;
+            if (dist > WIN) break;
+            const len = matchLen(s.v, p, p - dist, limit);
+            if (len < threshold) continue;
+            const score = len + 2 * @as(u32, @clz(dist));
+            if (score > best) {
+                best = score;
+                l.* = len;
+                d.* = dist;
+            }
+        }
+    }
+
+    // Index changes inside a match too. Limit work for dense input.
+    inline fn rememberChanges(s: *Lz, start: usize, end: usize) void {
+        var i = start;
+        var budget: usize = 12;
+        while (i < end) : (i += 64) {
+            var mask = s.changeMask(i);
+            while (mask != 0) : (mask &= mask - 1) {
+                const p = i + @ctz(mask);
+                if (p >= end or budget == 0) return;
+                _ = s.remember(p, sparseKey(s.changeMask(p)));
+                budget -= 1;
+            }
+        }
+    }
+
+    inline fn deferRun(s: *Lz, p: usize, len: u32, dist: u32, limit: usize) bool {
+        if (dist == 1 or len + 2 >= limit) return false;
+        if (dist == 4 and len > 3) return false;
+        if (s.v[p + len + 1] == s.v[p] and matchLen(s.v, p, p + 1, limit - 1) > len + 1) return true;
+        return p >= 3 and s.v[p + 1] == s.v[p - 3] and matchLen(s.v, p - 3, p + 1, limit - 1) > len + 1;
+    }
+
+    fn runs(s: *Lz) void {
+        var p: usize = 0;
+        while (p < s.end) {
+            const limit = @min(258, s.end - p);
+            var l: u32 = 0;
+            var d: u32 = 1;
+            if (p >= 1) l = matchLen(s.v, p, p - 1, limit);
+            if (l < 4 and p >= 4) {
+                const pixel = matchLen(s.v, p, p - 4, limit);
+                if (pixel > l) {
+                    l = pixel;
+                    d = 4;
+                }
+            }
+            if (s.v[p] != 0 and l < 238) s.sparse(p, limit, &l, &d);
+            if (l < 3 or s.deferRun(p, l, d, limit)) {
+                s.lit(p);
+                p += 1;
+                continue;
+            }
+            s.matchToken(.{ .len = l, .dist = d });
+            if (d != 1) s.rememberChanges(p + 1, p + l);
+            p += l;
+        }
+    }
+};
 
 const MAX_CHUNKS: usize = 512;
+const FB_SLACK: usize = 64;
 
 const Chunk = struct {
     len: usize = 0,
@@ -328,48 +693,89 @@ const PngLayout = struct {
     width: usize,
     height: usize,
     row_bytes: usize,
+    frl: usize,
     frame_bytes: usize,
     rpc: usize,
     num_chunks: usize,
     stride: usize,
     arena_bytes: usize,
 
-    fn init(width: i32, height: i32, rgba_len: usize) !PngLayout {
+    fn init(width: i32, height: i32, rgba_len: usize, streaming: bool) !PngLayout {
         if (width <= 0 or height <= 0) return error.InvalidSize;
         const uw: usize = @intCast(width);
         const uh: usize = @intCast(height);
         const row_bytes = std.math.mul(usize, uw, 4) catch return error.InvalidSize;
         const frame_bytes = std.math.mul(usize, row_bytes, uh) catch return error.InvalidSize;
         if (rgba_len < frame_bytes) return error.InvalidSize;
-        const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) 16 else uh;
+        const frl = std.math.add(usize, row_bytes, 1) catch return error.InvalidSize;
+        const band: usize = if (streaming) 16 else 24;
+        const base_rpc: usize = if (uh >= 128 and uw * uh >= 131_072) band else uh;
         const rpc: usize = @max(base_rpc, (uh + MAX_CHUNKS - 1) / MAX_CHUNKS);
         const num_chunks = (uh + rpc - 1) / rpc;
-        const frl = std.math.add(usize, row_bytes, 1) catch return error.InvalidSize;
         const rpc_bytes = std.math.mul(usize, rpc, frl) catch return error.InvalidSize;
-        const twice = std.math.mul(usize, rpc_bytes, 2) catch return error.InvalidSize;
-        const stride = std.math.add(usize, twice, 1024) catch return error.InvalidSize;
+        const stride = std.math.add(usize, rpc_bytes + rpc_bytes / 64, 2048) catch return error.InvalidSize;
         const arena_bytes = std.math.mul(usize, stride, num_chunks) catch return error.InvalidSize;
-        return .{ .width = uw, .height = uh, .row_bytes = row_bytes, .frame_bytes = frame_bytes, .rpc = rpc, .num_chunks = num_chunks, .stride = stride, .arena_bytes = arena_bytes };
+        return .{
+            .width = uw,
+            .height = uh,
+            .row_bytes = row_bytes,
+            .frl = frl,
+            .frame_bytes = frame_bytes,
+            .rpc = rpc,
+            .num_chunks = num_chunks,
+            .stride = stride,
+            .arena_bytes = arena_bytes,
+        };
+    }
+
+    fn chunkRows(self: PngLayout, c: usize) [2]usize {
+        const y0 = c * self.rpc;
+        return .{ y0, @min(self.height, y0 + self.rpc) };
     }
 };
 
-const EncodeJob = struct {
+const Job = struct {
     rgba: []const u8,
-    row_bytes: usize,
-    height: usize,
+    lay: PngLayout,
     bottom_up: bool,
-    rows_per_chunk: usize,
-    num_chunks: usize,
-    next: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    chunks: []Chunk,
     out: []u8,
-    stride: usize,
-    oom: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    chunks: []Chunk,
+    dirty: []const bool,
+    final_last: bool,
+    refresh: ?[]u8 = null,
+    oom: std.atomic.Value(bool) = .init(false),
 
-    fn init(layout: PngLayout, rgba: []const u8, bottom_up: bool, chunks: []Chunk, out: []u8) EncodeJob {
-        return .{ .rgba = rgba, .row_bytes = layout.row_bytes, .height = layout.height, .bottom_up = bottom_up, .rows_per_chunk = layout.rpc, .num_chunks = layout.num_chunks, .chunks = chunks, .out = out, .stride = layout.stride };
+    fn refreshRows(self: *const Job, c: usize) void {
+        const prev = self.refresh orelse return;
+        const rows = self.lay.chunkRows(c);
+        const r = PngStreamEncoder.rowByteRange(rows[0], rows[1], self.lay.row_bytes, self.lay.height, self.bottom_up);
+        @memcpy(prev[r[0]..r[1]], self.rgba[r[0]..r[1]]);
+    }
+
+    fn srcRow(self: *const Job, y: usize) []const u8 {
+        const sy = if (self.bottom_up) self.lay.height - 1 - y else y;
+        return self.rgba[sy * self.lay.row_bytes ..][0..self.lay.row_bytes];
     }
 };
+
+const Scratch = struct {
+    head: []u32 = &.{},
+    toks: []u32 = &.{},
+    zero: []u8 = &.{},
+    view: []u8 = &.{},
+    base: u32 = 0,
+};
+
+// Host PNG encoder worker scratch (not linked into Android API < 29 shared libraries; see README).
+// kiln-lint: allow(no-threadlocal)
+threadlocal var tl_scratch: Scratch = .{};
+
+fn ensureU32(buf: *[]u32, need: usize) !void {
+    if (buf.len >= need) return;
+    if (buf.len != 0) std.heap.c_allocator.free(buf.*);
+    buf.* = &.{};
+    buf.* = try std.heap.c_allocator.alloc(u32, need);
+}
 
 fn ensureScratch(alloc: std.mem.Allocator, buf: *[]u8, need: usize) ![]u8 {
     if (buf.len < need) {
@@ -382,175 +788,115 @@ fn ensureScratch(alloc: std.mem.Allocator, buf: *[]u8, need: usize) ![]u8 {
     return buf.*;
 }
 
-// Host PNG encoder worker scratch (not linked into Android API < 29 shared libraries; see README).
-// kiln-lint: allow(no-threadlocal)
-threadlocal var tl_filt: []u8 = &.{};
+fn ensureTl(lay: PngLayout) !*Scratch {
+    const s = &tl_scratch;
+    if (s.head.len == 0) {
+        try ensureU32(&s.head, 1 << HASH_BITS);
+        @memset(s.head, 0);
+        s.base = 2 * WIN;
+    }
+    try ensureU32(&s.toks, lay.rpc * lay.frl + 16);
+    _ = try ensureScratch(std.heap.c_allocator, &s.zero, lay.row_bytes);
+    _ = try ensureScratch(std.heap.c_allocator, &s.view, lay.rpc * lay.frl + FB_SLACK);
+    return s;
+}
 
-fn ensureTlFilt(job: *EncodeJob) bool {
-    const need = job.rows_per_chunk * (job.row_bytes + 1) + job.row_bytes + 96;
-    _ = ensureScratch(std.heap.c_allocator, &tl_filt, need) catch {
+/// Advances the hash epoch so entries from earlier bands are always farther than the window.
+fn nextEpoch(s: *Scratch, view_len: usize) u32 {
+    if (@as(u64, s.base) + view_len * 2 + 4 * WIN > 0xF000_0000) {
+        @memset(s.head, 0);
+        s.base = 2 * WIN;
+    }
+    const b = s.base;
+    s.base += @intCast(view_len + WIN + 1);
+    return b;
+}
+
+/// Single-pass band worker: filters each band row with sampled Up/Sub into thread-local
+/// scratch, then deflates with sparse edge-triggered LZ77 and dynamic/fixed/stored Huffman.
+fn encodeBand(job: *Job, c: usize) void {
+    const s = ensureTl(job.lay) catch {
         job.oom.store(true, .release);
-        return false;
+        return;
     };
-    return true;
-}
-
-fn runChunks(num_chunks: usize, ctx: anytype, oom: *std.atomic.Value(bool), comptime worker: fn (@TypeOf(ctx)) void) !void {
-    if (num_chunks > 1) {
-        pool.dispatch(num_chunks - 1, ctx, worker);
-    } else {
-        worker(ctx);
+    const lay = job.lay;
+    const r = lay.chunkRows(c);
+    const zero = s.zero[0..lay.row_bytes];
+    @memset(zero, 0);
+    for (r[0]..r[1]) |y| {
+        const cur = job.srcRow(y);
+        const prev = if (y > 0) job.srcRow(y - 1) else zero;
+        const dst = s.view[(y - r[0]) * lay.frl ..][0..lay.frl];
+        const ft = verticalOrSub(cur, prev);
+        dst[0] = ft;
+        if (ft == 1) filterSub(dst[1..], cur) else filterUp(dst[1..], cur, prev);
     }
-    if (oom.load(.acquire)) return error.OutOfMemory;
-}
+    const end = (r[1] - r[0]) * lay.frl;
+    @memset(s.view[end..][0..FB_SLACK], 0);
 
-fn chunkWorker(job: *EncodeJob) void {
-    if (!ensureTlFilt(job)) return;
-    while (true) {
-        const c = job.next.fetchAdd(1, .monotonic);
-        if (c >= job.num_chunks) break;
-        const y0 = c * job.rows_per_chunk;
-        const y1 = @min(job.height, y0 + job.rows_per_chunk);
-        encodeChunk(job, c, y0, y1, c == 0, c == job.num_chunks - 1);
-    }
-}
+    var f: Freqs = .{};
+    var lz = Lz{
+        .v = s.view.ptr,
+        .end = end,
+        .head = s.head,
+        .base = nextEpoch(s, end),
+        .toks = s.toks,
+        .f = &f,
+    };
+    lz.runs();
 
-inline fn visitRle(filt: []const u8, n: usize, visitor: anytype) void {
-    var i: usize = 0;
-    while (i < n) {
-        const b = filt[i];
-        visitor.lit(b, 1);
-        i += 1;
-        if (i < n and filt[i] == b) {
-            var run = runLen(filt, i, n);
-            if (run >= 3) {
-                i += run;
-                const full = run / 258;
-                if (full > 0) visitor.match(258, full);
-                run %= 258;
-                if (run >= 3) {
-                    visitor.match(run, 1);
-                } else if (run > 0) {
-                    visitor.lit(b, run);
-                }
-            }
-        }
-    }
-}
-
-inline fn filterChunkRows(job: *const EncodeJob, y_start: usize, rows: usize, filt: []u8, tmp: []u8) void {
-    const rgba = job.rgba;
-    const row_bytes = job.row_bytes;
-    const frl = row_bytes + 1;
-    for (0..rows) |r| {
-        const y = y_start + r;
-        const sy = if (job.bottom_up) job.height - 1 - y else y;
-        const cur = rgba[sy * row_bytes ..][0..row_bytes];
-        const dst = filt[r * frl ..][0..frl];
-        filterSubOnly(dst[1..], cur);
-        dst[0] = 1;
-        if (y > 0) {
-            const psy = if (job.bottom_up) job.height - y else y - 1;
-            const prev = rgba[psy * row_bytes ..][0..row_bytes];
-            filterUpRow(tmp[0..row_bytes], cur, prev);
-            if (countZeros(tmp[0..row_bytes]) > countZeros(dst[1..])) {
-                @memcpy(dst[1..], tmp[0..row_bytes]);
-                dst[0] = 2;
-            }
-        }
-    }
-}
-
-inline fn emitDeflateChunk(out: []u8, filt: []const u8, n: usize, lens: *const [286]u8, codes: *const [286]u16, is_first: bool, is_last: bool) usize {
-    var start: usize = 0;
-    if (is_first) {
+    const out = job.out[c * lay.stride ..][0..lay.stride];
+    var zstart: usize = 0;
+    if (c == 0) {
         out[0] = 0x78;
         out[1] = 0x01;
-        start = 2;
+        zstart = 2;
     }
-    var bw = BitWriter{ .buf = out.ptr + start };
-    bw.put(@intFromBool(is_last), 1);
-    bw.put(2, 2); // dynamic Huffman block
-    bw.put(286 - 257, 5); // HLIT
-    bw.put(0, 5); // HDIST = 1 distance symbol (distance 1)
-    bw.put(19 - 4, 4); // HCLEN = 19
-    const cl_order = [19]u8{ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
-    for (cl_order) |sym| bw.put(if (sym < 16) 4 else 0, 3);
-    for (lens) |l| bw.put(bitrev(l, 4), 4);
-    bw.put(bitrev(1, 4), 4); // single distance code length = 1
-
-    const EmitCtx = struct {
-        bw: *BitWriter,
-        lit_code: [256]u32 = undefined,
-        lit_len: [256]u6 = undefined,
-        m_code: [259]u32 = undefined,
-        m_len: [259]u6 = undefined,
-        inline fn lit(s: *@This(), b: u8, rep: usize) void {
-            for (0..rep) |_| s.bw.put(s.lit_code[b], s.lit_len[b]);
-        }
-        inline fn match(s: *@This(), len: usize, rep: usize) void {
-            for (0..rep) |_| s.bw.put(s.m_code[len], s.m_len[len]);
-        }
-    };
-    var emit = EmitCtx{ .bw = &bw };
-    for (0..256) |sy| {
-        emit.lit_code[sy] = codes[sy];
-        emit.lit_len[sy] = @intCast(lens[sy]);
-    }
-    for (3..259) |l| {
-        const sy = LEN_SYM[l];
-        const sym = 257 + @as(usize, sy);
-        const extra: u32 = @intCast(l - LEN_BASE[sy]);
-        emit.m_code[l] = @as(u32, codes[sym]) | (extra << @intCast(lens[sym]));
-        emit.m_len[l] = @intCast(@as(u32, lens[sym]) + LEN_EXTRA[sy] + 1);
-    }
-
-    visitRle(filt, n, &emit);
-    bw.put(codes[256], @intCast(lens[256]));
-    if (!is_last) {
+    const final = job.final_last and c == lay.num_chunks - 1;
+    var bw = BitWriter{ .buf = out.ptr + zstart };
+    const raw = s.view[0..end];
+    const aligned = writeBlock(&bw, s.toks[0..lz.nt], &f, raw, final);
+    if (!final and !aligned and bw.n % 2 == 0) {
+        // Empty fixed blocks are ten bits each, cheaper for even offsets.
+        while (bw.n != 0) bw.put(2, 10);
+    } else if (!final and !aligned) {
         bw.put(0, 3);
         bw.alignByte();
-        std.mem.writeInt(u32, bw.buf[bw.pos..][0..4], 0xFFFF0000, .little);
-        bw.pos += 4;
-    } else {
-        bw.alignByte();
+        bw.put(0xFFFF0000, 32);
     }
-    return start + bw.pos;
+    bw.alignByte();
+    const ch = &job.chunks[c];
+    ch.len = zstart + bw.pos;
+    ch.ulen = raw.len;
+    ch.adler = adler32Fast(1, raw);
+    ch.crc = crc32Slice8(crc32Slice8(0, "IDAT"), out[0..ch.len]);
+    job.refreshRows(c);
 }
 
-fn encodeChunk(job: *EncodeJob, c: usize, y_start: usize, y_end: usize, is_first: bool, is_last: bool) void {
-    const rows = y_end - y_start;
-    const n = rows * (job.row_bytes + 1);
-    const filt = tl_filt[0 .. n + 32];
-    const tmp = tl_filt[n + 32 ..][0 .. job.row_bytes + 32];
+const BandDispatch = struct {
+    job: *Job,
+    next: std.atomic.Value(usize) = .init(0),
 
-    filterChunkRows(job, y_start, rows, filt, tmp);
-    @memset(filt[n..], 0xA5);
-
-    const ch = &job.chunks[c];
-    ch.ulen = n;
-    ch.adler = adler32Fast(1, filt[0..n]);
-
-    var lit_counts: [286]u32 = @splat(0);
-    const Counter = struct {
-        c: *[286]u32,
-        inline fn lit(s: @This(), b: u8, rep: usize) void {
-            s.c[b] += @intCast(rep);
+    fn worker(self: *BandDispatch) void {
+        while (true) {
+            const i = self.next.fetchAdd(1, .monotonic);
+            if (i >= self.job.lay.num_chunks) break;
+            if (self.job.dirty[i]) encodeBand(self.job, i);
         }
-        inline fn match(s: @This(), len: usize, rep: usize) void {
-            s.c[257 + @as(usize, LEN_SYM[len])] += @intCast(rep);
-        }
-    };
-    visitRle(filt, n, Counter{ .c = &lit_counts });
-    lit_counts[256] = 1;
-    var lens: [286]u8 = undefined;
-    buildLengths(&lit_counts, &lens, 15);
-    var codes: [286]u16 = undefined;
-    canonical(&lens, &codes);
+    }
+};
 
-    const out = job.out[c * job.stride ..][0..job.stride];
-    ch.len = emitDeflateChunk(out, filt, n, &lens, &codes, is_first, is_last);
-    if (!is_last) ch.crc = crc32Slice8(crc32Slice8(0, "IDAT"), out[0..ch.len]);
+fn runJob(job: *Job) !void {
+    var active: usize = 0;
+    for (job.dirty) |d| active += @intFromBool(d);
+    if (active == 0) return;
+    var st = BandDispatch{ .job = job };
+    if (active > 1) {
+        pool.dispatch(active - 1, &st, BandDispatch.worker);
+    } else {
+        st.worker();
+    }
+    if (job.oom.load(.acquire)) return error.OutOfMemory;
 }
 
 fn appendPngChunk(out: *std.ArrayList(u8), chunk_type: *const [4]u8, payload: []const u8, precomputed_crc: ?u32) void {
@@ -615,10 +961,43 @@ comptime {
     }
 }
 
-fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Chunk, arena: ?[]const u8, cache: ?[]const PngStreamEncoder.CachedChunk, tail_idat: ?[]const u8, srgb: ?SrgbIntent) ![]u8 {
-    var total_bytes: usize = 8 + 25 + (if (srgb != null) @as(usize, 13) else 0) + 12 + if (tail_idat) |t| 12 + t.len else 0;
-    for (chunks) |ch| total_bytes += 12 + ch.len;
+fn applyCrcMap(map: *const [32]u32, value: u32) u32 {
+    var result: u32 = 0;
+    var bits = value;
+    while (bits != 0) : (bits &= bits - 1) result ^= map[@ctz(bits)];
+    return result;
+}
 
+// Linear part of advancing CRC by 2^k bytes. This lets IDAT share one
+// header and checksum without rereading the cached compressed bands.
+const CRC_SHIFTS = blk: {
+    @setEvalBranchQuota(100_000);
+    var maps: [32][32]u32 = undefined;
+    for (0..32) |i| {
+        const bit = @as(u32, 1) << @intCast(i);
+        maps[0][i] = (bit >> 8) ^ CRC_TABLES[0][bit & 255];
+    }
+    for (1..32) |k| {
+        for (0..32) |i| maps[k][i] = applyCrcMap(&maps[k - 1], maps[k - 1][i]);
+    }
+    break :blk maps;
+};
+
+fn appendBandCrc(prev: u32, band: *const Chunk) u32 {
+    // The saved CRC already includes the IDAT tag.
+    var delta = prev ^ crc32Slice8(0, "IDAT");
+    var n = band.len;
+    while (n != 0) : (n &= n - 1) delta = applyCrcMap(&CRC_SHIFTS[@ctz(n)], delta);
+    return delta ^ band.crc;
+}
+
+fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Chunk, arena: ?[]const u8, cache: ?[]const PngStreamEncoder.CachedChunk, tail_idat: ?[]const u8, srgb: ?SrgbIntent) ![]u8 {
+    const tail = tail_idat orelse &.{};
+    var payload_len: usize = tail.len;
+    for (chunks) |ch| payload_len += ch.len;
+    const joined = payload_len <= 0x7fffffff;
+    const idats = if (joined) 1 else chunks.len + @as(usize, @intFromBool(tail.len != 0));
+    const total_bytes = 8 + 25 + (if (srgb != null) @as(usize, 13) else 0) + 12 + 12 * idats + payload_len;
     var out: std.ArrayList(u8) = try .initCapacity(allocator, total_bytes);
     out.appendSliceAssumeCapacity("\x89PNG\r\n\x1a\n");
     var ihdr: [13]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0 };
@@ -628,36 +1007,58 @@ fn finishPng(allocator: std.mem.Allocator, layout: PngLayout, chunks: []const Ch
     if (srgb) |intent| {
         out.appendSliceAssumeCapacity(&SRGB_CHUNKS[@backingInt(intent)]);
     }
-    for (chunks, 0..) |ch, c| {
-        const payload = if (arena) |a| a[c * layout.stride ..][0..ch.len] else cache.?[c].bytes[0..cache.?[c].meta.len];
-        appendPngChunk(&out, "IDAT", payload, ch.crc);
+    var crc = crc32Slice8(0, "IDAT");
+    if (joined) {
+        out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToBig(u32, @intCast(payload_len))));
+        out.appendSliceAssumeCapacity("IDAT");
     }
-    if (tail_idat) |t| appendPngChunk(&out, "IDAT", t, null);
+    for (chunks, 0..) |*ch, c| {
+        const payload = if (arena) |a| a[c * layout.stride ..][0..ch.len] else cache.?[c].bytes[0..ch.len];
+        if (joined) {
+            out.appendSliceAssumeCapacity(payload);
+            crc = appendBandCrc(crc, ch);
+        } else appendPngChunk(&out, "IDAT", payload, ch.crc);
+    }
+    if (joined) {
+        out.appendSliceAssumeCapacity(tail);
+        out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToBig(u32, crc32Slice8(crc, tail))));
+    } else if (tail.len != 0) appendPngChunk(&out, "IDAT", tail, null);
     appendPngChunk(&out, "IEND", &.{}, null);
     std.debug.assert(out.items.len == total_bytes);
     return out.toOwnedSliceAssert();
 }
 
 fn encodePngInternal(allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool, opts: EncodeOptions) ![]u8 {
-    const layout = try PngLayout.init(width, height, rgba.len);
+    const layout = try PngLayout.init(width, height, rgba.len, false);
     const io = std.Io.Threaded.global_single_threaded.io();
     g_arena_mu.lockUncancelable(io);
     defer g_arena_mu.unlock(io);
 
-    const arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
+    const out_arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
     var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
+    var dirty_buf: [MAX_CHUNKS]bool = undefined;
     const chunks = chunks_buf[0..layout.num_chunks];
-    var job = EncodeJob.init(layout, rgba, bottom_up, chunks, arena);
-    try runChunks(layout.num_chunks, &job, &job.oom, chunkWorker);
+    const dirty = dirty_buf[0..layout.num_chunks];
+    @memset(dirty, true);
+    var job = Job{
+        .rgba = rgba,
+        .lay = layout,
+        .bottom_up = bottom_up,
+        .out = out_arena,
+        .chunks = chunks,
+        .dirty = dirty,
+        .final_last = true,
+    };
+    try runJob(&job);
 
     // Append 4-byte combined Adler-32 footer to the final chunk's IDAT payload
     const last = &chunks[layout.num_chunks - 1];
-    const last_buf = arena[(layout.num_chunks - 1) * layout.stride ..];
+    const last_buf = out_arena[(layout.num_chunks - 1) * layout.stride ..];
     std.mem.writeInt(u32, last_buf[last.len..][0..4], combineChunkAdlers(chunks), .big);
     last.len += 4;
     last.crc = crc32Slice8(crc32Slice8(0, "IDAT"), last_buf[0..last.len]);
 
-    return finishPng(allocator, layout, chunks, arena, null, null, opts.srgb);
+    return finishPng(allocator, layout, chunks, out_arena, null, null, opts.srgb);
 }
 
 /// Encodes top-down sRGB RGBA8 pixels into a standard PNG byte slice (tagged with `sRGB` perceptual intent).
@@ -681,9 +1082,9 @@ pub fn encodePngBottomUpWithOptions(allocator: std.mem.Allocator, width: i32, he
     return encodePngInternal(allocator, width, height, rgba_bottom_up, true, opts);
 }
 
-/// Stateful sequential PNG encoder that caches per-16-row deflate chunks, Adler-32s, and CRCs
-/// across frames. Unchanged 16-row bands skip filtering, RLE, Huffman coding, and CRC-32 completely
-/// (100% collision-free via exact row comparison against the previous frame).
+/// Stateful sequential PNG encoder that caches per-16-row deflate bands, Adler-32s, and CRCs
+/// across frames. Bands whose rows and boundary filter row (`y0 - 1`) are unchanged (exact row
+/// comparison against the previous frame) are reused verbatim.
 pub const PngStreamEncoder = struct {
     const CachedChunk = struct {
         bytes: []u8 = &.{},
@@ -727,42 +1128,39 @@ pub const PngStreamEncoder = struct {
         self.has_prev = false;
     }
 
-    const StreamJob = struct {
-        base: EncodeJob,
-        prev_rgba: []const u8,
-        has_prev: bool,
-        cache: []CachedChunk,
-        dirty: []bool,
-    };
-
     fn rowByteRange(y0: usize, y1: usize, row_bytes: usize, height: usize, bottom_up: bool) [2]usize {
         const lo = if (bottom_up) height - y1 else y0;
         const hi = if (bottom_up) height - y0 else y1;
         return .{ lo * row_bytes, hi * row_bytes };
     }
 
-    fn chunkRowsEqual(cur: []const u8, prev: []const u8, row_bytes: usize, height: usize, y0: usize, y1: usize, bottom_up: bool) bool {
-        // Include boundary row (y0 - 1) because adaptive Up filter on row y0 reads row y0 - 1.
-        const r = rowByteRange(y0 -| 1, y1, row_bytes, height, bottom_up);
-        return std.mem.eql(u8, cur[r[0]..r[1]], prev[r[0]..r[1]]);
-    }
+    const CmpJob = struct {
+        cur: []const u8,
+        prev: []const u8,
+        lay: PngLayout,
+        bottom_up: bool,
+        dirty: []bool,
+        next: std.atomic.Value(usize) = .init(0),
 
-    fn streamWorker(sjob: *StreamJob) void {
-        const job = &sjob.base;
-        if (!ensureTlFilt(job)) return;
-        while (true) {
-            const c = job.next.fetchAdd(1, .monotonic);
-            if (c >= job.num_chunks) break;
-            const y0 = c * job.rows_per_chunk;
-            const y1 = @min(job.height, y0 + job.rows_per_chunk);
-            if (sjob.has_prev and chunkRowsEqual(job.rgba, sjob.prev_rgba, job.row_bytes, job.height, y0, y1, job.bottom_up)) {
-                sjob.dirty[c] = false;
-                job.chunks[c] = sjob.cache[c].meta;
-            } else {
-                sjob.dirty[c] = true;
-                encodeChunk(job, c, y0, y1, c == 0, false);
+        fn worker(self: *CmpJob) void {
+            while (true) {
+                const c = self.next.fetchAdd(1, .monotonic);
+                if (c >= self.lay.num_chunks) break;
+                const r = self.lay.chunkRows(c);
+                // Include boundary row (y0 - 1): Up filter on row y0 reads it.
+                const b = rowByteRange(r[0] -| 1, r[1], self.lay.row_bytes, self.lay.height, self.bottom_up);
+                self.dirty[c] = !std.mem.eql(u8, self.cur[b[0]..b[1]], self.prev[b[0]..b[1]]);
             }
         }
+    };
+
+    fn planDirty(self: *PngStreamEncoder, lay: PngLayout, rgba: []const u8, dirty: []bool) void {
+        if (!self.has_prev) {
+            @memset(dirty, true);
+            return;
+        }
+        var cj = CmpJob{ .cur = rgba, .prev = self.prev_rgba, .lay = lay, .bottom_up = self.bottom_up, .dirty = dirty };
+        if (lay.num_chunks > 1) pool.dispatch(lay.num_chunks - 1, &cj, CmpJob.worker) else cj.worker();
     }
 
     pub fn encode(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8) ![]u8 {
@@ -773,50 +1171,30 @@ pub const PngStreamEncoder = struct {
         return self.encodeInternal(allocator, width, height, rgba, true);
     }
 
-    fn encodeInternal(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
-        const layout = try PngLayout.init(width, height, rgba.len);
-        if (self.width != layout.width or self.height != layout.height or self.bottom_up != bottom_up or self.num_chunks != layout.num_chunks) {
-            self.clearCache();
-            const new_prev = try self.allocator.alloc(u8, layout.frame_bytes);
-            errdefer self.allocator.free(new_prev);
-            const new_cache = try self.allocator.alloc(CachedChunk, layout.num_chunks);
-            @memset(new_cache, .{});
-            self.prev_rgba = new_prev;
-            self.cache = new_cache;
-            self.width = layout.width;
-            self.height = layout.height;
-            self.rpc = layout.rpc;
-            self.num_chunks = layout.num_chunks;
-            self.bottom_up = bottom_up;
-            self.has_prev = false;
-        }
+    fn reset(self: *PngStreamEncoder, layout: PngLayout, bottom_up: bool) !void {
+        self.clearCache();
+        const new_prev = try self.allocator.alloc(u8, layout.frame_bytes);
+        errdefer self.allocator.free(new_prev);
+        const new_cache = try self.allocator.alloc(CachedChunk, layout.num_chunks);
+        @memset(new_cache, .{});
+        self.prev_rgba = new_prev;
+        self.cache = new_cache;
+        self.width = layout.width;
+        self.height = layout.height;
+        self.rpc = layout.rpc;
+        self.num_chunks = layout.num_chunks;
+        self.bottom_up = bottom_up;
+        self.has_prev = false;
+    }
 
-        const io = std.Io.Threaded.global_single_threaded.io();
-        g_arena_mu.lockUncancelable(io);
-        defer g_arena_mu.unlock(io);
-
-        const arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
-        var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
-        var dirty_buf: [MAX_CHUNKS]bool = undefined;
-        const chunks = chunks_buf[0..layout.num_chunks];
-        const dirty = dirty_buf[0..layout.num_chunks];
-
-        var sjob = StreamJob{
-            .base = EncodeJob.init(layout, rgba, bottom_up, chunks, arena),
-            .prev_rgba = self.prev_rgba,
-            .has_prev = self.has_prev,
-            .cache = self.cache,
-            .dirty = dirty,
-        };
-        try runChunks(layout.num_chunks, &sjob, &sjob.base.oom, streamWorker);
-
-        // Update cached chunk payloads & prev_rgba ONLY for dirty chunks (race-free after worker barrier).
-        // Allocate replacement buffers before freeing old ones and invalidate `has_prev` on any OOM
-        // so recoverable allocation failures can never leave stale metadata paired with an empty slice.
-        errdefer self.has_prev = false;
+    /// Copies dirty chunk payloads into the cache after the workers have refreshed the rows.
+    fn commit(self: *PngStreamEncoder, layout: PngLayout, out_arena: []const u8, chunks: []Chunk, dirty: []const bool) !void {
         for (0..layout.num_chunks) |c| {
-            if (!dirty[c]) continue;
-            const src_payload = arena[c * layout.stride ..][0..chunks[c].len];
+            if (!dirty[c]) {
+                chunks[c] = self.cache[c].meta;
+                continue;
+            }
+            const src_payload = out_arena[c * layout.stride ..][0..chunks[c].len];
             var entry = &self.cache[c];
             if (entry.bytes.len < src_payload.len) {
                 const fresh = try self.allocator.alloc(u8, src_payload.len);
@@ -825,17 +1203,44 @@ pub const PngStreamEncoder = struct {
             }
             @memcpy(entry.bytes[0..src_payload.len], src_payload);
             entry.meta = chunks[c];
-
-            const y0 = c * layout.rpc;
-            const y1 = @min(layout.height, y0 + layout.rpc);
-            const r = rowByteRange(y0, y1, layout.row_bytes, layout.height, bottom_up);
-            @memcpy(self.prev_rgba[r[0]..r[1]], rgba[r[0]..r[1]]);
         }
+    }
+
+    fn encodeInternal(self: *PngStreamEncoder, allocator: std.mem.Allocator, width: i32, height: i32, rgba: []const u8, bottom_up: bool) ![]u8 {
+        const layout = try PngLayout.init(width, height, rgba.len, true);
+        if (self.width != layout.width or self.height != layout.height or self.bottom_up != bottom_up or self.num_chunks != layout.num_chunks) {
+            try self.reset(layout, bottom_up);
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        g_arena_mu.lockUncancelable(io);
+        defer g_arena_mu.unlock(io);
+
+        const out_arena = try ensureScratch(std.heap.page_allocator, &g_out_arena, layout.arena_bytes);
+        var chunks_buf: [MAX_CHUNKS]Chunk = undefined;
+        var dirty_buf: [MAX_CHUNKS]bool = undefined;
+        const chunks = chunks_buf[0..layout.num_chunks];
+        const dirty = dirty_buf[0..layout.num_chunks];
+        self.planDirty(layout, rgba, dirty);
+
+        var job = Job{
+            .rgba = rgba,
+            .lay = layout,
+            .bottom_up = bottom_up,
+            .out = out_arena,
+            .chunks = chunks,
+            .dirty = dirty,
+            .final_last = false,
+            .refresh = self.prev_rgba,
+        };
+        errdefer self.has_prev = false;
+        try runJob(&job);
+        try self.commit(layout, out_arena, chunks, dirty);
         self.has_prev = true;
 
-        // Closing 9-byte IDAT: empty final stored deflate block (BFINAL=1, BTYPE=00) + 4-byte Adler-32.
-        var tail_idat: [9]u8 = .{ 0x01, 0x00, 0x00, 0xFF, 0xFF, 0, 0, 0, 0 };
-        std.mem.writeInt(u32, tail_idat[5..9], combineChunkAdlers(chunks), .big);
+        // Empty final fixed block plus the combined Adler-32 footer.
+        var tail_idat: [6]u8 = .{ 3, 0, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, tail_idat[2..6], combineChunkAdlers(chunks), .big);
         return finishPng(allocator, layout, chunks, null, self.cache, &tail_idat, self.srgb);
     }
 };
@@ -1017,6 +1422,14 @@ fn verifyTestPngChunks(
     try std.testing.expect(pos == png_bytes.len and saw_srgb == (expected_srgb != null) and saw_idat and saw_iend);
 }
 
+fn paethScalar(a: u8, b: u8, c: u8) u8 {
+    const p = @as(i32, a) + b - c;
+    const pa = @abs(p - a);
+    const pb = @abs(p - b);
+    const pc = @abs(p - c);
+    return if (pa <= pb and pa <= pc) a else if (pb <= pc) b else c;
+}
+
 fn verifyTestPngPixels(allocator: std.mem.Allocator, idat: []const u8, width: usize, height: usize, expected_top_down_rgba: []const u8) !void {
     const row_bytes = width * 4;
     var in_r: std.Io.Reader = .fixed(idat);
@@ -1043,6 +1456,15 @@ fn verifyTestPngPixels(allocator: std.mem.Allocator, idat: []const u8, width: us
             },
             2 => for (0..row_bytes) |i| {
                 cur[i] = filt[i] +% prev[i];
+            },
+            3 => for (0..row_bytes) |i| {
+                const left: u16 = if (i >= 4) cur[i - 4] else 0;
+                cur[i] = filt[i] +% @as(u8, @intCast((left + prev[i]) >> 1));
+            },
+            4 => for (0..row_bytes) |i| {
+                const left: u8 = if (i >= 4) cur[i - 4] else 0;
+                const up_left: u8 = if (i >= 4) prev[i - 4] else 0;
+                cur[i] = filt[i] +% paethScalar(left, prev[i], up_left);
             },
             else => return error.UnsupportedFilterInTest,
         }
@@ -1141,6 +1563,30 @@ test "EncodeOptions supports all sRGB intents, untagged output, and PngStreamEnc
     defer allocator.free(s2);
     try verifyTestPngChunksAndPixels(allocator, s2, 8, 8, small, null);
     try std.testing.expectEqual(s1.len - 13, s2.len);
+}
+
+test "sparse matcher handles short tails and cached bands after a filter change" {
+    const allocator = std.testing.allocator;
+    const w = 521;
+    const h = 257;
+    const rgba = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(rgba);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const off = (y * w + x) * 4;
+            rgba[off..][0..4].* = .{
+                @truncate((x + y) / 11),     @truncate((x + y * 2) / 19),
+                @truncate((x * 3 + y) / 17), 255,
+            };
+        }
+    }
+    try expectPngAndFree(allocator, try encodePng(allocator, w, h, rgba), w, h, rgba, .perceptual);
+    var stream = PngStreamEncoder.init(allocator);
+    defer stream.deinit();
+    try expectPngAndFree(allocator, try stream.encode(allocator, w, h, rgba), w, h, rgba, .perceptual);
+    @memset(rgba[(stream.rpc - 1) * w * 4 ..][0 .. w * 4], 0);
+    rgba[rgba.len - 1] = 0;
+    try expectPngAndFree(allocator, try stream.encode(allocator, w, h, rgba), w, h, rgba, .perceptual);
 }
 
 test "PngStreamEncoder reuses clean chunks and stays bit-exact on boundary-row damage" {
