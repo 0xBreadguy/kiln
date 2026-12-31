@@ -68,7 +68,7 @@ Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route truste
 
 For clipped semantic targets, supply `AppCallbacks.scroll_into_view` to adjust app-owned scroll state. Kiln re-resolves the target after layout.
 
-An SDL host can start a `kiln_agent.socket.Waker` with `kiln.host.sdl3.pushWakeEvent`, call `waker.arm(&server)` before each blocking `win.nextEvent(timeout_ms)`, then pump the server, so agent traffic wakes an idle loop at once. `swapBuffers` skips the vsync swap while the window is hidden, minimized or occluded and waits up to 16 ms instead, so a locked screen neither stalls agents nor spins the CPU. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump and the requested kernel send buffer. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal or expired transport deadline reports `host_unresponsive`.
+An SDL host can start a `kiln_agent.socket.Waker` with `kiln.host.sdl3.pushWakeEvent`, call `waker.arm(&server)` before each blocking `win.nextEvent(timeout_ms)`, then pump the server, so agent traffic wakes an idle loop at once. `swapBuffers` skips the vsync swap while the window is hidden, minimized or occluded and waits up to 16 ms instead, so a locked screen neither stalls agents nor spins the CPU. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump and the requested kernel send buffer. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal, expired transport deadline, or reply cut off before its newline reports `host_unresponsive`.
 
 ## Quick start
 
@@ -85,7 +85,8 @@ zig build lint -- --stats
 # snapshot/act/seek, 4K export_frame, PBO readback, image/CustomPass checks; no SDL3 needed)
 zig build test-headless
 
-# ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
+# ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI);
+# add `-- --strobe-metrics` to print exact draw-call and size counters on stdout
 zig build bench
 
 # Build freestanding kiln-core and kiln-behaviors for wasm32-freestanding (mvp + generic+simd128, zero imports)

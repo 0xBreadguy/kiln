@@ -18,6 +18,7 @@ kiln/
 ├── AGENTS.md                        # Repository rules for AI coding agents (CLAUDE.md / GEMINI.md point here; not packaged)
 ├── CONTRIBUTING.md                  # Local checks and guidelines (not packaged)
 ├── .github/                         # Not packaged: CI and release workflows (`workflows/ci.yml`, `workflows/release.yml`), PR template, brand assets (README banner, square mark, small-size icon, social preview)
+├── strobe.json                      # strobe build settings for `perf/` (`bench-bin` step, `kiln-bench` binary; not packaged)
 ├── deps/
 │   ├── clay.h                       # Patched Clay v0.14
 │   ├── clay_impl.c                  # C11 implementation, ABI-safe MeasureText trampoline, context detach
@@ -84,8 +85,8 @@ kiln/
 │       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
-│   ├── bench.zig                    # ReleaseFast benchmarks; gates correctness, quality, and draw counts, not elapsed time (`zig build bench`)
-│   ├── lint.zig                     # Zero-dependency Zig AST static analyzer (`zig build lint`)
+│   ├── bench.zig                    # ReleaseFast benchmarks; gates correctness, quality, and draw counts, not elapsed time (`zig build bench`, `bench-bin`; `--strobe-metrics`)
+│   ├── lint.zig                     # Zero-dependency Zig AST static analyzer: function size, unions, Android TLS, GL hot paths (`zig build lint`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
 │   ├── behaviors_wasm_smoke.zig     # Zero-import wasm32-freestanding smoke probe (`zig build smoke-behaviors`)
 │   └── android_smoke.zig            # Android NDK PIC static-lib smoke + GPU-path TLS probe (`zig build smoke-android`)
@@ -98,8 +99,16 @@ kiln/
 │   ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
 │   ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
 │   └── gpu_checks_tex_banding.zig   # Headless GPU checks for TextureCache uploads/mipmaps/ETC2 gate and dark-gradient dithering
-└── test/
-    └── consumer/                    # External project built against the packaged tarball (`test/consumer/check.sh`; not packaged)
+├── perf/                            # Not packaged
+│   └── kiln.bench.ts                # strobe cases for the `readback`, `eac`, `png`, `ui`, and `ext` suites of `kiln-bench`
+└── test/                            # Not packaged
+    ├── property_tests.zig           # Seeded property tests: JSON scanner differential, behaviors, LZ4 / EAC-R11 / KLA1 (`zig build test`)
+    ├── mcp_stdio_pipe_test.zig      # `McpServer.runStdio` over real pipes with a subprocess and a live socket (`zig build test`)
+    ├── mcp_stdio_child.zig          # MCP server subprocess spawned by `mcp_stdio_pipe_test.zig`
+    ├── tear/
+    │   ├── host.zig                 # CPU-only `AgentSession` host for tear (`zig build tear-host`)
+    │   └── session.tear.ts          # Model test over seeded NDJSON command sequences
+    └── consumer/                    # External project built against the packaged tarball (`test/consumer/check.sh`)
 ```
 
 ---
@@ -115,9 +124,11 @@ Kiln exports separate Zig modules from `build.zig` so consumers pay zero bytes a
   - Native-only namespaces: `kiln.layout.{clay,custom,semantics}`, `kiln.gfx.*`, `kiln.text.{atlas,wrap}`, `kiln.host.*`, `kiln.headless.{egl,readback,png,session,cpu_driver,driver}`, and `kiln.pool`.
 - **`kiln-behaviors` (`src/behaviors.zig`, opt-in):** Pure, zero-rendering, libc-free interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`) that leave target/libc unset like `kiln-core` and verify with zero host imports on `wasm32-freestanding` via `zig build smoke-behaviors`.
 - **`kiln-agent` (`src/agent.zig`, opt-in):** Live desktop/host agent attachment over per-user `0o700`/`0o600` Unix-domain sockets (`LiveSocketServer.pollOnce` with strictly non-blocking `POLL.OUT`-buffered writes, configurable `max_line_bytes` defaulting to 1 MiB and hard-capped at 16 MiB, bounded per-client outbound queues via `max_outbuf_bytes` auto-scaling up to 32 MiB, monotonic stall deadlines via `write_timeout_ms`, symmetric `/tmp/ka-<uid>` long-path fallback, post-`fchmod` / `fstatat(AT_SYMLINK_NOFOLLOW)` directory and socket-node mode/UID verification across server init, `discoverSocket`, `cleanupStaleSockets`, and `sendLine` / `sendLineWithOptions` returning `error.InsecureSocket` on policy violations, plus `SO_PEERCRED` / `getpeereid` peer-UID verification on connect and accept) plus an embeddable stdio JSON-RPC 2.0 MCP server (`McpServer`) with optional `initialize` `instructions`, configurable `max_line_bytes`, built-in `kiln_*` tools, and consumer-registered `CustomTool` handlers with top-level `"ok":false` and structured-error `isError` propagation. MCP checks the JSON-RPC version, object parameters, and each built-in tool's arguments before dispatch. Its line limit also bounds raw tool results before JSON escaping, excluding a final LF or CRLF. Oversized results return `ResponseTooLong`. Socket transports may override their result limit. Never imported by `kiln` or `kiln-core`.
+  - **Reply framing:** a socket reply ends with LF. If the host closes the connection first, `sendLine` / `sendLineWithOptions` return `error.UnexpectedEof` and discard the partial reply. The server resumes its LF search where the previous read ended, so the total pump cost of a long request is linear in its length.
+  - **MCP configuration:** `CustomTool` names must be non-empty, unique, and different from the built-in `kiln_*` tools. `processLine`, `runStream`, and `runStdio` return `error.InvalidConfig` otherwise, before processing any input. `ServerConfig.server_version` defaults to the `.version` in `build.zig.zon`.
   - **Socket location:** each live instance binds `<dir>/<app>-<pid>.sock`, where `<dir>` is `$XDG_RUNTIME_DIR/kiln-agent` when set and `/tmp/kiln-agent-<uid>` otherwise. macOS does not set `XDG_RUNTIME_DIR`, so sockets land in `/tmp/kiln-agent-<uid>/` rather than `$TMPDIR`. The server accepts up to `MAX_CLIENTS` (8) concurrent clients.
   - **Desktop wake and presentation:** `socket.Waker` runs one background thread that blocks in `poll` on a snapshot of the listener and client descriptors handed over a pipe by `waker.arm(&server)`, which the host calls right before it sleeps. On new work or an expiring stalled-writer deadline it calls the supplied `wake` function once (e.g. `kiln.host.sdl3.pushWakeEvent`, which pushes an event type registered at window init so `DesktopWindow.nextEvent` returns `null`; app event filters must pass it) and sleeps until re-armed. It shares no memory with the server and never touches its sockets. Hosts without SDL can block on `server.waitForWork(timeout_ms)` directly. Always pump the server after a wake. `DesktopWindow.swapBuffers` skips the vsync swap while `isOccluded()` (hidden, minimized or occluded) and waits up to 16 ms for events instead, so an occluded loop stays paced.
-  - **Host pumping:** `pollOnce` serves agents only when the host calls it. If the host calls it once per frame and the frame loop blocks (for example in a vsync `swapBuffers` on an occluded or locked macOS window), connections pile up in the listen backlog. Clients distinguish missing endpoints (`SocketNotFound`), refused connections (`ConnectionRefused`), and connect/write/read deadlines. Built-in MCP tool errors include the socket path, a cause, and `socket_not_found` or `host_unresponsive` for these cases. On accept the server requests a larger kernel send buffer when needed, capped by the per-client queue limit, write budget and 512 KiB. Kernel limits can reduce the available buffer. Each pump tries up to 32 non-blocking sends and `write_budget_bytes` (default 512 KiB) per client, including fresh responses. Call `hasPendingWrites()` to schedule a follow-up pump when a reader or budget limits progress.
+  - **Host pumping:** `pollOnce` serves agents only when the host calls it. If the host calls it once per frame and the frame loop blocks (for example in a vsync `swapBuffers` on an occluded or locked macOS window), connections pile up in the listen backlog. Clients distinguish missing endpoints (`SocketNotFound`), refused connections (`ConnectionRefused`), connect/write/read deadlines, and replies cut off before LF (`UnexpectedEof`). For these cases built-in MCP tools return `isError: true` with the socket path, a cause, and `socket_not_found` for a missing endpoint or `host_unresponsive` for the rest. On accept the server requests a larger kernel send buffer when needed, capped by the per-client queue limit, write budget and 512 KiB. Kernel limits can reduce the available buffer. Each pump tries up to 32 non-blocking sends and `write_budget_bytes` (default 512 KiB) per client, including fresh responses. Call `hasPendingWrites()` to schedule a follow-up pump when a reader or budget limits progress.
 
 ---
 
@@ -373,6 +384,22 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 All `png` paths accepted by `snapshot` and `export_frame` are confined to `SessionConfig.output_dir` (default `null` = current working directory, opened and pinned as an OS directory descriptor at `HeadlessDriver.init()` via `pinOutputDir()` with `follow_symlinks = false` so subsequent `chdir` calls cannot relocate the jail).
 
 `validateSafeRelativePath()` and `writeBytesAtomicInDir()` reject empty or >512-byte paths, absolute paths, `.` / `..` / empty segments, backslashes, `:` drive prefixes, NUL bytes, and intermediate directory symlinks with `error.UnsafeOutputPath` (`{"ok":false,"error":"UnsafeOutputPath"}`). Valid writes create an exclusive sibling temp file and atomically rename it into place, replacing any existing file at that relative path — point `SessionConfig.output_dir` at a dedicated capture directory (such as `"captures"` or a temporary folder) rather than a project root containing source assets.
+
+### Static Analysis, Model Tests, and Benchmarks
+
+- **`kiln-lint` (`tools/lint.zig`, `zig build lint`):** Checks production code in `src/`, skipping `test` blocks. A `// kiln-lint: allow(<rule>)` comment on the same or preceding line exempts one use.
+
+  | Rule | Rejects |
+  | --- | --- |
+  | `max-fn-lines`, `max-fn-branches`, `max-fn-nesting` | Functions over 75 lines, 15 branches, or 4 control-flow nesting levels |
+  | `no-bare-union` | Unions that are neither `extern`, `packed`, nor discriminated |
+  | `no-debug-print` | `std.debug.print` |
+  | `no-threadlocal` | Zig `threadlocal` |
+  | `no-android-tls-std` | `std.Io.Threaded` and `getCurrentId`, which use native ELF TLS, in Android-reachable files: `src/{layout,gfx,text,behaviors,json}/`, `src/host/host.zig`, and `src/{root,core,motion,loop,tmp_name}.zig` |
+  | `no-gl-get-error-hot` | `glGetError` in `src/gfx/{renderer,textures,pass,viewport}.zig` |
+
+- **Protocol model test (`test/tear/`):** `zig build tear-host` installs `kiln-tear-host`, a CPU-only `AgentSession` host with a synthetic clock and PNG sink. `tear test test/tear/session.tear.ts` drives it with seeded command sequences and checks privacy redaction, policy refusals, modal occlusion, batch-hook pairing, clock monotonicity, and state restoration after `export_frame`.
+- **Benchmarks (`tools/bench.zig`):** `zig build bench` runs every suite, or one of `readback`, `eac`, `png`, `ui`, and `ext`. `--strobe-metrics` also writes exact draw-call, PNG-size, and EAC counters to stdout as `strobe:metric <name>=<value>` lines. `zig build bench-bin` installs `kiln-bench` without running it. `strobe.json` and `perf/kiln.bench.ts` use that binary to compare builds with [strobe](https://github.com/anomalyco/strobe).
 
 ---
 

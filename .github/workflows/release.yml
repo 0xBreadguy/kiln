@@ -323,8 +323,14 @@ jobs:
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
 
+      - name: Build and run starter examples
+        run: zig build examples
+
       - name: Headless CGL GPU verification (Debug, SDL3-free)
         run: zig build test-headless
+
+      - name: Headless CGL GPU verification (ReleaseFast, SDL3-free)
+        run: zig build -Doptimize=ReleaseFast test-headless
 
       - name: SDL3 demo build (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast build-demo

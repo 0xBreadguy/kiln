@@ -24,6 +24,12 @@ zig build lint -- --stats
 zig build test
 zig build -Doptimize=ReleaseFast test
 
+# Build and run the pure-CPU starter examples (minimal_ui, controls_inspector)
+zig build examples
+
+# Model test of the AgentSession NDJSON protocol on a CPU-only host (requires the `tear` CLI)
+zig build tear-host && tear test test/tear/session.tear.ts
+
 # Headless EGL (Linux) / CGL (macOS) GPU verification suite (no SDL3 needed)
 zig build test-headless
 zig build -Doptimize=ReleaseFast test-headless
@@ -34,6 +40,10 @@ zig build smoke-behaviors
 
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench
+
+# Install kiln-bench without running it, then run each suite once under strobe (requires the `strobe` CLI)
+zig build bench-bin
+strobe bench perf/kiln.bench.ts --head . --check
 
 # Packaged-tarball consumer check: exported modules, baker, wasm32, both starters, notices, and README version
 test/consumer/check.sh
@@ -81,7 +91,11 @@ Do not break these without an explicit requirement and updated tests:
 7. **Enforced AST static analysis (`tools/lint.zig`, `zig build lint`):**
    - Every production function in `src/` must stay within `<= 75` lines, `<= 15` branches (`if`/`switch`/`catch`/`orelse`), and `<= 4` control-flow nesting levels.
    - Non-`extern`, non-`packed` unions must be discriminated unions (`union(enum)` / `union(Tag)`), never bare `union`.
-   - `std.debug.print` in `src/`, Zig `threadlocal` outside explicitly annotated host-only pool/PNG scratch, and `glGetError()` in hot `renderer.zig`/`textures.zig` paths are rejected unless explicitly annotated with `// kiln-lint: allow(<rule>)`.
+   - These are rejected unless explicitly annotated with `// kiln-lint: allow(<rule>)`:
+     - `no-debug-print`: `std.debug.print` in `src/`.
+     - `no-threadlocal`: Zig `threadlocal` (only the host-only pool and PNG scratch are annotated).
+     - `no-android-tls-std`: `std.Io.Threaded` and `getCurrentId` in Android-reachable `src/` files (layout, gfx, text, behaviors, json, and the shared root modules).
+     - `no-gl-get-error-hot`: `glGetError()` in `src/gfx/{renderer,textures,pass,viewport}.zig`.
 
 ## Documentation & repository hygiene
 
