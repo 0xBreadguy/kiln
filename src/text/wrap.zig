@@ -95,6 +95,71 @@ fn trimTrailingEllipsisPunct(s: []const u8) usize {
     return cut;
 }
 
+/// Largest of `size, size - 2, ..., min_size` whose measured width does not exceed `max_w`, else the
+/// last candidate. Width is linear in size only while the baked face and tracking stay the same
+/// (subset coverage differs per face and `auto_tracking` is arbitrary), so bisect within those runs.
+fn largestFittingSize(atlas: *const TextAtlas, s: []const u8, font_id: u16, size: u16, min_size: u16, max_w: f32) struct { size: u16, width: f32 } {
+    const Candidates = struct {
+        size: u16,
+        span: u32,
+
+        fn at(c: @This(), step: u32) u16 {
+            return c.size - @as(u16, @intCast(@min(2 * step, c.span)));
+        }
+    };
+    const candidates = Candidates{ .size = size, .span = size -| min_size };
+    const last = (candidates.span + 1) / 2;
+    var lo: u32 = 0;
+    while (true) {
+        const lo_width = atlas.measureText(s, font_id, candidates.at(lo), 0).width;
+        if (!(lo_width > max_w)) return .{ .size = candidates.at(lo), .width = lo_width };
+
+        const run = atlas.pickFace(font_id, candidates.at(lo));
+        var hi = lo;
+        while (hi < last) : (hi += 1) {
+            const next = atlas.pickFace(font_id, candidates.at(hi + 1));
+            if (next.face != run.face or next.tracking != run.tracking) break;
+        }
+        var hi_width = if (hi > lo) atlas.measureText(s, font_id, candidates.at(hi), 0).width else lo_width;
+        if (hi_width <= max_w) {
+            // Invariant: `lo` overflows and `hi` fits.
+            while (hi - lo > 1) {
+                const mid = lo + (hi - lo) / 2;
+                const mid_width = atlas.measureText(s, font_id, candidates.at(mid), 0).width;
+                if (mid_width <= max_w) {
+                    hi = mid;
+                    hi_width = mid_width;
+                } else lo = mid;
+            }
+            return .{ .size = candidates.at(hi), .width = hi_width };
+        }
+        if (hi == last) return .{ .size = candidates.at(last), .width = hi_width };
+        lo = hi + 1;
+    }
+}
+
+const ELLIPSIS = "\u{2026}";
+
+/// Byte length of the longest codepoint-aligned prefix that fits `max_w` with an ellipsis appended.
+/// U+2026 resets kerning, so the combined advance is exactly prefix advance + ellipsis advance.
+fn ellipsisPrefixLen(empty: TextAtlas.LineMeasure, s: []const u8, max_w: f32) usize {
+    if (!(max_w >= 0.0)) return 0;
+    // `@ceil(advance) <= max_w` is `advance <= @floor(max_w)`: round once here, not per codepoint.
+    const limit = @floor(max_w);
+    var ellipsis_line = empty;
+    ellipsis_line.extend(ELLIPSIS);
+    var line = empty;
+    var end: usize = 0;
+    while (end < s.len) {
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[end]) catch 1;
+        const next = @min(s.len, end + seq_len);
+        line.extend(s[end..next]);
+        if (line.advance + ellipsis_line.advance > limit) break;
+        end = next;
+    }
+    return end;
+}
+
 /// Shrinks `size` toward `min_size` (2 px steps) until `s` fits `max_w`, then ellipsizes on a
 /// UTF-8 boundary in a single O(L) linear pass.
 pub fn fitText(
@@ -106,40 +171,15 @@ pub fn fitText(
     min_size: u16,
     max_w: f32,
 ) FittedText {
-    var sz = size;
-    var width = atlas.measureText(s, font_id, sz, 0).width;
-    while (sz > min_size and width > max_w) {
-        sz -= @min(2, sz - min_size);
-        width = atlas.measureText(s, font_id, sz, 0).width;
-    }
-    if (width <= max_w) return .{ .text = s, .size = sz };
+    const fit = largestFittingSize(atlas, s, font_id, size, min_size, max_w);
+    if (fit.width <= max_w) return .{ .text = s, .size = fit.size };
 
-    const ellipsis = "\u{2026}";
-    var ell_line = atlas.lineMeasure(font_id, sz, 0);
-    ell_line.extend(ellipsis);
-    const ell_adv = ell_line.advance;
-
-    // Single-pass linear scan: U+2026 resets kerning, so total advance is exact `line.advance + ell_adv`.
-    var line = atlas.lineMeasure(font_id, sz, 0);
-    var pos: usize = 0;
-    var best_end: usize = 0;
-    while (pos < s.len) {
-        const seq_len: usize = std.unicode.utf8ByteSequenceLength(s[pos]) catch 1;
-        const next_pos = @min(s.len, pos + seq_len);
-        line.extend(s[pos..next_pos]);
-        if (@ceil(@max(line.advance + ell_adv, 0.0)) <= max_w) {
-            best_end = next_pos;
-        } else {
-            break;
-        }
-        pos = next_pos;
-    }
-
-    const best = trimTrailingEllipsisPunct(s[0..best_end]);
-    const out = allocator.alloc(u8, best + ellipsis.len) catch return .{ .text = ellipsis, .size = sz };
-    if (best > 0) @memcpy(out[0..best], s[0..best]);
-    @memcpy(out[best..][0..ellipsis.len], ellipsis);
-    return .{ .text = out, .size = sz };
+    const prefix_len = ellipsisPrefixLen(atlas.lineMeasure(font_id, fit.size, 0), s, max_w);
+    const best = trimTrailingEllipsisPunct(s[0..prefix_len]);
+    const out = allocator.alloc(u8, best + ELLIPSIS.len) catch return .{ .text = ELLIPSIS, .size = fit.size };
+    @memcpy(out[0..best], s[0..best]);
+    @memcpy(out[best..], ELLIPSIS);
+    return .{ .text = out, .size = fit.size };
 }
 
 test "utf8Floor never splits multi-byte UTF-8 codepoints" {

@@ -356,6 +356,8 @@ pub fn build(b: *std.Build) void {
     run_bench.addPassthruArgs();
     const bench_step = b.step("bench", "Run ReleaseFast benchmark & correctness suite");
     bench_step.dependOn(&run_bench.step);
+    const bench_bin_step = b.step("bench-bin", "Install kiln-bench without running it (built once by strobe.json)");
+    bench_bin_step.dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
 
     // 7. `zig build smoke-core` & `smoke-behaviors` — wasm32-freestanding, no libc, no imports.
     const smoke_optimize: std.lang.Optimize = if (optimize == .debug) .small else optimize;
