@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository instructions for AI coding agents working on **Kiln** (`v1.1.2`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
+Repository instructions for AI coding agents working on **Kiln**. `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
 
 ## Project overview
 
@@ -35,7 +35,7 @@ zig build smoke-behaviors
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench
 
-# Packaged-tarball consumer check: exported modules, baker, wasm32, and both starters
+# Packaged-tarball consumer check: exported modules, baker, wasm32, both starters, notices, and README version
 test/consumer/check.sh
 
 # Default install (`kiln-bake-atlas` + `kiln-headless-verify`)
@@ -87,5 +87,5 @@ Do not break these without an explicit requirement and updated tests:
 
 - **No planning documents in the repository:** Do not commit roadmaps, milestone plans, extraction plans, RFC scratchpads, or `Proposed` design notes. Keep `README.md` and `ARCHITECTURE.md` strictly current-state.
 - **Keep repo public-clean:** Never commit secrets, personal emails/paths, local environment references, dead files, or unexplained references to private downstream projects.
-- **Preserve third-party licensing:** Keep root [LICENSE](LICENSE) (MIT), [assets/fonts/OFL.txt](assets/fonts/OFL.txt) (SIL OFL 1.1), the altered-source header + zlib/libpng license in `deps/clay.h`, and the MIT/public-domain notice in `deps/stb_truetype.h` intact.
+- **Preserve third-party licensing:** Keep root [LICENSE](LICENSE) (MIT), [assets/fonts/OFL.txt](assets/fonts/OFL.txt) (SIL OFL 1.1), the altered-source header + zlib/libpng license in `deps/clay.h`, and the MIT/public-domain notice in `deps/stb_truetype.h` intact. Update [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) in the same change whenever a bundled component, its version, or its Kiln patches change.
 - **Update docs when contracts change:** If you add/remove files, build steps, public types, or NDJSON fields, update `README.md` and `ARCHITECTURE.md` in the same change.

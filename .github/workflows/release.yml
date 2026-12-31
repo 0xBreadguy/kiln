@@ -1,0 +1,489 @@
+# Kiln release pipeline (Zig source package).
+#
+#   git push origin vX.Y.Z                         -> verify, package, attest, publish
+#   Actions -> Release -> Run workflow (no tag)    -> dry run: verify and package, publish nothing
+#   Actions -> Release -> Run workflow (tag=vX.Y.Z) -> republish an existing tag
+#
+# Assets: kiln-vX.Y.Z.tar.gz (exactly what `zig fetch` keeps, so it has the same package hash as the
+# git tag) and SHA256SUMS.txt. To ship hand-written notes, save a draft release for the tag first.
+# The verify jobs mirror ci.yml; change both together.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to republish, e.g. v1.2.3. Leave empty for a dry run that publishes nothing."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# `github.ref_name` is the branch on a dispatch, so it only identifies the tag on a push.
+concurrency:
+  group: release-${{ inputs.tag || (github.event_name == 'push' && github.ref_name) || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    name: Resolve release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      make_latest: ${{ steps.resolve.outputs.make_latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history and every tag, for the `latest` comparison
+          persist-credentials: false
+
+      - name: Resolve tag, commit, version, and release flags
+        id: resolve
+        env:
+          LC_ALL: C
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+              || { echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-prerelease]"; exit 1; }
+            publish=true
+            sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          else
+            publish=false
+            sha="$GITHUB_SHA"
+          fi
+
+          version="$(git show "$sha:build.zig.zon" | sed -nE 's/^ *\.version = "([^"]+)",$/\1/p')"
+          [[ -n "$version" ]] || { echo "::error::no .version in build.zig.zon at $sha"; exit 1; }
+          if [[ "$publish" == true && "$TAG" != "v$version" ]]; then
+            echo "::error::tag $TAG does not match build.zig.zon version $version"; exit 1
+          fi
+
+          git tag --list 'v*' > "$RUNNER_TEMP/tags"
+          flags="$(python3 - "$TAG" "$RUNNER_TEMP/tags" <<'PY'
+          import re
+          import sys
+
+          ID = r"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          NUM = r"(0|[1-9][0-9]*)"
+          SEMVER = re.compile(rf"v{NUM}\.{NUM}\.{NUM}(?:-({ID}(?:\.{ID})*))?")
+
+          def key(tag):
+              """SemVer 2.0 precedence, or None when `tag` is not SemVer."""
+              m = SEMVER.fullmatch(tag)
+              if not m:
+                  return None
+              pre = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in (m[4] or "").split(".") if p]
+              return (int(m[1]), int(m[2]), int(m[3])), not pre, pre
+
+          tag, tags_file = sys.argv[1:]
+          prerelease = latest = False
+          if tag:
+              mine = key(tag)
+              if mine is None:
+                  sys.exit(f"::error::tag {tag!r} is not valid SemVer")
+              stable = [k for k in map(key, open(tags_file).read().split()) if k and k[1]]
+              prerelease = not mine[1]
+              latest = not prerelease and mine >= max(stable, default=mine)
+          print(f"is_prerelease={str(prerelease).lower()}")
+          print(f"make_latest={str(latest).lower()}")
+          PY
+          )"
+
+          {
+            echo "sha=$sha"
+            echo "tag=$TAG"
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "$flags"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  verify-linux:
+    name: Verify Linux (x86_64, Mesa EGL / GLES3)
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: ${{ needs.setup.outputs.publish != 'true' }}
+
+      - name: Check formatting (zig fmt)
+        run: zig fmt --check build.zig build.zig.zon src tools examples test
+
+      - name: AST lint gate (kiln-lint)
+        run: zig build lint -- --stats
+
+      - name: Install Mesa EGL / GLES3 deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl1-mesa-dev libgles2-mesa-dev libgl1-mesa-dri
+
+      - name: Unit tests & KLA1 atlas bake (Debug)
+        run: zig build test
+
+      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test
+
+      - name: Packaged consumer check
+        run: test/consumer/check.sh
+
+      - name: Starter examples
+        run: zig build examples
+
+      - name: Headless EGL GPU verification (Debug, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build test-headless
+
+      - name: Headless EGL GPU verification (ReleaseFast, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build -Doptimize=ReleaseFast test-headless
+
+      - name: Benchmark & correctness gates (ReleaseFast, Mesa llvmpipe)
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: surfaceless
+        run: zig build -Doptimize=ReleaseFast bench
+
+  verify-wasm:
+    name: Verify wasm32-freestanding (mvp + simd128, no libc)
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: ${{ needs.setup.outputs.publish != 'true' }}
+
+      - name: Build kiln-core & kiln-behaviors wasm smoke (mvp + generic+simd128)
+        run: |
+          zig build smoke-core
+          zig build smoke-behaviors
+
+      - name: Zero imports + probe() executes for every namespace
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const [f, want] of [
+              ["zig-out/wasm/kiln_core_smoke_mvp.wasm", 0xff],
+              ["zig-out/wasm/kiln_core_smoke_simd128.wasm", 0xff],
+              ["zig-out/wasm/kiln_behaviors_smoke_mvp.wasm", 0x1f],
+              ["zig-out/wasm/kiln_behaviors_smoke_simd128.wasm", 0x1f],
+            ]) {
+              const mod = new WebAssembly.Module(fs.readFileSync(f));
+              const imports = WebAssembly.Module.imports(mod);
+              if (imports.length !== 0) throw new Error(`${f}: unexpected imports ${JSON.stringify(imports)}`);
+              const { probe } = new WebAssembly.Instance(mod, {}).exports;
+              for (const seed of [0, 1, 7, 12345, 0xffffffff]) {
+                const got = probe(seed) >>> 0;
+                if (got !== want) throw new Error(`${f}: probe(${seed}) = 0x${got.toString(16)}, want 0x${want.toString(16)}`);
+              }
+              console.log(`${f}: 0 imports, probe() = 0x${want.toString(16)}`);
+            }
+          '
+
+  verify-android:
+    name: Verify Android NDK (aarch64 + armv7a, API 28)
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: ${{ needs.setup.outputs.publish != 'true' }}
+
+      - name: Build, link (-shared -z defs + GLESv3), and inspect TLS / float ABI (aarch64 + armv7a)
+        run: |
+          set -euo pipefail
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:?}}"
+          tc="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          check_abi() {
+            local target="$1" cpu="$2" clang_target="$3" arm32="$4"
+            echo "::group::Android $target ($cpu)"
+            zig build smoke-android -Dtarget="$target" -Dcpu="$cpu" -Dandroid_ndk="$ndk"
+
+            local lib so
+            lib="$(realpath zig-out/lib/libkiln_android_smoke.a)"
+            so="$PWD/zig-out/libkiln_android_smoke_${clang_target}.so"
+            "$tc/clang" --target="$clang_target" -shared -Wl,-z,defs -o "$so" \
+              -Wl,--whole-archive "$lib" -Wl,--no-whole-archive -lm -lGLESv3 -lEGL
+
+            local dyn all objs obj obj_sections obj_relocs clay_obj so_segments so_dynsyms clay_undef
+            dyn=$("$tc/llvm-nm" -D --defined-only "$so")
+            grep -q ' T kiln_android_smoke_probe$' <<<"$dyn" || { echo "::error::$target: kiln_android_smoke_probe not exported"; exit 1; }
+            # The renderer probe keeps the GPU path (ProgramCache disk cache, atlas, render) in the gate.
+            grep -q ' T kiln_android_smoke_render$' <<<"$dyn" || { echo "::error::$target: kiln_android_smoke_render not exported"; exit 1; }
+            all=$("$tc/llvm-nm" "$so")
+            grep -qE '__emutls_v\.Clay__currentContext|__emutls_get_address' <<<"$all" || { echo "::error::$target: Clay__currentContext is not emulated TLS"; exit 1; }
+
+            objs="$(mktemp -d)"
+            (cd "$objs" && "$tc/llvm-ar" x "$lib")
+            clay_obj="$(find "$objs" -name '*clay_impl*.o' -print -quit)"
+            [ -n "$clay_obj" ] || { echo "::error::$target: clay_impl object missing from archive"; ls "$objs"; exit 1; }
+            # Every archive object (Clay C and Zig): bionic only supports ELF TLS from API 29, and
+            # Zig 0.17.1 lowers Zig `threadlocal`s (`std.Thread.getCurrentId`, `std.Io.Threaded`) to native TLS.
+            # Capture tool output first: `tool | grep -q` under pipefail can SIGPIPE and hide a hit.
+            for obj in "$objs"/*.o; do
+              obj_sections=$("$tc/llvm-readelf" -SW "$obj")
+              if grep -qE '\.t(data|bss)' <<<"$obj_sections"; then
+                echo "::error::$target: native TLS section in $(basename "$obj")"
+                "$tc/llvm-readelf" -sW "$obj" | grep ' TLS ' || true
+                exit 1
+              fi
+              obj_relocs=$("$tc/llvm-readelf" -rW "$obj")
+              if grep -q 'TLS' <<<"$obj_relocs"; then
+                echo "::error::$target: TLS relocations in $(basename "$obj")"
+                grep 'TLS' <<<"$obj_relocs" || true
+                exit 1
+              fi
+            done
+            # bionic < API 29 refuses to load a shared object with a PT_TLS segment.
+            so_segments=$("$tc/llvm-readelf" -lW "$so")
+            if grep -q ' TLS ' <<<"$so_segments"; then echo "::error::$target: PT_TLS segment in shared object"; exit 1; fi
+            # __tls_get_addr is absent from the API 28 libc stub (present from API 29).
+            so_dynsyms=$("$tc/llvm-readelf" --dyn-syms -W "$so")
+            if grep -q '__tls_get_addr' <<<"$so_dynsyms"; then echo "::error::$target: __tls_get_addr import in shared object"; exit 1; fi
+            if [ "$arm32" = 1 ]; then
+              clay_undef=$("$tc/llvm-nm" -u "$clay_obj")
+              if grep -qE '__aeabi_f(add|sub|mul|div|cmp)' <<<"$clay_undef"; then
+                echo "::error::$target: Clay object uses soft-float __aeabi_f* libcalls"; exit 1
+              fi
+            fi
+            rm -rf "$objs"
+            echo "OK: $so"
+            "$tc/llvm-readelf" -h "$so"
+            echo "::endgroup::"
+          }
+
+          check_abi aarch64-linux-android.28 baseline aarch64-linux-android28 0
+          check_abi arm-linux-androideabi.28 baseline+v7a armv7a-linux-androideabi28 1
+
+  verify-macos:
+    name: Verify macOS (arm64, OpenGL 4.1 Core + CGL + SDL3)
+    needs: setup
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: ${{ needs.setup.outputs.publish != 'true' }}
+
+      - name: Install SDL3 via Homebrew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install sdl3
+
+      - name: Unit tests & KLA1 atlas bake (Debug)
+        run: zig build test
+
+      - name: Unit tests & KLA1 atlas bake (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast test
+
+      - name: Headless CGL GPU verification (Debug, SDL3-free)
+        run: zig build test-headless
+
+      - name: SDL3 demo build (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast build-demo
+
+      - name: Headless CGL GPU verification via the demo (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast demo -- --verify-headless
+
+      - name: Benchmark & correctness gates (ReleaseFast, CGL)
+        run: zig build -Doptimize=ReleaseFast bench
+
+  package:
+    name: Package source tarball
+    needs: [setup, verify-linux, verify-wasm, verify-android, verify-macos]
+    # Plain `needs:` propagates skips; require every gate to have actually succeeded.
+    if: >-
+      always() && !cancelled() &&
+      needs.setup.result == 'success' &&
+      needs.verify-linux.result == 'success' &&
+      needs.verify-wasm.result == 'success' &&
+      needs.verify-android.result == 'success' &&
+      needs.verify-macos.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      package_hash: ${{ steps.build.outputs.package_hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.setup.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: ${{ needs.setup.outputs.publish != 'true' }}
+
+      - name: Build deterministic tarball, verify `zig fetch`, and checksum
+        id: build
+        env:
+          LC_ALL: C
+          SHA: ${{ needs.setup.outputs.sha }}
+          VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]] || { echo "::error::checkout is not $SHA"; exit 1; }
+          name="kiln-v$VERSION"
+          work="$(mktemp -d)"
+          export ZIG_GLOBAL_CACHE_DIR="$work/cache"
+          mkdir -p dist "$work/fetch" "$work/unpacked"
+
+          # Let Zig apply `.paths`: fetch the whole commit, then repack only the files it kept.
+          git archive --format=tar --output="$work/commit.tar" "$SHA"
+          hash="$(cd "$work/fetch" && zig fetch "$work/commit.tar")"
+          [[ "$hash" == "kiln-$VERSION-"* ]] || { echo "::error::unexpected package hash '$hash'"; exit 1; }
+          tar -xzf "$ZIG_GLOBAL_CACHE_DIR/p/$hash.tar.gz" -C "$work/unpacked"
+          mv "$work/unpacked/$hash" "$work/unpacked/$name"
+
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$SHA")"
+          tar --create --format=gnu --sort=name --mtime="@${SOURCE_DATE_EPOCH}" \
+            --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
+            --file="$work/$name.tar" -C "$work/unpacked" "$name"
+          gzip -n -9 < "$work/$name.tar" > "dist/$name.tar.gz"
+
+          # The release tarball must resolve to the same package as the tagged commit.
+          release_hash="$(cd "$work/fetch" && zig fetch "$GITHUB_WORKSPACE/dist/$name.tar.gz")"
+          [[ "$release_hash" == "$hash" ]] \
+            || { echo "::error::tarball hash $release_hash differs from commit hash $hash"; exit 1; }
+
+          tar -tzf "dist/$name.tar.gz" > "$work/contents"
+          for f in LICENSE THIRD_PARTY_NOTICES.md assets/fonts/OFL.txt; do
+            grep -qxF "$name/$f" "$work/contents" || { echo "::error::tarball is missing $f"; exit 1; }
+          done
+
+          cd dist
+          sha256sum -- *.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          echo "package_hash=$hash" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $name"
+            echo "Commit \`$SHA\`, Zig package hash \`$hash\`"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kiln-source-package
+          path: dist/
+          if-no-files-found: error
+          overwrite: true # a re-run job replaces its earlier upload
+
+  publish:
+    name: Attest and publish GitHub release
+    needs: [setup, verify-linux, verify-wasm, verify-android, verify-macos, package]
+    if: >-
+      always() && !cancelled() &&
+      needs.setup.result == 'success' &&
+      needs.verify-linux.result == 'success' &&
+      needs.verify-wasm.result == 'success' &&
+      needs.verify-android.result == 'success' &&
+      needs.verify-macos.result == 'success' &&
+      needs.package.result == 'success' &&
+      needs.setup.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kiln-source-package
+          path: dist
+
+      - name: Verify checksums and that the tag has not moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.setup.outputs.sha }}
+          TAG: ${{ needs.setup.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check --strict SHA256SUMS.txt)
+          now="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$TAG" --jq .sha)"
+          [[ "$now" == "$SHA" ]] || { echo "::error::$TAG now points at $now, but $SHA was verified"; exit 1; }
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.setup.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.setup.outputs.is_prerelease }}
+          MAKE_LATEST: ${{ needs.setup.outputs.make_latest }}
+          PACKAGE_HASH: ${{ needs.package.outputs.package_hash }}
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag "--prerelease=$IS_PRERELEASE" "--latest=$MAKE_LATEST")
+          if gh release view "$TAG" --json tagName > /dev/null 2>&1; then
+            # Existing release or draft: replace the assets and flags, keep its notes.
+            gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" "${flags[@]}" --draft=false
+          else
+            printf -v notes '%s\n' \
+              '```bash' \
+              "zig fetch --save git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY#$TAG" \
+              '```' \
+              '' \
+              "Zig package hash: \`$PACKAGE_HASH\`"
+            gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt "${flags[@]}" \
+              --title "Kiln $TAG" --notes "$notes" --generate-notes
+          fi

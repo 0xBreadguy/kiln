@@ -1,4 +1,4 @@
-# Kiln Architecture (`v1.1.2`)
+# Kiln Architecture
 
 Reference for Kiln's package structure, module split, layout and renderer contracts, `KLA1` font pipeline, and headless verification protocol.
 
@@ -11,12 +11,13 @@ kiln/
 ├── build.zig                        # Exports `kiln`, `kiln-core`, `kiln-behaviors`, `kiln-agent`, `kiln-bake-atlas`, `addBakeAtlasStep`, `linkHeadless`, `linkDesktop`
 ├── build.zig.zon                    # Zero external Zig dependencies (Zig 0.17.1)
 ├── LICENSE
+├── THIRD_PARTY_NOTICES.md           # Provenance, Kiln alterations, and license texts for bundled components
 ├── README.md
 ├── ARCHITECTURE.md
 ├── SECURITY.md                      # Vulnerability reporting and security boundaries
 ├── AGENTS.md                        # Repository rules for AI coding agents (CLAUDE.md / GEMINI.md point here; not packaged)
 ├── CONTRIBUTING.md                  # Local checks and guidelines (not packaged)
-├── .github/                         # Not packaged: CI workflow (`workflows/ci.yml`), PR template, brand assets (README banner, square mark, small-size icon, social preview)
+├── .github/                         # Not packaged: CI and release workflows (`workflows/ci.yml`, `workflows/release.yml`), PR template, brand assets (README banner, square mark, small-size icon, social preview)
 ├── deps/
 │   ├── clay.h                       # Patched Clay v0.14
 │   ├── clay_impl.c                  # C11 implementation, ABI-safe MeasureText trampoline, context detach

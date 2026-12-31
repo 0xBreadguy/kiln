@@ -192,7 +192,7 @@ Only bake fonts you trust: `kiln-bake-atlas` parses them on your build host with
 
 Kiln is licensed under the [MIT License](LICENSE).
 
-Third-party components bundled in this repository:
+Third-party components bundled in this repository (full notices and license texts in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
 
 - **Clay v0.14** (`deps/clay.h`, patched): zlib/libpng license.
 - **stb_truetype** (`deps/stb_truetype.h`, host font baker only — never linked into target runtimes): public domain / MIT.
