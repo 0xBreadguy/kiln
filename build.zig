@@ -158,6 +158,19 @@ pub fn build(b: *std.Build) void {
     else
         createKilnModule(b, null, kiln_core_mod, b.graph.host, optimize, requested_android_api, true);
 
+    // Checkout-only protocol model. Keep the host out of the default install.
+    const tear_host = b.addExecutable(.{
+        .name = "kiln-tear-host",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/tear/host.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+    b.step("tear-host", "Install the CPU-only tear test host").dependOn(&b.addInstallArtifact(tear_host, .{}).step);
+
     const subset_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_subset_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = regular_font, .sizes = "36", .subset = "kiln?" },
         .{ .path = mono_font, .sizes = "16,64", .subset_sizes = &.{.{ .sizes = "64,32", .chars = "0123456789 -?" }} },

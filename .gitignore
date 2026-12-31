@@ -4,3 +4,4 @@ zig-out/
 !assets/**/*.png
 !.github/assets/*.png
 .DS_Store
+.tear-failures/
