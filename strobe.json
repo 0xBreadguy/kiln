@@ -1,0 +1,7 @@
+{
+  "build": {
+    "command": "zig build -Doptimize=ReleaseFast bench-bin",
+    "output": "zig-out/bin/kiln-bench"
+  },
+  "unit": "ms"
+}

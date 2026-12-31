@@ -47,6 +47,145 @@ test "KLA1 baked demo atlas loads, measures, kerns, wraps linearly, and decodes 
     try std.testing.expect(non_zero > 1000);
 }
 
+/// Reference oracle for `fitText`: tries every 2 px shrink step in order, then every prefix in order.
+fn fitTextReference(allocator: std.mem.Allocator, atlas: *const text.atlas.TextAtlas, s: []const u8, font_id: u16, size: u16, min_size: u16, max_w: f32) !text.wrap.FittedText {
+    var sz = size;
+    while (sz > min_size and atlas.measureText(s, font_id, sz, 0).width > max_w) sz -= @min(2, sz - min_size);
+    if (atlas.measureText(s, font_id, sz, 0).width <= max_w) return .{ .text = s, .size = sz };
+
+    var ellipsis = atlas.lineMeasure(font_id, sz, 0);
+    ellipsis.extend("\u{2026}");
+    var line = atlas.lineMeasure(font_id, sz, 0);
+    var end: usize = 0;
+    while (end < s.len) {
+        const next = @min(s.len, end + (std.unicode.utf8ByteSequenceLength(s[end]) catch 1));
+        line.extend(s[end..next]);
+        if (!(@ceil(@max(line.advance + ellipsis.advance, 0.0)) <= max_w)) break;
+        end = next;
+    }
+    while (end > 0) {
+        if (std.mem.endsWith(u8, s[0..end], "\u{00B7}")) {
+            end -= 2;
+        } else if (std.mem.findScalar(u8, " ,:-", s[end - 1]) != null) {
+            end -= 1;
+        } else break;
+    }
+    return .{ .text = try std.mem.concat(allocator, u8, &.{ s[0..end], "\u{2026}" }), .size = sz };
+}
+
+fn expectFitMatchesReference(arena: *std.heap.ArenaAllocator, atlas: *const text.atlas.TextAtlas, s: []const u8, font_id: u16, size: u16, min_size: u16, max_w: f32) !void {
+    _ = arena.reset(.retain_capacity);
+    const want = try fitTextReference(arena.allocator(), atlas, s, font_id, size, min_size, max_w);
+    const got = text.wrap.fitText(arena.allocator(), atlas, s, font_id, size, min_size, max_w);
+    // kiln-lint: allow(no-debug-print)
+    errdefer std.debug.print("fitText(\"{s}\", font={d}, size={d}, min={d}, max_w={d})\n", .{ s, font_id, size, min_size, max_w });
+    try std.testing.expectEqual(want.size, got.size);
+    try std.testing.expectEqualStrings(want.text, got.text);
+}
+
+/// Sweeps every width where a shrink candidate starts or stops fitting, plus a coarse grid below that.
+fn expectFitSweepMatchesReference(atlas: *const text.atlas.TextAtlas, strings: []const []const u8, font_ids: []const u16) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    // Even and odd spans, spans of 0 and 1, sizes past the largest face, below 8 px, and `size < min_size`.
+    const ranges = [_][2]u16{ .{ 28, 16 }, .{ 29, 16 }, .{ 17, 16 }, .{ 16, 16 }, .{ 12, 20 }, .{ 13, 0 }, .{ 97, 9 }, .{ 200, 70 } };
+    for (strings) |s| for (font_ids) |font_id| for (ranges) |range| {
+        const size, const min_size = range;
+        for ([_]f32{ -1.0, 0.0, 0.5, std.math.inf(f32), std.math.nan(f32) }) |max_w| {
+            try expectFitMatchesReference(&arena, atlas, s, font_id, size, min_size, max_w);
+        }
+        var sz = size;
+        while (true) {
+            const edge = atlas.measureText(s, font_id, sz, 0).width;
+            for ([_]f32{ -1.0, -0.25, 0.0, 0.25, 1.0 }) |delta| {
+                try expectFitMatchesReference(&arena, atlas, s, font_id, size, min_size, edge + delta);
+            }
+            if (sz <= min_size) break;
+            sz -= @min(2, sz - min_size);
+        }
+        const narrowest = atlas.measureText(s, font_id, sz, 0).width;
+        for (0..24) |i| {
+            try expectFitMatchesReference(&arena, atlas, s, font_id, size, min_size, narrowest * @as(f32, @floatFromInt(i)) / 24.0);
+        }
+    };
+}
+
+const FIT_STRINGS = [_][]const u8{
+    "",
+    "W",
+    "Extremely Long Title That Must Truncate Cleanly",
+    "AVAVA To. Ty, WAVE \u{2014} kerned",
+    "Caf\u{00E9} \u{00B7} \u{0141}\u{00F3}d\u{017A} \u{2014} 100% \u{00F7} \u{1F35E} na\u{00EF}ve",
+    "one, two: - \u{00B7} three -- \u{00B7}\u{00B7} four",
+    ", : - \u{00B7} ",
+    "bad \xff\xe2\x80 utf8 \xe2\x80",
+};
+
+test "fitText matches the step-by-step reference at every size and width boundary" {
+    const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    try expectFitSweepMatchesReference(atlas, &FIT_STRINGS, &.{ 0, 1, 2, text.atlas.trackedPx(1, -1.5), text.atlas.trackedPx(0, 3.0), text.atlas.trackedPx(2, -32.0) });
+}
+
+test "fitText matches the reference when width is not monotonic in size" {
+    // Size-dependent tracking: 24 px is far tighter than its neighbors, so smaller sizes are wider.
+    const Tracking = struct {
+        fn at(_: u16, size: u16) f32 {
+            return if (size % 8 == 0) -4.0 else @as(f32, @floatFromInt(size % 5)) * 0.5;
+        }
+    };
+    const tracked = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false, .auto_tracking = Tracking.at });
+    defer tracked.deinit();
+    const title = "Extremely Long Title";
+    const w24 = tracked.measureText(title, 0, 24, 0).width;
+    try std.testing.expect(tracked.measureText(title, 0, 22, 0).width > w24);
+    try std.testing.expectEqual(@as(u16, 24), text.wrap.fitText(std.testing.allocator, tracked, title, 0, 28, 18, w24).size);
+    try expectFitSweepMatchesReference(tracked, &FIT_STRINGS, &.{ 0, 1, 2 });
+
+    // Subset faces of one font alias excluded glyphs to '?', so each face has its own advances.
+    const subset = try text.atlas.TextAtlas.init(std.testing.allocator, @embedFile("subset_atlas"), .{ .upload = false, .min_space_em = 1 });
+    defer subset.deinit();
+    try expectFitSweepMatchesReference(subset, &FIT_STRINGS, &.{ 0, 1 });
+}
+
+test "fitText pins sizes, UTF-8 boundaries, and trailing punctuation trimming" {
+    const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // An exact fit keeps the size and returns the caller's slice; one pixel less takes one 2 px step.
+    const title = "Exact Boundary";
+    const w20 = atlas.measureText(title, 1, 20, 0).width;
+    const exact = text.wrap.fitText(a, atlas, title, 1, 20, 12, w20);
+    try std.testing.expectEqual(@as(u16, 20), exact.size);
+    try std.testing.expectEqual(title.ptr, exact.text.ptr);
+    try std.testing.expectEqual(@as(u16, 18), text.wrap.fitText(a, atlas, title, 1, 20, 12, w20 - 1.0).size);
+
+    // An odd span lands on min_size itself (19, 17, 16) instead of stepping past it.
+    const odd = text.wrap.fitText(a, atlas, title, 1, 19, 16, atlas.measureText(title, 1, 16, 0).width);
+    try std.testing.expectEqual(@as(u16, 16), odd.size);
+    try std.testing.expectEqualStrings(title, odd.text);
+
+    const cases = [_]struct { s: []const u8, keep: []const u8, want: []const u8 }{
+        .{ .s = "Caf\u{00E9}\u{00E9} long tail", .keep = "Caf\u{00E9}", .want = "Caf\u{00E9}\u{2026}" },
+        .{ .s = "Reel A, - \u{00B7} remainder", .keep = "Reel A, - \u{00B7} ", .want = "Reel A\u{2026}" },
+        .{ .s = "6 \u{00F7} remainder", .keep = "6 \u{00F7} ", .want = "6 \u{00F7}\u{2026}" },
+    };
+    for (cases) |case| {
+        var line = atlas.lineMeasure(2, 14, 0);
+        line.extend(case.keep);
+        line.extend("\u{2026}");
+        const got = text.wrap.fitText(a, atlas, case.s, 2, 14, 14, line.width());
+        try std.testing.expectEqualStrings(case.want, got.text);
+    }
+
+    // Allocation failure still yields a drawable ellipsis.
+    const oom = text.wrap.fitText(std.testing.failing_allocator, atlas, title, 1, 14, 14, 30.0);
+    try std.testing.expectEqualStrings("\u{2026}", oom.text);
+}
+
 test "issue #1: proportional word spaces never collapse at 12-14px and monospace stays fixed-pitch" {
     const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
     defer atlas.deinit();

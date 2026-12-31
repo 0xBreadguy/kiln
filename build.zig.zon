@@ -1,6 +1,6 @@
 .{
     .name = .kiln,
-    .version = "1.1.2",
+    .version = "1.2.0",
     .fingerprint = 0xe92737454e8eb7f5,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
@@ -14,6 +14,7 @@
         "examples",
         "skills",
         "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
         "README.md",
         "ARCHITECTURE.md",
         "SECURITY.md",

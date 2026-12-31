@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository instructions for AI coding agents working on **Kiln** (`v1.1.2`). `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
+Repository instructions for AI coding agents working on **Kiln**. `CLAUDE.md` and `GEMINI.md` point here so every agent reads the same rules.
 
 ## Project overview
 
@@ -24,6 +24,12 @@ zig build lint -- --stats
 zig build test
 zig build -Doptimize=ReleaseFast test
 
+# Build and run the pure-CPU starter examples (minimal_ui, controls_inspector)
+zig build examples
+
+# Model test of the AgentSession NDJSON protocol on a CPU-only host (requires the `tear` CLI)
+zig build tear-host && tear test test/tear/session.tear.ts
+
 # Headless EGL (Linux) / CGL (macOS) GPU verification suite (no SDL3 needed)
 zig build test-headless
 zig build -Doptimize=ReleaseFast test-headless
@@ -35,7 +41,11 @@ zig build smoke-behaviors
 # ReleaseFast benchmark & correctness gates (pass optional filter: readback|eac|png|ui|ext)
 zig build bench
 
-# Packaged-tarball consumer check: exported modules, baker, wasm32, and both starters
+# Install kiln-bench without running it, then run each suite once under strobe (requires the `strobe` CLI)
+zig build bench-bin
+strobe bench perf/kiln.bench.ts --head . --check
+
+# Packaged-tarball consumer check: exported modules, baker, wasm32, both starters, notices, and README version
 test/consumer/check.sh
 
 # Default install (`kiln-bake-atlas` + `kiln-headless-verify`)
@@ -81,11 +91,15 @@ Do not break these without an explicit requirement and updated tests:
 7. **Enforced AST static analysis (`tools/lint.zig`, `zig build lint`):**
    - Every production function in `src/` must stay within `<= 75` lines, `<= 15` branches (`if`/`switch`/`catch`/`orelse`), and `<= 4` control-flow nesting levels.
    - Non-`extern`, non-`packed` unions must be discriminated unions (`union(enum)` / `union(Tag)`), never bare `union`.
-   - `std.debug.print` in `src/`, Zig `threadlocal` outside explicitly annotated host-only pool/PNG scratch, and `glGetError()` in hot `renderer.zig`/`textures.zig` paths are rejected unless explicitly annotated with `// kiln-lint: allow(<rule>)`.
+   - These are rejected unless explicitly annotated with `// kiln-lint: allow(<rule>)`:
+     - `no-debug-print`: `std.debug.print` in `src/`.
+     - `no-threadlocal`: Zig `threadlocal` (only the host-only pool and PNG scratch are annotated).
+     - `no-android-tls-std`: `std.Io.Threaded` and `getCurrentId` in Android-reachable `src/` files (layout, gfx, text, behaviors, json, and the shared root modules).
+     - `no-gl-get-error-hot`: `glGetError()` in `src/gfx/{renderer,textures,pass,viewport}.zig`.
 
 ## Documentation & repository hygiene
 
 - **No planning documents in the repository:** Do not commit roadmaps, milestone plans, extraction plans, RFC scratchpads, or `Proposed` design notes. Keep `README.md` and `ARCHITECTURE.md` strictly current-state.
 - **Keep repo public-clean:** Never commit secrets, personal emails/paths, local environment references, dead files, or unexplained references to private downstream projects.
-- **Preserve third-party licensing:** Keep root [LICENSE](LICENSE) (MIT), [assets/fonts/OFL.txt](assets/fonts/OFL.txt) (SIL OFL 1.1), the altered-source header + zlib/libpng license in `deps/clay.h`, and the MIT/public-domain notice in `deps/stb_truetype.h` intact.
+- **Preserve third-party licensing:** Keep root [LICENSE](LICENSE) (MIT), [assets/fonts/OFL.txt](assets/fonts/OFL.txt) (SIL OFL 1.1), the altered-source header + zlib/libpng license in `deps/clay.h`, and the MIT/public-domain notice in `deps/stb_truetype.h` intact. Update [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) in the same change whenever a bundled component, its version, or its Kiln patches change.
 - **Update docs when contracts change:** If you add/remove files, build steps, public types, or NDJSON fields, update `README.md` and `ARCHITECTURE.md` in the same change.

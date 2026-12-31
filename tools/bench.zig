@@ -42,6 +42,20 @@ const BenchTimer = struct {
     }
 };
 
+/// Exact counters for strobe `cli()` targets (`perf/kiln.bench.ts`), written only with `--strobe-metrics`.
+const StrobeMetrics = struct {
+    io: std.Io,
+    enabled: bool,
+
+    fn emit(self: StrobeMetrics, name: []const u8, value: u64) !void {
+        if (!self.enabled) return;
+        var buf: [128]u8 = undefined;
+        var w = std.Io.File.stdout().writerStreaming(self.io, &buf);
+        try w.interface.print("strobe:metric {s}={d}\n", .{ name, value });
+        try w.interface.flush();
+    }
+};
+
 fn isSoftwareRenderer() bool {
     const renderer_str = kiln.gfx.gl.getString(gl.GL_RENDERER);
     return std.mem.find(u8, renderer_str, "llvmpipe") != null or
@@ -231,7 +245,7 @@ fn benchReadback4k(allocator: std.mem.Allocator, io: std.Io) !void {
 // -----------------------------------------------------------------------------
 // 2. KLA1 EAC-R11 + LZ4 Atlas Bake Benchmark
 // -----------------------------------------------------------------------------
-fn benchEacR11Bake(allocator: std.mem.Allocator, io: std.Io) !void {
+fn benchEacR11Bake(allocator: std.mem.Allocator, io: std.Io, metrics: StrobeMetrics) !void {
     const parsed = try kiln.text.atlas.parseAtlasBlob(demo_atlas_bytes);
     const aw: usize = parsed.header.atlas_w;
     const ah: usize = parsed.header.atlas_h;
@@ -255,6 +269,7 @@ fn benchEacR11Bake(allocator: std.mem.Allocator, io: std.Io) !void {
 
     var enc_samples: [5]u64 = undefined;
     var lz4_samples: [5]u64 = undefined;
+    var dec_samples: [5]u64 = undefined;
     var packed_bytes: usize = 0;
     for (0..enc_samples.len) |i| {
         const t0 = BenchTimer.start(io);
@@ -267,14 +282,22 @@ fn benchEacR11Bake(allocator: std.mem.Allocator, io: std.Io) !void {
         lz4_samples[i] = t1.read();
         packed_bytes = lz4_stream.len;
         allocator.free(lz4_stream);
+
+        // Startup cost of the `GL_R8` fallback on GL stacks without `GL_COMPRESSED_R11_EAC` (macOS).
+        const t2 = BenchTimer.start(io);
+        try kiln.text.eac_r11.decodeImage(eac, decoded, aw, ah);
+        dec_samples[i] = t2.read();
+        std.mem.doNotOptimizeAway(decoded[0]);
     }
 
     const med_enc = medianNs(&enc_samples);
     const med_lz4 = medianNs(&lz4_samples);
     const mblocks_s = (@as(f64, @floatFromInt((aw / 4) * (ah / 4))) / (@as(f64, @floatFromInt(med_enc)) / 1e9)) / 1e6;
-    std.debug.print("[bench:eac_r11] {d}x{d} encode={d:.2} ms ({d:.2} Mblk/s) | lz4={d:.2} ms ({d} KiB) | rmse={d:.3} zero_leaks={d}\n", .{
-        aw, ah, nsToMs(med_enc), mblocks_s, nsToMs(med_lz4), packed_bytes / 1024, stats.rmse, stats.zero_leaks,
+    std.debug.print("[bench:eac_r11] {d}x{d} encode={d:.2} ms ({d:.2} Mblk/s) | lz4={d:.2} ms ({d} KiB) | decode={d:.2} ms | rmse={d:.3} zero_leaks={d}\n", .{
+        aw, ah, nsToMs(med_enc), mblocks_s, nsToMs(med_lz4), packed_bytes / 1024, nsToMs(medianNs(&dec_samples)), stats.rmse, stats.zero_leaks,
     });
+    try metrics.emit("eac_lz4_bytes", packed_bytes);
+    try metrics.emit("eac_rmse_milli", @round(stats.rmse * 1000.0));
 }
 
 // -----------------------------------------------------------------------------
@@ -413,7 +436,7 @@ fn fillUiTestImage(buf: []u8, width: usize, height: usize) void {
     }
 }
 
-fn benchPngSize(allocator: std.mem.Allocator, io: std.Io, label: []const u8, w: usize, h: usize, iters: usize) !void {
+fn benchPngSize(allocator: std.mem.Allocator, io: std.Io, metrics: StrobeMetrics, comptime label: []const u8, w: usize, h: usize, iters: usize) !void {
     const rgba = try allocator.alloc(u8, w * h * 4);
     defer allocator.free(rgba);
     fillUiTestImage(rgba, w, h);
@@ -441,6 +464,7 @@ fn benchPngSize(allocator: std.mem.Allocator, io: std.Io, label: []const u8, w: 
         "[bench:png_{s}] {d}x{d} write={d:.2} ms ({d:.1} MPix/s) | size={d} KiB | gate=BIT_EXACT\n",
         .{ label, w, h, nsToMs(med), mpix_s, png_bytes.len / 1024 },
     );
+    try metrics.emit("png_" ++ label ++ "_bytes", png_bytes.len);
 
     if (w == 3840) {
         var stream = kiln.headless.png.PngStreamEncoder.init(allocator);
@@ -474,6 +498,7 @@ fn benchPngSize(allocator: std.mem.Allocator, io: std.Io, label: []const u8, w: 
             "[bench:png_4k_stream] 3840x2160 (10% damage) encode={d:.2} ms ({d:.1} MPix/s) | size={d} KiB | gate=BIT_EXACT\n",
             .{ nsToMs(s_med), s_mpix, last_stream_len / 1024 },
         );
+        try metrics.emit("png_4k_stream_bytes", last_stream_len);
     }
 }
 
@@ -631,7 +656,7 @@ const BenchGpuCtx = struct {
     }
 };
 
-fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, gpu: *BenchGpuCtx) !void {
+fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx) !void {
     const renderer = gpu.renderer;
     const layout = gpu.layout;
     const vp = &gpu.vp;
@@ -693,6 +718,7 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, gpu: *BenchG
     std.debug.print("[bench:dense_ui] 400-clip timeline (1,200+ cmds): median={d:.1} us/frame (layout={d:.1} us, render={d:.1} us) | draws={d} | keyed_prepares={d}/{d} | gate=OK\n", .{
         med_us, med_layout_us, med_render_us, last_draws, vp.prepare_count, ui_frames,
     });
+    try metrics.emit("draws_dense_ui", last_draws);
 
     // Retained dirty-patch replay benchmark (scrubbing active clip highlight via non-blocking VBO orphan upload)
     const cl = kiln.layout.clay;
@@ -730,6 +756,7 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, gpu: *BenchG
         "[bench:dense_ui_retained] 400-clip dirty-patch replay: median={d:.1} us/frame ({d:.1}x vs rebuild) | draws={d} | gate=OK\n",
         .{ ret_us, med_us / @max(ret_us, 0.1), renderer.draws },
     );
+    try metrics.emit("draws_dense_ui_retained", renderer.draws);
 }
 
 // -----------------------------------------------------------------------------
@@ -891,7 +918,7 @@ fn benchTimedReplay(io: std.Io, renderer: *kiln.gfx.renderer.Renderer, frames: u
     return nsToUs(medianNs(buf[0..frames]));
 }
 
-fn benchRendererExtensions(io: std.Io, gpu: *BenchGpuCtx) !void {
+fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx) !void {
     const cl = kiln.layout.clay;
     const renderer = gpu.renderer;
     const layout = gpu.layout;
@@ -923,6 +950,7 @@ fn benchRendererExtensions(io: std.Io, gpu: *BenchGpuCtx) !void {
     std.debug.print("[bench:image_lane] 256 images / 16 textures: median={d:.1} us/frame (render={d:.1} us) | draws={d} (image={d}) | replay={d:.1} us | gate=OK\n", .{
         img_med.total_us, img_med.render_us, img_draws, img_image_draws, img_replay_us,
     });
+    try metrics.emit("draws_image_lane", img_draws);
 
     // --- 5b. Batched CustomPass: 400 cards (queueSdfRect + queuePassInstance + queueText) ---
     var label_bufs: [400][8]u8 = undefined;
@@ -950,10 +978,11 @@ fn benchRendererExtensions(io: std.Io, gpu: *BenchGpuCtx) !void {
     std.debug.print("[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay={d:.1} us | gate=OK\n", .{
         pass_med.total_us, pass_med.render_us, pass_draws, renderer.pass_draws, pass_replay_us,
     });
+    try metrics.emit("draws_custom_pass", pass_draws);
 }
 
 const Suite = enum { readback, eac, png, ui, ext };
-const BENCH_USAGE = "usage: kiln-bench [readback|eac|png|ui|ext]\n";
+const BENCH_USAGE = "usage: kiln-bench [--strobe-metrics] [readback|eac|png|ui|ext]\n";
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -966,28 +995,36 @@ pub fn main(init: std.process.Init) !void {
         try w.interface.flush();
         return;
     }
-    if (args.len > 2) {
-        std.debug.print("unexpected extra arguments\n" ++ BENCH_USAGE, .{});
-        return error.InvalidArguments;
+    var metrics = StrobeMetrics{ .io = io, .enabled = false };
+    var filter: ?[]const u8 = null;
+    for (args[@min(1, args.len)..]) |arg| {
+        if (std.mem.eql(u8, arg, "--strobe-metrics")) {
+            metrics.enabled = true;
+        } else if (filter == null) {
+            filter = arg;
+        } else {
+            std.debug.print("unexpected extra arguments\n" ++ BENCH_USAGE, .{});
+            return error.InvalidArguments;
+        }
     }
-    const suite: ?Suite = if (args.len == 2) std.meta.stringToEnum(Suite, args[1]) orelse {
-        std.debug.print("unknown filter: {s}\n" ++ BENCH_USAGE, .{args[1]});
+    const suite: ?Suite = if (filter) |name| std.meta.stringToEnum(Suite, name) orelse {
+        std.debug.print("unknown filter: {s}\n" ++ BENCH_USAGE, .{name});
         return error.InvalidArguments;
     } else null;
 
     std.debug.print("=== Kiln Benchmark Suite (ReleaseFast) ===\n", .{});
     if (suite == null or suite == .readback) try benchReadback4k(allocator, io);
-    if (suite == null or suite == .eac) try benchEacR11Bake(allocator, io);
+    if (suite == null or suite == .eac) try benchEacR11Bake(allocator, io, metrics);
     if (suite == null or suite == .png) {
-        try benchPngSize(allocator, io, "1080p", 1920, 1080, 5);
-        try benchPngSize(allocator, io, "4k", 3840, 2160, 3);
+        try benchPngSize(allocator, io, metrics, "1080p", 1920, 1080, 5);
+        try benchPngSize(allocator, io, metrics, "4k", 3840, 2160, 3);
     }
     const run_ui = suite == null or suite == .ui;
     const run_ext = suite == null or suite == .ext;
     if (run_ui or run_ext) {
         var gpu = try BenchGpuCtx.init(allocator);
         defer gpu.deinit();
-        if (run_ui) try benchDenseUiAndKeyedVp(allocator, io, &gpu);
-        if (run_ext) try benchRendererExtensions(io, &gpu);
+        if (run_ui) try benchDenseUiAndKeyedVp(allocator, io, metrics, &gpu);
+        if (run_ext) try benchRendererExtensions(io, metrics, &gpu);
     }
 }

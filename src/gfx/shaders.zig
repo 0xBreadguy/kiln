@@ -373,22 +373,32 @@ pub const IMAGE_FRAG_SRC =
     \\}
 ;
 
+fn isPrecisionDecl(line: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, line, " \t\r");
+    if (!std.mem.startsWith(u8, trimmed, "precision")) return false;
+    return trimmed.len > "precision".len and (trimmed["precision".len] == ' ' or trimmed["precision".len] == '\t');
+}
+
 /// Translates `#version 300 es` shaders to `#version 410 core` when running on macOS Desktop GL 4.1.
+/// Emits `#line 2` and replaces stripped `precision` lines with blank lines so GLSL compiler
+/// diagnostics keep the exact 1-based line numbers of the original ES 3.00 source.
 fn adaptGlsl(allocator: std.mem.Allocator, src: []const u8, is_gles: bool) !struct { text: []const u8, owned: bool } {
     if (is_gles) return .{ .text = src, .owned = false };
     const prefix = "#version 300 es";
     if (!std.mem.startsWith(u8, src, prefix)) return .{ .text = src, .owned = false };
-    const rest = src[prefix.len..];
-    const header = "#version 410 core\n#define highp\n#define mediump\n#define lowp\n";
-    var out = try std.ArrayList(u8).initCapacity(allocator, header.len + rest.len);
+    const after_ver = src[prefix.len..];
+    const body = if (std.mem.findScalar(u8, after_ver, '\n')) |nl| after_ver[nl + 1 ..] else "";
+    const header = "#version 410 core\n#define highp\n#define mediump\n#define lowp\n#line 2\n";
+    var out = try std.ArrayList(u8).initCapacity(allocator, header.len + body.len);
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, header);
-    var lines = std.mem.splitScalar(u8, rest, '\n');
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    var first = true;
     while (lines.next()) |line| {
-        const trimmed = std.mem.trimStart(u8, line, " \t\r");
-        if (std.mem.startsWith(u8, trimmed, "precision ")) continue;
+        if (!first) try out.append(allocator, '\n');
+        first = false;
+        if (isPrecisionDecl(line)) continue;
         try out.appendSlice(allocator, line);
-        try out.append(allocator, '\n');
     }
     return .{ .text = try out.toOwnedSlice(allocator), .owned = true };
 }
@@ -715,6 +725,58 @@ test "setCacheDir accepts only absolute paths and tolerates its own cacheDir() s
         setCacheDir("/var/cache/app");
         setCacheDir(bad);
         try std.testing.expectEqualStrings("", cacheDir());
+    }
+}
+
+test "adaptGlsl strips tab-separated precision qualifiers and preserves 1-based line numbers" {
+    const src =
+        "#version 300 es\n" ++
+        "precision\thighp float;\n" ++
+        "out vec4 fragColor;\n" ++
+        "\tprecision\tmediump int;\n" ++
+        "float precision_bias = 1.0;\n" ++
+        "// precision lowp float;\n" ++
+        "void main() { fragColor = vec4(precision_bias); }";
+    const passthrough = try adaptGlsl(std.testing.allocator, src, true);
+    try std.testing.expect(!passthrough.owned);
+    try std.testing.expectEqualStrings(src, passthrough.text);
+
+    const adapted = try adaptGlsl(std.testing.allocator, src, false);
+    defer if (adapted.owned) std.testing.allocator.free(adapted.text);
+    const expected_header = "#version 410 core\n#define highp\n#define mediump\n#define lowp\n#line 2\n";
+    try std.testing.expect(std.mem.startsWith(u8, adapted.text, expected_header));
+    try std.testing.expect(std.mem.find(u8, adapted.text, "precision\thighp") == null);
+    try std.testing.expect(std.mem.find(u8, adapted.text, "precision\tmediump") == null);
+
+    const orig_body = src[std.mem.findScalar(u8, src, '\n').? + 1 ..];
+    const adapted_body = adapted.text[expected_header.len..];
+    try std.testing.expectEqual(
+        std.mem.count(u8, orig_body, "\n"),
+        std.mem.count(u8, adapted_body, "\n"),
+    );
+
+    var line_num: usize = 2;
+    var orig_it = std.mem.splitScalar(u8, orig_body, '\n');
+    var adapted_it = std.mem.splitScalar(u8, adapted_body, '\n');
+    while (orig_it.next()) |orig_line| : (line_num += 1) {
+        const got_line = adapted_it.next().?;
+        if (line_num == 2 or line_num == 4) {
+            try std.testing.expectEqualStrings("", got_line);
+        } else {
+            try std.testing.expectEqualStrings(orig_line, got_line);
+        }
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), adapted_it.next());
+    try std.testing.expectEqual(@as(usize, 8), line_num);
+
+    // Built-in shaders keep exact post-header line counts as well.
+    for ([_][]const u8{ TEXT_FRAG_SRC, SDF_RECT_FRAG_SRC }) |builtin_src| {
+        const out = try adaptGlsl(std.testing.allocator, builtin_src, false);
+        defer if (out.owned) std.testing.allocator.free(out.text);
+        try std.testing.expect(std.mem.startsWith(u8, out.text, expected_header));
+        const b_orig = builtin_src[std.mem.findScalar(u8, builtin_src, '\n').? + 1 ..];
+        const b_out = out.text[expected_header.len..];
+        try std.testing.expectEqual(std.mem.count(u8, b_orig, "\n"), std.mem.count(u8, b_out, "\n"));
     }
 }
 

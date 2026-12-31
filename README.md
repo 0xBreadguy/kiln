@@ -68,7 +68,7 @@ Use `AgentSession.injectEvent(.{ .renderer = renderer }, event)` to route truste
 
 For clipped semantic targets, supply `AppCallbacks.scroll_into_view` to adjust app-owned scroll state. Kiln re-resolves the target after layout.
 
-An SDL host can start a `kiln_agent.socket.Waker` with `kiln.host.sdl3.pushWakeEvent`, call `waker.arm(&server)` before each blocking `win.nextEvent(timeout_ms)`, then pump the server, so agent traffic wakes an idle loop at once. `swapBuffers` skips the vsync swap while the window is hidden, minimized or occluded and waits up to 16 ms instead, so a locked screen neither stalls agents nor spins the CPU. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump and the requested kernel send buffer. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal or expired transport deadline reports `host_unresponsive`.
+An SDL host can start a `kiln_agent.socket.Waker` with `kiln.host.sdl3.pushWakeEvent`, call `waker.arm(&server)` before each blocking `win.nextEvent(timeout_ms)`, then pump the server, so agent traffic wakes an idle loop at once. `swapBuffers` skips the vsync swap while the window is hidden, minimized or occluded and waits up to 16 ms instead, so a locked screen neither stalls agents nor spins the CPU. Use `ServerConfig.write_budget_bytes` to bound per-client writes in one pump and the requested kernel send buffer. `server.hasPendingWrites()` reports queued replies. For built-in MCP tools over a live socket, inspect `socket_path` and `cause` on connection errors. A missing endpoint reports `socket_not_found`; a refusal, expired transport deadline, or reply cut off before its newline reports `host_unresponsive`.
 
 ## Quick start
 
@@ -85,7 +85,8 @@ zig build lint -- --stats
 # snapshot/act/seek, 4K export_frame, PBO readback, image/CustomPass checks; no SDL3 needed)
 zig build test-headless
 
-# ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI)
+# ReleaseFast benchmark and correctness gate suite (readback, EAC-R11/LZ4, PNG, dense UI);
+# add `-- --strobe-metrics` to print exact draw-call and size counters on stdout
 zig build bench
 
 # Build freestanding kiln-core and kiln-behaviors for wasm32-freestanding (mvp + generic+simd128, zero imports)
@@ -115,7 +116,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.1.2
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.2.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -176,8 +177,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and view
 
 From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its stable surface: breaking changes require a new major version, and additive changes ship in minor releases.
 
-- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract and `KLA1` atlas format described in [ARCHITECTURE.md](ARCHITECTURE.md).
-- **Experimental:** `kiln-agent`, including its live socket protocol and the built-in `kiln_*` MCP tool names and schemas, may change in any minor release.
+- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations from `v1.0.0`, and `kiln-agent` (including its live socket protocol and built-in `kiln_*` MCP tool names and schemas) from `v1.2.0` (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract and `KLA1` atlas format described in [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Escape hatches:** `kiln.layout.clay`, `kiln.gfx.gl`, and `kiln.host.sdl3` are thin bindings that track upstream Clay, OpenGL, and SDL3. Use them freely, but they are not semver-covered and may change when those dependencies do.
 - **Internal:** the `KSH1` program-binary cache format, Kiln's packed GPU instance layouts, and source file paths under `src/` are implementation details.
 - **Zig toolchain:** raising `minimum_zig_version` ships as a minor release and is called out in the release notes.
@@ -192,7 +192,7 @@ Only bake fonts you trust: `kiln-bake-atlas` parses them on your build host with
 
 Kiln is licensed under the [MIT License](LICENSE).
 
-Third-party components bundled in this repository:
+Third-party components bundled in this repository (full notices and license texts in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)):
 
 - **Clay v0.14** (`deps/clay.h`, patched): zlib/libpng license.
 - **stb_truetype** (`deps/stb_truetype.h`, host font baker only — never linked into target runtimes): public domain / MIT.

@@ -18,7 +18,7 @@ Kiln splits into four modules in `build.zig` so unused layers cost **zero bytes 
 | `kiln` | Native (`link_libc = true`) | Re-exports `kiln-core`, plus `layout.{clay,custom,semantics}`, `gfx.*`, `text.{atlas,wrap}`, `host.{types,sdl3}`, `headless.{egl,readback,png,session,cpu_driver,driver}`, `pool` |
 | `kiln-agent` | Host / Desktop (`link_libc = true`) | Live per-user `0o700`/`0o600` Unix-domain socket (`LiveSocketServer`, `sendLine`, `discoverSocket`) + embeddable stdio JSON-RPC 2.0 `McpServer` |
 
-**Stability:** `kiln`, `kiln-core`, and `kiln-behaviors` are semver-stable from `v1.0.0`. `kiln-agent` is experimental (may change in minor releases), and `layout.clay`, `gfx.gl`, and `host.sdl3` are thin upstream bindings outside the semver promise. See the README's "Stability & versioning" section.
+**Stability:** `kiln`, `kiln-core`, and `kiln-behaviors` are semver-stable from `v1.0.0`; `kiln-agent` is semver-stable from `v1.2.0`. `layout.clay`, `gfx.gl`, and `host.sdl3` are thin upstream bindings outside the semver promise. See the README's "Stability & versioning" section.
 
 Apps own **domain state, focus ownership, and visual styling**. Never expect Kiln to own a global focus manager or themed widget kit.
 
@@ -107,4 +107,6 @@ exe.root_module.addAnonymousImport("app_atlas", .{ .root_source_file = atlas });
 - **Forgetting `actions` on annotated nodes:** `AgentSession` rejects `click` / `adjust` / `drag` / `focus` / `text` with `action_not_supported` unless the node's `ActionFlags` advertises that capability (`wheel` does not require a flag).
 - **Ignoring `visible_bounds` inside scroll containers:** Use `node.visible_bounds` (not raw `node.bounds`) for hit-testing and clipped-target checks; `SemanticTree.hitTest()` already clips against all scroll/scissor ancestors and respects `modal` barriers.
 - **Calling `replayStable()` / `replayPatched()` unconditionally:** Always gate on `renderer.retainedFrameValid()`, especially before the first `render()`, after `resize()` / `invalidateRetained()` / `setMainFbo()`, or after texture uploads/evictions.
+- **Baking a numeric/display subset beside full text:** `TextAtlas.nearestFace()` picks a face by pixel size alone and ignores subset coverage, so register numeric/display `subset_sizes` on a separate `font_id` whenever full ASCII text may also render at nearby sizes.
+- **Closing the live server before its waker:** Call `waker.deinit()` *before* `server.deinit()` when shutting down a `LiveSocketServer` + `Waker`, so the background waker thread stops polling before the sockets close.
 - **Calling `glGetError()` inside steady-state frame loops:** Keep `glGetError()` restricted to init/debug paths.

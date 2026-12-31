@@ -147,25 +147,18 @@ const CachedViewport = struct {
     result: viewport_mod.CompositeResult,
 };
 
-const TILE_NONE: u32 = std.math.maxInt(u32);
-const TileNode = struct {
-    bounds_idx: u32,
-    next: u32,
-};
-
 /// 8x8 tile index over the bounds pending in one batch lane (images, custom pass, or text).
 /// An empty layer (`extent == null`) answers every query and clear with a single branch, so
 /// frames that never use a lane pay nothing for it.
 const SpatialLayer = struct {
-    bounds: std.ArrayList(Bounds) = .empty,
-    nodes: std.ArrayList(TileNode) = .empty,
-    heads: [64]u32 = @splat(TILE_NONE),
+    // Keep each tile's candidates contiguous. Bounds spanning tiles are copied to each
+    // so a query scans just one slice per tile, with no node or bounds-index lookups.
+    tiles: [64]std.ArrayList(Bounds) = @splat(.empty),
     mask: u64 = 0,
     extent: ?Bounds = null,
 
     fn deinit(self: *SpatialLayer, allocator: std.mem.Allocator) void {
-        self.bounds.deinit(allocator);
-        self.nodes.deinit(allocator);
+        for (&self.tiles) |*tile| tile.deinit(allocator);
     }
 
     fn clear(self: *SpatialLayer) void {
@@ -174,38 +167,121 @@ const SpatialLayer = struct {
         while (mask != 0) {
             const tile: usize = @ctz(mask);
             mask &= mask - 1;
-            self.heads[tile] = TILE_NONE;
+            self.tiles[tile].clearRetainingCapacity();
         }
         self.mask = 0;
-        self.bounds.clearRetainingCapacity();
-        self.nodes.clearRetainingCapacity();
         self.extent = null;
     }
 
     /// Returns false when the entry could not be fully indexed (out of memory); the caller must
     /// then flush the batch so a missing entry can never hide an overlap.
     inline fn insert(self: *SpatialLayer, allocator: std.mem.Allocator, b: Bounds, tile_mask: u64) bool {
-        const idx: u32 = @intCast(self.bounds.items.len);
-        if (self.bounds.items.len == self.bounds.capacity) {
-            self.bounds.ensureUnusedCapacity(allocator, 1) catch return false;
-        }
-        self.bounds.appendAssumeCapacity(b);
         self.extent = if (self.extent) |old| old.merge(b) else b;
         var mask = tile_mask;
+        // Mark every touched tile before appending so clear also covers partial inserts.
         self.mask |= mask;
         while (mask != 0) {
             const tile: usize = @ctz(mask);
             mask &= mask - 1;
-            const node_idx: u32 = @intCast(self.nodes.items.len);
-            if (self.nodes.items.len == self.nodes.capacity) {
-                self.nodes.ensureUnusedCapacity(allocator, 1) catch return false;
-            }
-            self.nodes.appendAssumeCapacity(.{ .bounds_idx = idx, .next = self.heads[tile] });
-            self.heads[tile] = node_idx;
+            self.tiles[tile].append(allocator, b) catch return false;
         }
         return true;
     }
+
+    inline fn overlaps(self: *const SpatialLayer, bounds: Bounds, mask: u64) bool {
+        return self.layerAnyMatch(bounds, mask, bounds, Bounds.intersects);
+    }
+
+    inline fn layerAnyMatch(self: *const SpatialLayer, bounds: Bounds, tile_mask: u64, ctx: anytype, comptime pred: anytype) bool {
+        const extent = self.extent orelse return false;
+        if (!bounds.intersects(extent)) return false;
+        var mask = tile_mask & self.mask;
+        while (mask != 0) {
+            const tile: usize = @ctz(mask);
+            mask &= mask - 1;
+            for (self.tiles[tile].items) |item| {
+                if (pred(ctx, item)) return true;
+            }
+        }
+        return false;
+    }
 };
+
+test "tile mask includes both endpoints, clamps offscreen edges and rejects inverted tile ranges" {
+    var renderer: Renderer = undefined;
+    renderer.setDimensions(1920, 1080, 1920, 1080);
+    const edges = [_]f32{ -1, 0, 0.999, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    for (edges) |x0| {
+        for (edges) |y0| {
+            for (edges) |x1| {
+                for (edges) |y1| {
+                    const bounds = Bounds{ .x0 = x0 * 240, .y0 = y0 * 135, .x1 = x1 * 240, .y1 = y1 * 135 };
+                    var expected: u64 = 0;
+                    for (0..64) |i| {
+                        const x: f32 = @floatFromInt(i % 8);
+                        const y: f32 = @floatFromInt(i / 8);
+                        if (x >= @floor(std.math.clamp(x0, 0, 7)) and x <= @floor(std.math.clamp(x1, 0, 7)) and
+                            y >= @floor(std.math.clamp(y0, 0, 7)) and y <= @floor(std.math.clamp(y1, 0, 7)))
+                            expected |= @as(u64, 1) << @intCast(i);
+                    }
+                    try std.testing.expectEqual(expected, renderer.boundsTileMask(bounds));
+                }
+            }
+        }
+    }
+}
+
+test "spatial layer agrees with a flat scan for solids and rounded borders across clears" {
+    var renderer: Renderer = undefined;
+    renderer.setDimensions(800, 800, 800, 800);
+    var layer: SpatialLayer = .{};
+    defer layer.deinit(std.testing.allocator);
+    var items: [96]Bounds = undefined;
+    for (0..2) |batch| {
+        for (&items, 0..) |*item, i| {
+            const x: f32 = @floatFromInt((i * 73 + batch * 29) % 800);
+            const y: f32 = @floatFromInt((i * 37 + batch * 13) % 800);
+            item.* = Bounds.fromRect(.{ x, y, 30, 12 });
+            try std.testing.expect(layer.insert(std.testing.allocator, item.*, renderer.boundsTileMask(item.*)));
+        }
+        for (0..400) |i| {
+            const x: f32 = @floatFromInt(i % 20 * 40);
+            const y: f32 = @floatFromInt(i / 20 * 40);
+            const outer = Bounds.fromRect(.{ x, y, 44, 44 });
+            const q = Renderer.BorderQuery{
+                .bb = .{ .x = x + 1, .y = y + 1, .width = 42, .height = 42 },
+                .margin = 1,
+                .border_w = 2,
+                .radii = .{ 4, 8, 12, 16 },
+                .outer = outer,
+            };
+            var solid = false;
+            var border = false;
+            for (items) |ink| {
+                solid = solid or outer.intersects(ink);
+                border = border or q.touchesInk(ink);
+            }
+            const mask = renderer.boundsTileMask(outer);
+            try std.testing.expectEqual(solid, layer.overlaps(outer, mask));
+            try std.testing.expectEqual(border, layer.layerAnyMatch(outer, mask, &q, Renderer.BorderQuery.touchesInk));
+        }
+        layer.clear();
+        try std.testing.expect(!layer.overlaps(Bounds.fromRect(.{ 0, 0, 800, 800 }), ~@as(u64, 0)));
+    }
+}
+
+test "spatial layer reports partial insert failure and clears every touched tile" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+    var layer: SpatialLayer = .{};
+    defer layer.deinit(failing.allocator());
+    const b = Bounds.fromRect(.{ 90, 10, 20, 20 });
+    try std.testing.expect(!layer.insert(failing.allocator(), b, 0b11));
+    try std.testing.expectEqual(1, layer.tiles[0].items.len);
+    layer.clear();
+    try std.testing.expectEqual(0, layer.tiles[0].items.len);
+    try std.testing.expectEqual(0, layer.mask);
+    try std.testing.expect(layer.extent == null);
+}
 
 const ScissorStack = struct {
     stack: [SCISSOR_STACK_MAX][4]f32,
@@ -1010,12 +1086,13 @@ pub const Renderer = struct {
         if (self.pass_batch_pass) |active| {
             if (active != pass) self.flushBatches();
         }
-        if (self.overlapsLayer(&self.text_layer, b)) self.flushBatches();
+        const mask = self.boundsTileMask(b);
+        if (self.text_layer.overlaps(b, mask)) self.flushBatches();
 
         self.pass_bytes.appendSlice(self.allocator, instance) catch return;
         self.pass_batch_pass = pass;
         self.pass_batch_count += @intCast(instance.len / stride);
-        if (!self.pass_layer.insert(self.allocator, b, self.boundsTileMask(b))) self.flushBatches();
+        if (!self.pass_layer.insert(self.allocator, b, mask)) self.flushBatches();
     }
 
     /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`,
@@ -1318,9 +1395,19 @@ pub const Renderer = struct {
     }
 
     inline fn pushSdfInstance(self: *Renderer, rect: [4]f32, bounds: Bounds, bb: clay.Clay_BoundingBox, elem_id: u32, margin: f32, s: SdfStyle) void {
-        // Rect/text-only UIs never populate these lanes: one combined branch, no call.
-        if (self.image_layer.extent != null or self.pass_layer.extent != null) {
-            self.flushIfOverlapsSecondary(bounds);
+        // All later lanes test the same outer bounds. Only text can sit inside a hollow border.
+        if (self.text_layer.extent != null or self.image_layer.extent != null or self.pass_layer.extent != null) {
+            const mask = self.boundsTileMask(bounds);
+            const hollow = self.text_layer.extent != null and s.col_top[3] == 0 and
+                s.col_bot[3] == 0 and
+                s.glow_str <= 0.001 and
+                s.fill_frac <= 0.001 and
+                s.border_w > 0.0;
+            const hits_text = if (hollow)
+                self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds, mask)
+            else
+                self.text_layer.overlaps(bounds, mask);
+            if (hits_text or self.image_layer.overlaps(bounds, mask) or self.pass_layer.overlaps(bounds, mask)) self.flushBatches();
         }
 
         if (self.rect_instances.items.len == self.rect_instances.capacity) {
@@ -1348,7 +1435,6 @@ pub const Renderer = struct {
         const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
-        if (self.text_layer.extent != null and self.overlapsLayer(&self.text_layer, bounds)) self.flushBatches();
         self.pushSdfInstance(rect, bounds, bb, elem_id, margin, .{ .col_top = col, .col_bot = col, .radii = radii });
     }
 
@@ -1357,7 +1443,6 @@ pub const Renderer = struct {
         const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
-        if (self.text_layer.extent != null and self.borderOverlapsText(bb, margin, bw, radii, bounds)) self.flushBatches();
         self.pushSdfInstance(rect, bounds, bb, 0, margin, .{ .border_col = col, .border_w = bw, .radii = radii });
     }
 
@@ -1366,21 +1451,6 @@ pub const Renderer = struct {
         const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
-
-        const is_hollow_border = s.col_top[3] == 0 and
-            s.col_bot[3] == 0 and
-            s.glow_str <= 0.001 and
-            s.fill_frac <= 0.001 and
-            s.border_w > 0.0;
-
-        // Rects are the first lane: anything pending in a later lane under this rect draws first.
-        if (self.text_layer.extent != null) {
-            if (is_hollow_border) {
-                if (self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds)) self.flushBatches();
-            } else if (self.overlapsLayer(&self.text_layer, bounds)) {
-                self.flushBatches();
-            }
-        }
         self.pushSdfInstance(rect, bounds, bb, elem_id, margin, s);
     }
 
@@ -1411,7 +1481,8 @@ pub const Renderer = struct {
         const tex = self.textures.lookup(image.key) orelse return;
 
         // Images are the second lane: pending pass instances or text under this image draw first.
-        if (self.overlapsLayer(&self.pass_layer, bounds) or self.overlapsLayer(&self.text_layer, bounds)) {
+        const mask = self.boundsTileMask(bounds);
+        if (self.pass_layer.overlaps(bounds, mask) or self.text_layer.overlaps(bounds, mask)) {
             self.flushBatches();
         }
 
@@ -1444,20 +1515,24 @@ pub const Renderer = struct {
             .aux = .{ slot.?, if (image.premultiplied) 255 else 0, 0, 0 },
         }) catch return;
         self.image_groups.items[self.image_groups.items.len - 1].end = inst_idx + 1;
-        if (!self.image_layer.insert(self.allocator, bounds, self.boundsTileMask(bounds))) self.flushBatches();
+        if (!self.image_layer.insert(self.allocator, bounds, mask)) self.flushBatches();
     }
 
     inline fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
-        const inv_w = self.inv_tile_w;
-        const inv_h = self.inv_tile_h;
-        const x0: u3 = @intFromFloat(std.math.clamp(@floor(bounds.x0 * inv_w), 0.0, 7.0));
-        const x1: u3 = @intFromFloat(std.math.clamp(@floor(bounds.x1 * inv_w), 0.0, 7.0));
-        const y0: u3 = @intFromFloat(std.math.clamp(@floor(bounds.y0 * inv_h), 0.0, 7.0));
-        const y1: u3 = @intFromFloat(std.math.clamp(@floor(bounds.y1 * inv_h), 0.0, 7.0));
-        if (x0 > x1 or y0 > y1) return 0;
-        const row_bits: u64 = (@as(u8, 0xFF) >> @intCast(7 - (x1 - x0))) << x0;
-        const col_mask: u64 = (@as(u64, 0x0101_0101_0101_0101) >> (@as(u6, 7 - (y1 - y0)) * 8)) << (@as(u6, y0) * 8);
-        return col_mask * row_bits;
+        const Vec = @Vector(4, f32);
+        const scaled = Vec{ bounds.x0, bounds.y0, bounds.x1, bounds.y1 } *
+            Vec{ self.inv_tile_w, self.inv_tile_h, self.inv_tile_w, self.inv_tile_h };
+        // Truncation after clamping to nonnegative coordinates is floor.
+        const t: @Vector(4, i32) = @intFromFloat(std.math.clamp(scaled, @as(Vec, @splat(0)), @as(Vec, @splat(7))));
+        const x0: u3 = @intCast(t[0]);
+        const y0: u3 = @intCast(t[1]);
+        const x1: u3 = @intCast(t[2]);
+        const y1: u3 = @intCast(t[3]);
+        // Intersect the endpoint masks on each axis. Inverted tile ranges yield zero.
+        const row = (@as(u8, 0xff) << x0) & (@as(u8, 0xff) >> (7 - x1));
+        const column: u64 = 0x0101_0101_0101_0101;
+        const rows = (column << (@as(u6, y0) * 8)) & (column >> (@as(u6, 7 - y1) * 8));
+        return rows * row;
     }
 
     fn isClipped(self: *const Renderer, bounds: Bounds) bool {
@@ -1490,46 +1565,9 @@ pub const Renderer = struct {
         }
     };
 
-    /// True when any primitive pending in `layer` satisfies `pred(ctx, item_bounds)`.
-    /// An unused lane (`extent == null`) is rejected by the first branch. Inlined so each caller
-    /// gets a query specialised to its layer and predicate (hottest loop of dense rect/text UIs).
-    inline fn layerAnyMatch(
-        self: *const Renderer,
-        layer: *const SpatialLayer,
-        bounds: Bounds,
-        ctx: anytype,
-        comptime pred: anytype,
-    ) bool {
-        const extent = layer.extent orelse return false;
-        if (!bounds.intersects(extent)) return false;
-        var mask = self.boundsTileMask(bounds) & layer.mask;
-        if (mask == 0) return false;
-        const items = layer.bounds.items;
-        const nodes = layer.nodes.items;
-        while (mask != 0) {
-            const tile: usize = @ctz(mask);
-            mask &= mask - 1;
-            var cur = layer.heads[tile];
-            while (cur != TILE_NONE) {
-                const node = nodes[cur];
-                if (pred(ctx, items[node.bounds_idx])) return true;
-                cur = node.next;
-            }
-        }
-        return false;
-    }
-
-    inline fn overlapsLayer(self: *const Renderer, layer: *const SpatialLayer, bounds: Bounds) bool {
-        return self.layerAnyMatch(layer, bounds, bounds, Bounds.intersects);
-    }
-
-    noinline fn flushIfOverlapsSecondary(self: *Renderer, bounds: Bounds) void {
-        if (self.overlapsLayer(&self.image_layer, bounds) or self.overlapsLayer(&self.pass_layer, bounds)) self.flushBatches();
-    }
-
-    noinline fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds) bool {
+    noinline fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds, mask: u64) bool {
         const q = BorderQuery{ .bb = bb, .margin = margin, .border_w = border_w, .radii = radii, .outer = outer };
-        return self.layerAnyMatch(&self.text_layer, outer, &q, BorderQuery.touchesInk);
+        return self.text_layer.layerAnyMatch(outer, mask, &q, BorderQuery.touchesInk);
     }
 
     /// Closes the open batch, emitting its lanes in draw order: rects, images, custom pass, text.

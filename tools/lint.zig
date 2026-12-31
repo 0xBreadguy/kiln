@@ -2,7 +2,8 @@
 //!   - `no-bare-union`: non-extern/non-packed unions must be discriminated (`union(enum)` / `union(Tag)`)
 //!   - `no-debug-print`: forbids `std.debug.print` in production `src/` code
 //!   - `no-threadlocal`: forbids Zig `threadlocal` in `src/` (Android API < 29 TLS guardrail)
-//!   - `no-gl-get-error-hot`: forbids `glGetError` in hot renderer/texture paths
+//!   - `no-android-tls-std`: forbids `std.Io.Threaded` / `Io.Threaded` and `getCurrentId` in Android-reachable `src/` paths
+//!   - `no-gl-get-error-hot`: forbids `glGetError` in hot renderer/texture/pass/viewport paths
 //!   - `max-fn-lines`: caps production function length (default 75 lines)
 //!   - `max-fn-branches`: caps production function branch count (`if`/`switch`/`catch`/`orelse`, default 15)
 //!   - `max-fn-nesting`: caps control-flow nesting depth inside a function (default 4)
@@ -20,6 +21,7 @@ const Rule = enum {
     @"no-bare-union",
     @"no-debug-print",
     @"no-threadlocal",
+    @"no-android-tls-std",
     @"no-gl-get-error-hot",
     @"max-fn-lines",
     @"max-fn-branches",
@@ -257,6 +259,27 @@ fn checkBareUnions(
     }
 }
 
+fn isHotGfx(path: []const u8) bool {
+    return std.mem.eql(u8, path, "src/gfx/renderer.zig") or
+        std.mem.eql(u8, path, "src/gfx/textures.zig") or
+        std.mem.eql(u8, path, "src/gfx/pass.zig") or
+        std.mem.eql(u8, path, "src/gfx/viewport.zig");
+}
+
+fn isAndroidReachable(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "src/layout/") or
+        std.mem.startsWith(u8, path, "src/gfx/") or
+        std.mem.startsWith(u8, path, "src/text/") or
+        std.mem.startsWith(u8, path, "src/behaviors/") or
+        std.mem.startsWith(u8, path, "src/json/") or
+        std.mem.eql(u8, path, "src/host/host.zig") or
+        std.mem.eql(u8, path, "src/motion.zig") or
+        std.mem.eql(u8, path, "src/loop.zig") or
+        std.mem.eql(u8, path, "src/tmp_name.zig") or
+        std.mem.eql(u8, path, "src/core.zig") or
+        std.mem.eql(u8, path, "src/root.zig");
+}
+
 fn checkForbiddenTokens(
     path: []const u8,
     source: []const u8,
@@ -266,7 +289,8 @@ fn checkForbiddenTokens(
     stats: *Stats,
     out: *std.Io.Writer,
 ) !void {
-    const is_hot_gfx = std.mem.eql(u8, path, "src/gfx/renderer.zig") or std.mem.eql(u8, path, "src/gfx/textures.zig");
+    const is_hot_gfx = isHotGfx(path);
+    const is_android = isAndroidReachable(path);
     const tok_tags = tree.tokens.items(.tag);
     for (tok_tags, 0..) |tt, raw_i| {
         const tok: Ast.TokenIndex = @intCast(raw_i);
@@ -276,7 +300,16 @@ fn checkForbiddenTokens(
         } else if (tt == .identifier) {
             const slice = tree.tokenSlice(tok);
             if (is_hot_gfx and std.mem.eql(u8, slice, "glGetError")) {
-                try report(out, stats, source, offsets, path, tokenLine(tree, offsets, tok), .@"no-gl-get-error-hot", "`glGetError` stalls mobile/tiled GPUs in hot renderer/texture paths", .{});
+                try report(out, stats, source, offsets, path, tokenLine(tree, offsets, tok), .@"no-gl-get-error-hot", "`glGetError` stalls mobile/tiled GPUs in hot renderer/texture/pass/viewport paths", .{});
+            }
+            if (is_android and std.mem.eql(u8, slice, "getCurrentId")) {
+                try report(out, stats, source, offsets, path, tokenLine(tree, offsets, tok), .@"no-android-tls-std", "`getCurrentId` pulls native ELF TLS on Android API < 29; use `src/tmp_name.zig` instead", .{});
+            }
+            if (is_android and std.mem.eql(u8, slice, "Threaded") and raw_i >= 2 and
+                tok_tags[raw_i - 1] == .period and
+                tok_tags[raw_i - 2] == .identifier and std.mem.eql(u8, tree.tokenSlice(tok - 2), "Io"))
+            {
+                try report(out, stats, source, offsets, path, tokenLine(tree, offsets, tok), .@"no-android-tls-std", "`std.Io.Threaded` pulls native ELF TLS on Android API < 29", .{});
             }
             if (std.mem.eql(u8, slice, "print") and raw_i >= 4 and
                 tok_tags[raw_i - 1] == .period and
