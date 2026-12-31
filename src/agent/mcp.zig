@@ -6,6 +6,7 @@
 //! or a live Unix-domain socket app (`kiln_agent.socket.sendLine`).
 const std = @import("std");
 const kiln = @import("kiln");
+const build_options = @import("build_options");
 const cursor_mod = kiln.json.cursor;
 const socket_mod = @import("socket.zig");
 const limits = kiln.headless.session;
@@ -58,7 +59,7 @@ pub const Transport = union(enum) {
 
 pub const ServerConfig = struct {
     server_name: []const u8 = "kiln-mcp",
-    server_version: []const u8 = "1.1.2",
+    server_version: []const u8 = build_options.version,
     /// Optional top-level MCP `initialize` `result.instructions` guidance string.
     /// Omitted from the `initialize` response when `null`.
     instructions: ?[]const u8 = null,
@@ -66,6 +67,7 @@ pub const ServerConfig = struct {
     /// a final LF or CRLF. Unix-socket transports may override their result limit.
     max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
     transport: Transport,
+    /// Names must be nonempty, unique, and distinct from built-in tool names.
     custom_tools: []const CustomTool = &.{},
 };
 
@@ -298,6 +300,12 @@ pub const McpServer = struct {
                 _ = try socket_mod.validateMaxLineBytes(us_max);
             }
         }
+        for (self.cfg.custom_tools, 0..) |tool, i| {
+            if (tool.name.len == 0 or findBuiltinTool(tool.name) != null) return error.InvalidConfig;
+            for (self.cfg.custom_tools[0..i]) |previous| {
+                if (std.mem.eql(u8, previous.name, tool.name)) return error.InvalidConfig;
+            }
+        }
         return max_line_bytes;
     }
 
@@ -307,6 +315,11 @@ pub const McpServer = struct {
         const max_line_bytes = try self.validateConfig();
         if (line.len > max_line_bytes) return writeJsonRpcError(writer, null, -32700, "Line too long");
 
+        try self.processValidatedLine(line, writer);
+    }
+
+    // runStream already validated the tool registry and checked the untrimmed line length.
+    fn processValidatedLine(self: *McpServer, line: []const u8, writer: *std.Io.Writer) !void {
         const req = switch (try parseRpcRequest(self.allocator, line)) {
             .ok => |r| r,
             .err => |e| return writeJsonRpcError(writer, e.id, e.code, e.msg),
@@ -422,7 +435,7 @@ pub const McpServer = struct {
         }) catch |err| {
             const code = switch (err) {
                 error.SocketNotFound => "socket_not_found",
-                error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout => "host_unresponsive",
+                error.ConnectionRefused, error.ConnectTimeout, error.ReadTimeout, error.WriteTimeout, error.UnexpectedEof => "host_unresponsive",
                 else => return err,
             };
             return std.json.Stringify.valueAlloc(self.allocator, .{
@@ -441,7 +454,11 @@ pub const McpServer = struct {
         var out_buf: [16 * 1024]u8 = undefined;
         var in_r = std.Io.File.stdin().readerStreaming(io, &in_buf);
         var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        try self.runStream(&in_r.interface, &out_w.interface);
+        self.runStream(&in_r.interface, &out_w.interface) catch |err| return switch (err) {
+            error.ReadFailed => in_r.err orelse error.ReadFailed,
+            error.WriteFailed => out_w.err orelse error.WriteFailed,
+            else => err,
+        };
     }
 
     pub fn runStream(self: *McpServer, stdin: *std.Io.Reader, stdout: *std.Io.Writer) !void {
@@ -466,7 +483,7 @@ pub const McpServer = struct {
                 } else {
                     const trimmed = std.mem.trim(u8, raw[0..logical_len], " \t\r\n");
                     if (trimmed.len > 0) {
-                        try self.processLine(trimmed, stdout);
+                        try self.processValidatedLine(trimmed, stdout);
                         try stdout.flush();
                     }
                 }
@@ -940,6 +957,30 @@ test "McpServer handles initialize, notifications, tools/list, built-in kiln too
     }
     try std.testing.expectEqual(@as(usize, 5), line_idx);
     try std.testing.expect(app.toggled);
+}
+
+test "MCP rejects empty, built-in and duplicate custom tool names before processing input" {
+    const Noop = struct {
+        fn custom(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) !void {}
+    };
+    var tools = [_]CustomTool{
+        .{ .name = "first", .description = "", .handler = Noop.custom },
+        .{ .name = "second", .description = "", .handler = Noop.custom },
+        .{ .name = "third", .description = "", .handler = Noop.custom },
+    };
+    var server = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .unix_socket = .{ .socket_path = "unused" } },
+        .custom_tools = &tools,
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    for ([_][]const u8{ "", "kiln_snapshot", "first" }) |name| {
+        tools[2].name = name;
+        try std.testing.expectError(error.InvalidConfig, server.processLine("{}", &out.writer));
+        var reader = std.Io.Reader.fixed("");
+        try std.testing.expectError(error.InvalidConfig, server.runStream(&reader, &out.writer));
+        try std.testing.expectEqual(0, out.written().len);
+    }
 }
 
 test "MCP validates custom schemas before writing a single listing record" {

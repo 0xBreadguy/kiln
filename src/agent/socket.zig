@@ -736,7 +736,8 @@ fn consumeLinePrefix(buf: *std.ArrayList(u8), allocator: std.mem.Allocator, coun
 }
 
 /// Sends one NDJSON command line to a live Kiln Unix socket and returns the single response line
-/// (trimmed of trailing `\r\n`). Caller frees the returned slice.
+/// (trimmed of trailing `\r\n`). EOF before LF returns `error.UnexpectedEof`.
+/// Caller frees the returned slice.
 /// `timeout_ms < 0` waits indefinitely (matching `poll(2)` semantics); `0` times out immediately.
 pub fn sendLine(
     allocator: std.mem.Allocator,
@@ -847,8 +848,7 @@ fn readLineDeadline(allocator: std.mem.Allocator, fd: std.c.fd_t, max_line_bytes
             if (unterminatedExceedsLimit(resp.items.len, chunk, max_line_bytes)) return error.ResponseTooLong;
             try resp.appendSlice(allocator, chunk);
         } else if (n == 0) {
-            if (resp.items.len == 0) return error.UnexpectedEof;
-            break;
+            return error.UnexpectedEof;
         } else {
             const e = std.c.errno(n);
             if (e != .AGAIN and e != .INTR) return error.ReadFailed;

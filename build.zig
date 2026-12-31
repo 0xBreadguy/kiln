@@ -84,7 +84,10 @@ pub fn build(b: *std.Build) void {
     // 1b. Opt-in `kiln-agent` module (Unix-domain socket attachment + stdio MCP)
     //     Zero bytes and zero syscalls unless explicitly imported by a consumer.
     // -------------------------------------------------------------------------
-    _ = b.addModule("kiln-agent", .{
+    const agent_options = b.addOptions();
+    agent_options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    const agent_build_options = agent_options.createModule();
+    const agent_mod = b.addModule("kiln-agent", .{
         .root_source_file = b.path("src/agent.zig"),
         .target = target,
         .optimize = optimize,
@@ -92,6 +95,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "kiln", .module = kiln_mod },
             .{ .name = "kiln-core", .module = kiln_core_mod },
+            .{ .name = "build_options", .module = agent_build_options },
         },
     });
 
@@ -174,9 +178,41 @@ pub fn build(b: *std.Build) void {
     addHostTest(b, test_step, "kiln-compat-tests", "src/compat/tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
     }, &.{});
-    addHostTest(b, test_step, "kiln-agent-tests", "src/agent.zig", optimize, true, &.{
+    const agent_host_imports = [_]std.Build.Module.Import{
         .{ .name = "kiln", .module = atlas_kiln_mod },
         .{ .name = "kiln-core", .module = kiln_core_mod },
+        .{ .name = "build_options", .module = agent_build_options },
+    };
+    addHostTest(b, test_step, "kiln-agent-tests", "src/agent.zig", optimize, true, &agent_host_imports, &.{});
+
+    const agent_host_mod = if (target.query.isNative()) agent_mod else b.createModule(.{
+        .root_source_file = b.path("src/agent.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &agent_host_imports,
+    });
+    const pipe_child = b.addExecutable(.{
+        .name = "mcp-stdio-child",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/mcp_stdio_child.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = atlas_kiln_mod },
+                .{ .name = "kiln-agent", .module = agent_host_mod },
+            },
+        }),
+    });
+    pipe_child.root_module.linkSystemLibrary("m", .{});
+    const pipe_options = b.addOptions();
+    pipe_options.addOptionPath("child_path", pipe_child.getEmittedBin());
+    addHostTest(b, test_step, "kiln-mcp-stdio-tests", "test/mcp_stdio_pipe_test.zig", optimize, true, &.{
+        .{ .name = "kiln", .module = atlas_kiln_mod },
+        .{ .name = "kiln-agent", .module = agent_host_mod },
+        .{ .name = "build_options", .module = agent_build_options },
+        .{ .name = "pipe_options", .module = pipe_options.createModule() },
     }, &.{});
     addHostTest(b, test_step, "kiln-example-minimal-ui", "examples/minimal_ui.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
