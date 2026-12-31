@@ -311,6 +311,37 @@ fn findGlyphIndexChecked(info: *const stb.stbtt_fontinfo, cp: c_int) !c_int {
     return gid;
 }
 
+fn checkGlyphMetrics(font_path: []const u8, px: f32, cp: u21, gw: usize, gh: usize, xoff: c_int, yoff: c_int) !void {
+    if (gw > std.math.maxInt(u8)) {
+        std.debug.print(
+            "kiln-bake-atlas: glyph metric out of KLA1 range in {s} @ {d}px for U+{X:0>4}: w={d} (valid u8: 0..255)\n",
+            .{ font_path, px, cp, gw },
+        );
+        return error.AtlasMetricOutOfRange;
+    }
+    if (gh > std.math.maxInt(u8)) {
+        std.debug.print(
+            "kiln-bake-atlas: glyph metric out of KLA1 range in {s} @ {d}px for U+{X:0>4}: h={d} (valid u8: 0..255)\n",
+            .{ font_path, px, cp, gh },
+        );
+        return error.AtlasMetricOutOfRange;
+    }
+    if (xoff < std.math.minInt(i8) or xoff > std.math.maxInt(i8)) {
+        std.debug.print(
+            "kiln-bake-atlas: glyph metric out of KLA1 range in {s} @ {d}px for U+{X:0>4}: xoff={d} (valid i8: -128..127)\n",
+            .{ font_path, px, cp, xoff },
+        );
+        return error.AtlasMetricOutOfRange;
+    }
+    if (yoff < std.math.minInt(i8) or yoff > std.math.maxInt(i8)) {
+        std.debug.print(
+            "kiln-bake-atlas: glyph metric out of KLA1 range in {s} @ {d}px for U+{X:0>4}: yoff={d} (valid i8: -128..127)\n",
+            .{ font_path, px, cp, yoff },
+        );
+        return error.AtlasMetricOutOfRange;
+    }
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -485,6 +516,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             stb.stbtt_GetGlyphBitmapBox(info, glyph_id, scale, scale, &box[0], &box[1], &box[2], &box[3]);
             const gw: usize = @intCast(@max(0, box[2] - box[0]));
             const gh: usize = @intCast(@max(0, box[3] - box[1]));
+            try checkGlyphMetrics(fonts.items[spec.font_id].path, spec.px, cp, gw, gh, box[0], box[1]);
             faces[face_idx].glyphs[gi] = .{
                 .xoff = @floatFromInt(box[0]),
                 .yoff = @floatFromInt(box[1]),
@@ -493,7 +525,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 .xadvance = @as(f32, @floatFromInt(hm[0])) * scale,
             };
             if (gw > 0 and gh > 0) {
-                if (gw > std.math.maxInt(u8) or gh > std.math.maxInt(u8)) return error.AtlasMetricOutOfRange;
                 const key = try allocator.alloc(u8, 2 + gw * gh);
                 key[0] = @intCast(gw);
                 key[1] = @intCast(gh);

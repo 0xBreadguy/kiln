@@ -43,6 +43,9 @@ jobs:
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
 
+      - name: Build and run starter examples
+        run: zig build examples
+
       - name: Packaged consumer check (fetched tarball, exported modules, baker, starters, wasm32)
         run: test/consumer/check.sh
 
@@ -210,8 +213,14 @@ jobs:
       - name: Unit tests & KLA1 atlas bake (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast test
 
+      - name: Build and run starter examples
+        run: zig build examples
+
       - name: Headless CGL GPU verification (Debug, SDL3-free)
         run: zig build test-headless
+
+      - name: Headless CGL GPU verification (ReleaseFast, SDL3-free)
+        run: zig build -Doptimize=ReleaseFast test-headless
 
       - name: Headless CGL GPU verification + SDL3 demo link (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast demo -- --verify-headless
