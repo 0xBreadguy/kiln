@@ -116,7 +116,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.1.2
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.2.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -177,8 +177,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and view
 
 From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its stable surface: breaking changes require a new major version, and additive changes ship in minor releases.
 
-- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract and `KLA1` atlas format described in [ARCHITECTURE.md](ARCHITECTURE.md).
-- **Experimental:** `kiln-agent`, including its live socket protocol and the built-in `kiln_*` MCP tool names and schemas, may change in any minor release.
+- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations from `v1.0.0`, and `kiln-agent` (including its live socket protocol and built-in `kiln_*` MCP tool names and schemas) from `v1.2.0` (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract and `KLA1` atlas format described in [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Escape hatches:** `kiln.layout.clay`, `kiln.gfx.gl`, and `kiln.host.sdl3` are thin bindings that track upstream Clay, OpenGL, and SDL3. Use them freely, but they are not semver-covered and may change when those dependencies do.
 - **Internal:** the `KSH1` program-binary cache format, Kiln's packed GPU instance layouts, and source file paths under `src/` are implementation details.
 - **Zig toolchain:** raising `minimum_zig_version` ships as a minor release and is called out in the release notes.
