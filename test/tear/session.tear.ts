@@ -47,6 +47,7 @@ type Reply = {
   failed_step?: number;
   snapshot?: Snapshot;
   nodes?: Snapshot["nodes"];
+  capabilities?: { events: boolean; actions: boolean; capture: boolean; probe: boolean; scroll_into_view: boolean };
 };
 
 // The .tear.ts runner owns choices/check. Send the native host tear's v4 frames,
@@ -164,6 +165,11 @@ export default test<Command, State, { kiln: typeof kiln }>({
     const nodes = cmd.op === "snapshot" ? reply.nodes : reply.snapshot?.nodes;
     if (cmd.op === "snapshot" || (cmd.op === "act" && "steps" in cmd && cmd.include_snapshot)) {
       expect(nodes?.find(n => n.id === "api.token")?.value, "privacy-no-leak").toEqual("[redacted]");
+    }
+    if (cmd.op === "snapshot") {
+      expect(reply.capabilities, "capabilities-present").toEqual({
+        events: true, actions: true, capture: false, probe: false, scroll_into_view: true,
+      });
     }
     if (cmd.op === "act" || cmd.op === "seek" || cmd.op === "sync_clock") {
       assert(after.time_secs >= before.time_secs, "clock-monotonic");

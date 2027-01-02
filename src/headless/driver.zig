@@ -23,7 +23,15 @@ pub const MAX_SEEK_FRAMES = session_mod.MAX_SEEK_FRAMES;
 pub const MAX_SETTLE_FRAMES = session_mod.MAX_SETTLE_FRAMES;
 pub const MAX_DRAG_STEPS = session_mod.MAX_DRAG_STEPS;
 pub const MAX_ACTION_DELTA = session_mod.MAX_ACTION_DELTA;
-pub const MAX_LINE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Backwards-compatible alias for `DEFAULT_MAX_LINE_BYTES`.
+pub const MAX_LINE_BYTES: usize = DEFAULT_MAX_LINE_BYTES;
+
+pub fn validateMaxLineBytes(limit: usize) error{InvalidConfig}!usize {
+    if (limit == 0 or limit > HARD_MAX_LINE_BYTES) return error.InvalidConfig;
+    return limit;
+}
 
 pub const AppCallbacks = session_mod.AppCallbacks;
 pub const BatchBegin = session_mod.BatchBegin;
@@ -44,10 +52,13 @@ pub const SessionConfig = struct {
     clear_color: [4]f32 = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 },
     /// Trusted directory confining NDJSON `snapshot`/`export_frame` PNG writes (null = current working directory).
     output_dir: ?[]const u8 = null,
+    /// Maximum inbound NDJSON line length in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
 
     pub fn validate(self: SessionConfig) !f32 {
         const safe_dpr = try session_mod.validateViewport(self.width, self.height, self.dpr);
         try clay_mod.validateMaxElements(self.max_elements);
+        _ = try validateMaxLineBytes(self.max_line_bytes);
         return safe_dpr;
     }
 };
@@ -61,6 +72,10 @@ pub const FrameRecorder = struct {
     sink: *std.Io.Writer,
     /// Frames written to `sink` so far.
     frames: u64 = 0,
+    /// Frames skipped because `width`/`height` did not match the recorder ring.
+    skipped_size_mismatch: u64 = 0,
+    /// When true, a size mismatch also sets `err = error.FrameSizeMismatch`.
+    fail_on_size_mismatch: bool = false,
     /// First readback or sink error; later frames are dropped and `finish` returns it.
     err: ?anyerror = null,
 
@@ -82,7 +97,11 @@ pub const FrameRecorder = struct {
     /// writes, the color buffer, and rasterization (so leaked GL state cannot skip redaction) and leaves scissor disabled, so
     /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
-        if (self.err != null or std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) return;
+        if (self.err != null) return;
+        if (std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) {
+            self.noteSizeMismatch();
+            return;
+        }
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
         gl_mod.selectColorBuffer(fbo);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
@@ -101,6 +120,11 @@ pub const FrameRecorder = struct {
     pub fn finish(self: *FrameRecorder) !u64 {
         if (self.err == null) self.write(self.ring.flushLast());
         return self.err orelse self.frames;
+    }
+
+    fn noteSizeMismatch(self: *FrameRecorder) void {
+        self.skipped_size_mismatch += 1;
+        if (self.fail_on_size_mismatch) self.err = error.FrameSizeMismatch;
     }
 
     fn write(self: *FrameRecorder, popped: anyerror!?[]const u8) void {
@@ -132,6 +156,7 @@ pub const HeadlessDriver = struct {
     dpr: f32,
     clear_color: [4]f32,
     output_dir_fd: std.Io.Dir,
+    max_line_bytes: usize,
     /// When set, every frame the session steps (never `export_frame` renders) is captured into it.
     recorder: ?*FrameRecorder = null,
 
@@ -188,6 +213,7 @@ pub const HeadlessDriver = struct {
             .dpr = safe_dpr,
             .clear_color = cfg.clear_color,
             .output_dir_fd = out_dir_fd,
+            .max_line_bytes = cfg.max_line_bytes,
         };
     }
 
@@ -222,6 +248,7 @@ pub const HeadlessDriver = struct {
             .resize = resizeCb,
             .capture_png = capturePngCb,
             .probe_pixel = probePixelCb,
+            .capture_png_and_probe = capturePngAndProbeCb,
             .frame_stepped = frameSteppedCb,
         };
     }
@@ -291,6 +318,26 @@ pub const HeadlessDriver = struct {
         const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
         defer self.allocator.free(png_bytes);
         try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
+    }
+
+    fn capturePngAndProbeCb(
+        raw: *anyopaque,
+        rel_path: []const u8,
+        probes: []const [2]i32,
+        out_pixels: [][4]u8,
+        sem: *const semantics_mod.SemanticTree,
+    ) anyerror!void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        if (sem.truncated) return error.SemanticTreeTruncated;
+        if (out_pixels.len < probes.len) return error.InvalidProbeBuffer;
+        try png_mod.validateSafeRelativePath(rel_path);
+        const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
+        defer self.allocator.free(rgba);
+        session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
+        defer self.allocator.free(png_bytes);
+        try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
+        for (probes, 0..) |pt, i| out_pixels[i] = png_mod.sampleTopDownRgba(rgba, self.egl.width, self.egl.height, pt[0], pt[1]);
     }
 
     fn probePixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 {
@@ -368,7 +415,7 @@ pub const HeadlessDriver = struct {
         var out_buf: [4096]u8 = undefined;
         var in_r = std.Io.File.stdin().readerStreaming(io, &in_buf);
         var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        processNdjsonStream(self.allocator, &in_r.interface, &out_w.interface, self, handleCommandJson) catch |err| return switch (err) {
+        processNdjsonStreamLimited(self.allocator, &in_r.interface, &out_w.interface, self, handleCommandJson, self.max_line_bytes) catch |err| return switch (err) {
             error.ReadFailed => in_r.err orelse error.ReadFailed,
             error.WriteFailed => out_w.err orelse error.WriteFailed,
             else => err,
@@ -377,12 +424,17 @@ pub const HeadlessDriver = struct {
 };
 
 pub fn processNdjsonStream(allocator: std.mem.Allocator, stdin: *std.Io.Reader, stdout: *std.Io.Writer, ctx: anytype, comptime handle: anytype) !void {
+    return processNdjsonStreamLimited(allocator, stdin, stdout, ctx, handle, MAX_LINE_BYTES);
+}
+
+pub fn processNdjsonStreamLimited(allocator: std.mem.Allocator, stdin: *std.Io.Reader, stdout: *std.Io.Writer, ctx: anytype, comptime handle: anytype, max_line_bytes: usize) !void {
+    const limit = try validateMaxLineBytes(max_line_bytes);
     var line_w: std.Io.Writer.Allocating = .init(allocator);
     defer line_w.deinit();
     while (true) {
         line_w.clearRetainingCapacity();
         var eof = false;
-        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(MAX_LINE_BYTES + 1))) |_| {
+        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(limit + 1))) |_| {
             _ = stdin.takeByte() catch |err| switch (err) {
                 error.EndOfStream => eof = true,
                 error.ReadFailed => return error.ReadFailed,
@@ -465,7 +517,7 @@ test "processNdjsonStream handles EOF without newline, oversized lines, flushes,
     var r: std.Io.Reader = .fixed(in_s);
     try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
     try std.testing.expectEqual([2]usize{ 3, 4 }, .{ h.calls, h.flushes });
-    try std.testing.expectEqualStrings("ok:262144\n{\"ok\":false,\"error\":\"line_too_long\"}\n{\"ok\":false,\"error\":\"BadReq\"}\nok:5\n", h.w.buffered());
+    try std.testing.expectEqualStrings("ok:1048576\n{\"ok\":false,\"error\":\"line_too_long\"}\n{\"ok\":false,\"error\":\"BadReq\"}\nok:5\n", h.w.buffered());
     r = .fixed(in_s[big.len + 1 .. big.len + 1 + MAX_LINE_BYTES + 1]);
     h.w.end = 0;
     try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
@@ -482,8 +534,35 @@ test "HeadlessDriver.SessionConfig exposes max_elements with parity and fail-fas
     try std.testing.expectEqual(@as(i32, 2048), gpu_cfg.max_elements);
     try std.testing.expectEqual(@as(f32, 1.0), try gpu_cfg.validate());
     try std.testing.expectEqual(@as(f32, 1.0), try (SessionConfig{ .max_elements = 8192 }).validate());
+    try std.testing.expectEqual(DEFAULT_MAX_LINE_BYTES, (SessionConfig{}).max_line_bytes);
+    try std.testing.expectError(error.InvalidConfig, (SessionConfig{ .max_line_bytes = 0 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (SessionConfig{ .max_line_bytes = HARD_MAX_LINE_BYTES + 1 }).validate());
 
     for ([_]i32{ std.math.minInt(i32), -1, 0, clay_mod.MIN_LAYOUT_ELEMENTS - 1, clay_mod.MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
         try std.testing.expectError(error.InvalidMaxElements, (SessionConfig{ .max_elements = bad }).validate());
     }
+}
+
+test "FrameRecorder surfaces size mismatches without a GL context" {
+    var rec = FrameRecorder{
+        .ring = undefined,
+        .sink = undefined,
+    };
+    rec.ring.width = 8;
+    rec.ring.height = 4;
+    rec.noteSizeMismatch();
+    try std.testing.expectEqual(@as(u64, 1), rec.skipped_size_mismatch);
+    try std.testing.expect(rec.err == null);
+    rec.fail_on_size_mismatch = true;
+    rec.noteSizeMismatch();
+    try std.testing.expectEqual(@as(u64, 2), rec.skipped_size_mismatch);
+    try std.testing.expectEqual(error.FrameSizeMismatch, rec.err.?);
+}
+
+test "png.sampleTopDownRgba reads packed pixels and zeros OOB coords" {
+    const rgba = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try std.testing.expectEqual([4]u8{ 1, 2, 3, 4 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 0, 0));
+    try std.testing.expectEqual([4]u8{ 13, 14, 15, 16 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 1, 1));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, -1, 0));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 2, 0));
 }

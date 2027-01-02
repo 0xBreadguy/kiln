@@ -85,6 +85,7 @@ pub const sdl = struct {
     pub const SDL_EVENT_WINDOW_CLOSE_REQUESTED: SDL_EventType = 0x210;
     pub const SDL_EVENT_KEY_DOWN: SDL_EventType = 0x300;
     pub const SDL_EVENT_KEY_UP: SDL_EventType = 0x301;
+    pub const SDL_EVENT_TEXT_EDITING: SDL_EventType = 0x302;
     pub const SDL_EVENT_TEXT_INPUT: SDL_EventType = 0x303;
     pub const SDL_EVENT_MOUSE_MOTION: SDL_EventType = 0x400;
     pub const SDL_EVENT_MOUSE_BUTTON_DOWN: SDL_EventType = 0x401;
@@ -102,6 +103,8 @@ pub const sdl = struct {
     pub const SDL_BUTTON_LEFT: u8 = 1;
     pub const SDL_BUTTON_MIDDLE: u8 = 2;
     pub const SDL_BUTTON_RIGHT: u8 = 3;
+    pub const SDL_BUTTON_X1: u8 = 4;
+    pub const SDL_BUTTON_X2: u8 = 5;
     pub const SDL_KMOD_NONE: SDL_Keymod = 0x0000;
     pub const SDL_KMOD_LSHIFT: SDL_Keymod = 0x0001;
     pub const SDL_KMOD_RSHIFT: SDL_Keymod = 0x0002;
@@ -195,12 +198,27 @@ pub const sdl = struct {
         integer_x: i32,
         integer_y: i32,
     };
+    pub const SDL_TextEditingEvent = extern struct {
+        type: SDL_EventType,
+        reserved: u32,
+        timestamp: u64,
+        windowID: SDL_WindowID,
+        text: ?[*:0]const u8,
+        start: i32,
+        length: i32,
+    };
     pub const SDL_TextInputEvent = extern struct {
         type: SDL_EventType,
         reserved: u32,
         timestamp: u64,
         windowID: SDL_WindowID,
         text: ?[*:0]const u8,
+    };
+    pub const SDL_Rect = extern struct {
+        x: c_int,
+        y: c_int,
+        w: c_int,
+        h: c_int,
     };
     pub const SDL_DropEvent = extern struct {
         type: SDL_EventType,
@@ -218,6 +236,7 @@ pub const sdl = struct {
         common: SDL_CommonEvent,
         window: SDL_WindowEvent,
         key: SDL_KeyboardEvent,
+        edit: SDL_TextEditingEvent,
         text: SDL_TextInputEvent,
         motion: SDL_MouseMotionEvent,
         button: SDL_MouseButtonEvent,
@@ -260,6 +279,7 @@ pub const sdl = struct {
     pub extern "c" fn SDL_GetModState() SDL_Keymod;
     pub extern "c" fn SDL_StartTextInput(window: ?*SDL_Window) bool;
     pub extern "c" fn SDL_StopTextInput(window: ?*SDL_Window) bool;
+    pub extern "c" fn SDL_SetTextInputArea(window: ?*SDL_Window, rect: ?*const SDL_Rect, cursor: c_int) bool;
     pub extern "c" fn SDL_GetClipboardText() ?[*:0]u8;
     pub extern "c" fn SDL_SetClipboardText(text: [*:0]const u8) bool;
     pub extern "c" fn SDL_free(mem: ?*anyopaque) void;
@@ -272,12 +292,13 @@ comptime {
     if (@sizeOf(sdl.SDL_Event) != 128 or @alignOf(sdl.SDL_Event) != 8) @compileError("SDL_Event ABI layout mismatch");
     if (@sizeOf(usize) == 8) {
         if (@sizeOf(sdl.SDL_TextInputEvent) != 32 or @offsetOf(sdl.SDL_TextInputEvent, "text") != 24) @compileError("SDL_TextInputEvent ABI mismatch");
+        if (@sizeOf(sdl.SDL_TextEditingEvent) != 40 or @offsetOf(sdl.SDL_TextEditingEvent, "text") != 24 or @offsetOf(sdl.SDL_TextEditingEvent, "start") != 32 or @offsetOf(sdl.SDL_TextEditingEvent, "length") != 36) @compileError("SDL_TextEditingEvent ABI mismatch");
         if (@sizeOf(sdl.SDL_DropEvent) != 48 or @offsetOf(sdl.SDL_DropEvent, "source") != 32 or @offsetOf(sdl.SDL_DropEvent, "data") != 40) @compileError("SDL_DropEvent ABI mismatch");
     }
     for (.{
         .{ sdl.SDL_AudioSpec, 12 },       .{ sdl.SDL_CommonEvent, 16 },      .{ sdl.SDL_WindowEvent, 32 },
         .{ sdl.SDL_KeyboardEvent, 40 },   .{ sdl.SDL_MouseMotionEvent, 48 }, .{ sdl.SDL_MouseButtonEvent, 40 },
-        .{ sdl.SDL_MouseWheelEvent, 56 }, .{ sdl.SDL_QuitEvent, 16 },
+        .{ sdl.SDL_MouseWheelEvent, 56 }, .{ sdl.SDL_QuitEvent, 16 },        .{ sdl.SDL_Rect, 16 },
     }) |pair| if (@sizeOf(pair[0]) != pair[1]) @compileError("SDL3 struct size mismatch");
     for (.{
         .{ sdl.SDL_AudioSpec, "channels", 4 },         .{ sdl.SDL_AudioSpec, "freq", 8 },
@@ -293,7 +314,8 @@ comptime {
         .{ sdl.SDL_MouseWheelEvent, "x", 24 },         .{ sdl.SDL_MouseWheelEvent, "y", 28 },
         .{ sdl.SDL_MouseWheelEvent, "direction", 32 }, .{ sdl.SDL_MouseWheelEvent, "mouse_x", 36 },
         .{ sdl.SDL_MouseWheelEvent, "mouse_y", 40 },   .{ sdl.SDL_MouseWheelEvent, "integer_x", 44 },
-        .{ sdl.SDL_MouseWheelEvent, "integer_y", 48 },
+        .{ sdl.SDL_MouseWheelEvent, "integer_y", 48 }, .{ sdl.SDL_Rect, "y", 4 },
+        .{ sdl.SDL_Rect, "w", 8 },                     .{ sdl.SDL_Rect, "h", 12 },
     }) |check| if (@offsetOf(check[0], check[1]) != check[2]) @compileError("SDL3 struct field offset mismatch");
 }
 
@@ -309,8 +331,8 @@ pub const DesktopWindow = struct {
     last_mouse_y: f32 = 0,
     active_cursor: host.CursorShape = .default,
     cursors: [8]?*sdl.SDL_Cursor = @splat(null),
-    text_buf: [256]u8 = undefined,
-    drop_buf: [1024]u8 = undefined,
+    text_buf: [1024]u8 = undefined,
+    drop_buf: [4096]u8 = undefined,
 
     pub fn init(cfg: host.WindowConfig) !DesktopWindow {
         if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) {
@@ -398,6 +420,13 @@ pub const DesktopWindow = struct {
 
     pub fn stopTextInput(self: *DesktopWindow) void {
         _ = sdl.SDL_StopTextInput(self.window);
+    }
+
+    /// Sets the IME candidate window area in logical window coordinates.
+    /// Returns `false` if SDL rejects the request (`SDL_GetError()`).
+    pub fn setTextInputArea(self: *DesktopWindow, x: i32, y: i32, w: i32, h: i32, cursor: i32) bool {
+        const rect = sdl.SDL_Rect{ .x = x, .y = y, .w = w, .h = h };
+        return sdl.SDL_SetTextInputArea(self.window, &rect, cursor);
     }
 
     pub fn setCursor(self: *DesktopWindow, shape: host.CursorShape) void {
@@ -500,29 +529,75 @@ pub const DesktopWindow = struct {
                 self.last_mouse_y = ev.motion.y;
                 break :blk .{ .pointer_move = .{ .x = ev.motion.x, .y = ev.motion.y, .dx = ev.motion.xrel, .dy = ev.motion.yrel } };
             },
-            sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => .{ .pointer_down = .{ .x = ev.button.x, .y = ev.button.y, .button = mapButton(ev.button.button), .mods = mapMods(sdl.SDL_GetModState()) } },
-            sdl.SDL_EVENT_MOUSE_BUTTON_UP => .{ .pointer_up = .{ .x = ev.button.x, .y = ev.button.y, .button = mapButton(ev.button.button), .mods = mapMods(sdl.SDL_GetModState()) } },
-            sdl.SDL_EVENT_MOUSE_WHEEL => .{ .wheel = .{ .x = self.last_mouse_x, .y = self.last_mouse_y, .dx = ev.wheel.x, .dy = ev.wheel.y, .mods = mapMods(sdl.SDL_GetModState()) } },
+            sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => self.translateButton(ev, true),
+            sdl.SDL_EVENT_MOUSE_BUTTON_UP => self.translateButton(ev, false),
+            sdl.SDL_EVENT_MOUSE_WHEEL => self.translateWheel(ev, mapMods(sdl.SDL_GetModState())),
             sdl.SDL_EVENT_KEY_DOWN => .{ .key_down = .{ .key = mapKey(ev.key.key), .repeat = ev.key.repeat, .mods = mapMods(ev.key.mod) } },
             sdl.SDL_EVENT_KEY_UP => .{ .key_up = .{ .key = mapKey(ev.key.key), .mods = mapMods(ev.key.mod) } },
-            sdl.SDL_EVENT_TEXT_INPUT => blk: {
-                const ptr = ev.text.text orelse break :blk null;
-                const s = std.mem.span(ptr);
-                const n = @min(s.len, self.text_buf.len);
-                @memcpy(self.text_buf[0..n], s[0..n]);
-                break :blk .{ .text_input = .{ .text = self.text_buf[0..n] } };
-            },
-            sdl.SDL_EVENT_DROP_FILE => blk: {
-                const ptr = ev.drop.data orelse break :blk null;
-                const s = std.mem.span(ptr);
-                const n = @min(s.len, self.drop_buf.len);
-                @memcpy(self.drop_buf[0..n], s[0..n]);
-                break :blk .{ .file_drop = .{ .path = self.drop_buf[0..n], .x = ev.drop.x, .y = ev.drop.y } };
-            },
+            sdl.SDL_EVENT_TEXT_EDITING => self.translateTextEditing(ev),
+            sdl.SDL_EVENT_TEXT_INPUT => self.translateTextInput(ev),
+            sdl.SDL_EVENT_DROP_FILE => self.translateDrop(ev),
             else => null,
         };
     }
+
+    fn translateButton(_: *DesktopWindow, ev: *const sdl.SDL_Event, down: bool) ?host.Event {
+        const button = mapButton(ev.button.button) orelse return null;
+        const mods = mapMods(sdl.SDL_GetModState());
+        return if (down)
+            .{ .pointer_down = .{ .x = ev.button.x, .y = ev.button.y, .button = button, .mods = mods } }
+        else
+            .{ .pointer_up = .{ .x = ev.button.x, .y = ev.button.y, .button = button, .mods = mods } };
+    }
+
+    fn translateWheel(self: *DesktopWindow, ev: *const sdl.SDL_Event, mods: host.Modifiers) host.Event {
+        self.last_mouse_x = ev.wheel.mouse_x;
+        self.last_mouse_y = ev.wheel.mouse_y;
+        return .{ .wheel = .{
+            .x = ev.wheel.mouse_x,
+            .y = ev.wheel.mouse_y,
+            .dx = ev.wheel.x,
+            .dy = ev.wheel.y,
+            .mods = mods,
+        } };
+    }
+
+    fn translateTextInput(self: *DesktopWindow, ev: *const sdl.SDL_Event) ?host.Event {
+        const ptr = ev.text.text orelse return null;
+        const copied = copyUtf8Floor(self.text_buf[0..], std.mem.span(ptr));
+        return .{ .text_input = .{ .text = copied } };
+    }
+
+    fn translateTextEditing(self: *DesktopWindow, ev: *const sdl.SDL_Event) host.Event {
+        const src = if (ev.edit.text) |ptr| std.mem.span(ptr) else "";
+        const copied = copyUtf8Floor(self.text_buf[0..], src);
+        return .{ .text_editing = .{ .text = copied, .start = ev.edit.start, .length = ev.edit.length } };
+    }
+
+    fn translateDrop(self: *DesktopWindow, ev: *const sdl.SDL_Event) ?host.Event {
+        const ptr = ev.drop.data orelse return null;
+        const s = std.mem.span(ptr);
+        if (s.len > self.drop_buf.len) {
+            std.log.warn("SDL_EVENT_DROP_FILE path exceeds {d} bytes; dropping event", .{self.drop_buf.len});
+            return null;
+        }
+        @memcpy(self.drop_buf[0..s.len], s);
+        return .{ .file_drop = .{ .path = self.drop_buf[0..s.len], .x = ev.drop.x, .y = ev.drop.y } };
+    }
 };
+
+/// Copies `src` into `dst`, flooring a truncated copy to a UTF-8 codepoint boundary.
+fn copyUtf8Floor(dst: []u8, src: []const u8) []const u8 {
+    const n = utf8FloorLen(src, dst.len);
+    @memcpy(dst[0..n], src[0..n]);
+    return dst[0..n];
+}
+
+fn utf8FloorLen(src: []const u8, max_len: usize) usize {
+    var n = @min(src.len, max_len);
+    while (n > 0 and n < src.len and (src[n] & 0xC0) == 0x80) n -= 1;
+    return n;
+}
 
 /// Event type registered by the first `DesktopWindow.init`, so wakes never alias app-registered events.
 var wake_event_type = std.atomic.Value(u32).init(0);
@@ -536,12 +611,14 @@ pub fn pushWakeEvent() void {
     if (ev.type != 0) _ = sdl.SDL_PushEvent(&ev);
 }
 
-fn mapButton(b: u8) host.MouseButton {
+fn mapButton(b: u8) ?host.MouseButton {
     return switch (b) {
         sdl.SDL_BUTTON_LEFT => .left,
         sdl.SDL_BUTTON_MIDDLE => .middle,
         sdl.SDL_BUTTON_RIGHT => .right,
-        else => .left,
+        sdl.SDL_BUTTON_X1 => .x1,
+        sdl.SDL_BUTTON_X2 => .x2,
+        else => null,
     };
 }
 
@@ -609,7 +686,11 @@ test "sdl3 event layout, key/button/mod mapping" {
     try std.testing.expectEqual(host.Key.enter, mapKey(ev.key.key));
     try std.testing.expectEqual(host.Key.z, mapKey('z'));
     try std.testing.expectEqual(host.Key.num9, mapKey('9'));
-    try std.testing.expectEqual(host.MouseButton.right, mapButton(sdl.SDL_BUTTON_RIGHT));
+    try std.testing.expectEqual(host.MouseButton.right, mapButton(sdl.SDL_BUTTON_RIGHT).?);
+    try std.testing.expectEqual(host.MouseButton.x1, mapButton(sdl.SDL_BUTTON_X1).?);
+    try std.testing.expectEqual(host.MouseButton.x2, mapButton(sdl.SDL_BUTTON_X2).?);
+    try std.testing.expect(mapButton(0) == null);
+    try std.testing.expect(mapButton(6) == null);
     const mods = mapMods(ev.key.mod);
     try std.testing.expect(mods.shift and mods.ctrl and !mods.alt and !mods.super);
     ev = .{ .motion = std.mem.zeroInit(sdl.SDL_MouseMotionEvent, .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .x = @as(f32, 12.5) }) };
@@ -632,10 +713,13 @@ test "sdl3 declares audio gain, clipboard, and window minimum size bindings with
         std.debug.assert(@hasDecl(sdl, "SDL_SetWindowMinimumSize"));
         std.debug.assert(@hasDecl(sdl, "SDL_GetClipboardText"));
         std.debug.assert(@hasDecl(sdl, "SDL_SetClipboardText"));
+        std.debug.assert(@hasDecl(sdl, "SDL_SetTextInputArea"));
         std.debug.assert(@hasDecl(DesktopWindow, "getClipboardText"));
         std.debug.assert(@hasDecl(DesktopWindow, "setClipboardText"));
+        std.debug.assert(@hasDecl(DesktopWindow, "setTextInputArea"));
         std.debug.assert(@TypeOf(pushWakeEvent) == fn () void and @TypeOf(DesktopWindow.isOccluded) == fn (*const DesktopWindow) bool);
         std.debug.assert(@TypeOf(DesktopWindow.setMinimumSize) == fn (*DesktopWindow, i32, i32) bool);
+        std.debug.assert(@TypeOf(DesktopWindow.setTextInputArea) == fn (*DesktopWindow, i32, i32, i32, i32, i32) bool);
         const get_clip_fn = @typeInfo(@TypeOf(DesktopWindow.getClipboardText)).@"fn";
         std.debug.assert(get_clip_fn.param_types.len == 2);
         std.debug.assert(get_clip_fn.param_types[0].? == *const DesktopWindow);
@@ -648,4 +732,81 @@ test "sdl3 declares audio gain, clipboard, and window minimum size bindings with
         std.debug.assert(set_clip_fn.param_types[2].? == []const u8);
         std.debug.assert(@typeInfo(set_clip_fn.return_type.?).error_union.payload == bool);
     }
+}
+
+test "sdl3 wheel uses event mouse coords, UTF-8 floors text, rejects overlong drops, and maps IME preedit" {
+    var win: DesktopWindow = undefined;
+    win.last_mouse_x = 1;
+    win.last_mouse_y = 2;
+    win.text_buf = undefined;
+    win.drop_buf = undefined;
+
+    var wheel_ev: sdl.SDL_Event = .{ .wheel = std.mem.zeroInit(sdl.SDL_MouseWheelEvent, .{
+        .type = sdl.SDL_EVENT_MOUSE_WHEEL,
+        .x = 0.5,
+        .y = -1.25,
+        .mouse_x = 40.0,
+        .mouse_y = 80.0,
+    }) };
+    const wheel = win.translateWheel(&wheel_ev, .{});
+    try std.testing.expectEqual(@as(f32, 40.0), wheel.wheel.x);
+    try std.testing.expectEqual(@as(f32, 80.0), wheel.wheel.y);
+    try std.testing.expectEqual(@as(f32, 40.0), win.last_mouse_x);
+    try std.testing.expectEqual(@as(f32, 80.0), win.last_mouse_y);
+
+    const ascii = "hello";
+    var text_ev: sdl.SDL_Event = .{ .text = std.mem.zeroInit(sdl.SDL_TextInputEvent, .{
+        .type = sdl.SDL_EVENT_TEXT_INPUT,
+        .text = ascii.ptr,
+    }) };
+    const typed = win.translateTextInput(&text_ev).?;
+    try std.testing.expectEqualStrings("hello", typed.text_input.text);
+
+    var long_utf8: [1026]u8 = undefined;
+    @memset(long_utf8[0..1022], 'a');
+    long_utf8[1022] = 0xE3; // start of U+306B; buffer ends mid-sequence
+    long_utf8[1023] = 0x81;
+    long_utf8[1024] = 0xAB;
+    long_utf8[1025] = 0;
+    var long_ev: sdl.SDL_Event = .{ .text = std.mem.zeroInit(sdl.SDL_TextInputEvent, .{
+        .type = sdl.SDL_EVENT_TEXT_INPUT,
+        .text = @as(?[*:0]const u8, @ptrCast(&long_utf8[0])),
+    }) };
+    const truncated = win.translateTextInput(&long_ev).?;
+    try std.testing.expectEqual(@as(usize, 1022), truncated.text_input.text.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(truncated.text_input.text));
+
+    const preedit = "かな";
+    var edit_ev: sdl.SDL_Event = .{ .edit = std.mem.zeroInit(sdl.SDL_TextEditingEvent, .{
+        .type = sdl.SDL_EVENT_TEXT_EDITING,
+        .text = preedit.ptr,
+        .start = 1,
+        .length = 2,
+    }) };
+    const editing = win.translateTextEditing(&edit_ev);
+    try std.testing.expectEqualStrings("かな", editing.text_editing.text);
+    try std.testing.expectEqual(@as(i32, 1), editing.text_editing.start);
+    try std.testing.expectEqual(@as(i32, 2), editing.text_editing.length);
+
+    const short_path = "/tmp/drop.txt";
+    var drop_ev: sdl.SDL_Event = .{ .drop = std.mem.zeroInit(sdl.SDL_DropEvent, .{
+        .type = sdl.SDL_EVENT_DROP_FILE,
+        .x = 3,
+        .y = 4,
+        .data = short_path.ptr,
+    }) };
+    const dropped = win.translateDrop(&drop_ev).?;
+    try std.testing.expectEqualStrings("/tmp/drop.txt", dropped.file_drop.path);
+
+    var long_path: [4098]u8 = undefined;
+    @memset(&long_path, 'p');
+    long_path[4097] = 0;
+    var long_drop: sdl.SDL_Event = .{ .drop = std.mem.zeroInit(sdl.SDL_DropEvent, .{
+        .type = sdl.SDL_EVENT_DROP_FILE,
+        .data = @as(?[*:0]const u8, @ptrCast(&long_path[0])),
+    }) };
+    try std.testing.expect(win.translateDrop(&long_drop) == null);
+
+    try std.testing.expectEqual(@as(usize, 1024), win.text_buf.len);
+    try std.testing.expectEqual(@as(usize, 4096), win.drop_buf.len);
 }

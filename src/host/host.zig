@@ -101,6 +101,10 @@ pub const MouseButton = enum(u8) {
     left = 0,
     middle = 1,
     right = 2,
+    /// Side button (SDL `SDL_BUTTON_X1`).
+    x1 = 3,
+    /// Side button (SDL `SDL_BUTTON_X2`).
+    x2 = 4,
 };
 
 pub const Key = enum(u16) {
@@ -331,6 +335,8 @@ pub const Event = union(enum) {
     key_up: struct { key: Key, mods: Modifiers, source: InputSource = .user },
     /// UTF-8 text entry (from IME / keyboard text input or agent `text` action).
     text_input: struct { text: []const u8, source: InputSource = .user },
+    /// IME composition / preedit (`start`/`length` are UTF-8 cursor offsets, or `-1` when unset).
+    text_editing: struct { text: []const u8, start: i32, length: i32 },
     /// Clipboard or agent paste payload.
     paste: struct { text: []const u8, source: InputSource = .user },
     /// File path dropped onto the window (logical coordinates when provided by the host).
@@ -371,6 +377,18 @@ test "KeyShortcut.parse extracts modifier chords and handles literal plus" {
     const s4 = KeyShortcut.parse(" ");
     try std.testing.expectEqual(Key.space, s4.key);
     try std.testing.expect(!s4.mods.any());
+}
+
+test "MouseButton includes side buttons x1 and x2" {
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(MouseButton.x1));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(MouseButton.x2));
+}
+
+test "Event includes IME text_editing preedit payload" {
+    const ev: Event = .{ .text_editing = .{ .text = "に", .start = 0, .length = 1 } };
+    try std.testing.expectEqualStrings("に", ev.text_editing.text);
+    try std.testing.expectEqual(@as(i32, 0), ev.text_editing.start);
+    try std.testing.expectEqual(@as(i32, 1), ev.text_editing.length);
 }
 
 test "WindowConfig defaults are backwards-compatible with unconstrained min size" {

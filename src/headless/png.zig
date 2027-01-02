@@ -46,6 +46,16 @@ pub fn probePixel(fbo: gl.GLuint, width: i32, height: i32, x: i32, y: i32) [4]u8
     return px;
 }
 
+/// Samples a top-left-origin pixel from a packed RGBA8 buffer (`width * height * 4` bytes).
+/// Out-of-bounds coordinates return `{0,0,0,0}`, matching `probePixel`.
+pub fn sampleTopDownRgba(rgba_top_down: []const u8, width: i32, height: i32, x: i32, y: i32) [4]u8 {
+    if (x < 0 or y < 0 or x >= width or y >= height) return .{ 0, 0, 0, 0 };
+    const uw: usize = @intCast(width);
+    const off = (@as(usize, @intCast(y)) * uw + @as(usize, @intCast(x))) * 4;
+    if (off + 4 > rgba_top_down.len) return .{ 0, 0, 0, 0 };
+    return rgba_top_down[off..][0..4].*;
+}
+
 // -----------------------------------------------------------------------------
 // Fast Checksums: SIMD Adler-32 + Combine, Slicing-by-8 CRC-32
 // -----------------------------------------------------------------------------

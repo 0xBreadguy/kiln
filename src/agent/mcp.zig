@@ -116,7 +116,8 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
         .schema = "{\"type\":\"object\",\"properties\":{" ++
             "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes in the snapshot. Privacy-hidden nodes stay omitted.\"}," ++
             "\"png\":{\"type\":\"string\",\"description\":\"Relative PNG path inside the trusted capture directory.\"}," ++
-            "\"probe\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"minItems\":2,\"maxItems\":2},\"description\":\"Physical [x, y] pixel coordinates to sample as RGBA8 (returned in response probes when the backend supports pixel probing).\"}" ++
+            "\"probe\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"minItems\":2,\"maxItems\":2},\"description\":\"Physical [x, y] pixel coordinates to sample as RGBA8 (returned in response probes when the backend supports pixel probing).\"}," ++
+            "\"probes\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0},\"minItems\":2,\"maxItems\":2},\"description\":\"Alias for probe. Supply either probe or probes, not both.\"}" ++
             "}}",
     },
     .{
@@ -592,7 +593,7 @@ fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []c
     return cmd;
 }
 
-const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe };
+const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes };
 const ArgError = cursor_mod.Error || error{InvalidArguments};
 
 fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
@@ -600,7 +601,7 @@ fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
         .op => false,
         .include_hidden => op == .snapshot or (op == .act and !nested),
         .include_snapshot => op == .act and !nested,
-        .probe => op == .snapshot,
+        .probe, .probes => op == .snapshot,
         .png => op == .snapshot or op == .export_frame,
         .width, .height, .dpr => op == .resize or op == .export_frame,
         .time_ms => op == .seek or op == .export_frame,
@@ -618,6 +619,7 @@ const Args = struct {
 
     fn check(self: Args, op: BuiltinOp) ArgError!void {
         if (self.seen.contains(.target) and self.seen.contains(.ref)) return error.InvalidArguments;
+        if (self.seen.contains(.probe) and self.seen.contains(.probes)) return error.InvalidArguments;
         if (op == .resize or self.seen.contains(.height) or self.seen.contains(.width))
             _ = limits.validateViewport(self.width, self.height, 1) catch return error.InvalidArguments;
         if (op == .export_frame and !self.seen.contains(.png)) return error.InvalidArguments;
@@ -643,6 +645,7 @@ fn validateBuiltinArgs(cur: *cursor_mod.Cursor, op: BuiltinOp, nested: bool) Arg
         args.seen.insert(field);
         try readArgument(cur, field, nested, &args);
     }
+    if (obj.extra.len != 0 or obj.extra.map.count() != 0) return error.InvalidArguments;
     try args.check(op);
 }
 
@@ -673,7 +676,7 @@ fn readArgument(cur: *cursor_mod.Cursor, field: ArgField, nested: bool, args: *A
         },
         .args => try validateArray(cur, field, limits.MAX_ACTION_ARGS),
         .mods => try validateArray(cur, field, std.math.maxInt(usize)),
-        .probe => try validateArray(cur, field, limits.MAX_PROBES_PER_SNAPSHOT),
+        .probe, .probes => try validateArray(cur, field, limits.MAX_PROBES_PER_SNAPSHOT),
         .from, .move_to => try validatePair(cur, false),
     }
 }
@@ -687,7 +690,7 @@ fn validateArray(cur: *cursor_mod.Cursor, field: ArgField, max_count: usize) Arg
         count += 1;
         switch (field) {
             .steps => try validateBuiltinArgs(cur, .act, true),
-            .probe => try validatePair(cur, true),
+            .probe, .probes => try validatePair(cur, true),
             .mods => {
                 const Modifier = enum { ctrl, control, shift, alt, option, super, cmd, meta };
                 var buf: [8]u8 = undefined;
@@ -1050,6 +1053,9 @@ test "MCP rejects malformed arguments before invoking either transport or custom
         .{ "kiln_seek", "{\"frames\":1.5}" },
         .{ "kiln_snapshot", "{\"include_hidden\":\"true\"}" },
         .{ "kiln_snapshot", "{\"probe\":[[1]]}" },
+        .{ "kiln_snapshot", "{\"unknown\":true}" },
+        .{ "kiln_snapshot", "{\"probe\":[[1,2]],\"probes\":[[3,4]]}" },
+        .{ "kiln_act", "{\"action\":\"click\",\"target\":\"Go\",\"extra\":1}" },
         .{ "kiln_act", "{\"steps\":[{\"mods\":[1]}]}" },
         .{ "kiln_act", "{\"steps\":[false]}" },
         .{ "kiln_snapshot", "{\"o\\u0070\":\"seek\"}" },
@@ -1141,7 +1147,7 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
         const schema = tool.get("inputSchema").?.object;
         try std.testing.expectEqualStrings("object", schema.get("type").?.string);
         const props = schema.get("properties").?.object;
-        try std.testing.expect(props.get("probes") == null);
+        try std.testing.expect(props.get("probes") != null);
         try std.testing.expectEqualStrings("boolean", props.get("include_hidden").?.object.get("type").?.string);
         try std.testing.expectEqualStrings("string", props.get("png").?.object.get("type").?.string);
 
@@ -1427,6 +1433,22 @@ test "McpServer forwards kiln_snapshot probes, kiln_export_frame overrides, and 
         try std.testing.expectEqual(@as(i64, 255), probes[0].array.items[3].integer);
         try std.testing.expectEqual(@as(i64, 30), probes[1].array.items[0].integer);
         try std.testing.expectEqual(@as(i64, 40), probes[1].array.items[1].integer);
+    }
+
+    // 1b. kiln_snapshot accepts the `probes` alias
+    {
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        backend.probe_calls = 0;
+        try mcp.processLine(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"probes\":[[10,20]]}}}",
+            &out.writer,
+        );
+        try std.testing.expectEqualStrings(
+            "{\"op\":\"snapshot\",\"probes\":[[10,20]]}",
+            backend.last_ndjson_buf[0..backend.last_ndjson_len],
+        );
+        try std.testing.expectEqual(@as(usize, 1), backend.probe_calls);
     }
 
     // 2. kiln_export_frame with png, width, height, dpr, and time_ms
@@ -2220,7 +2242,7 @@ test "McpServer configurable max_line_bytes validation, enforcement, and >256 Ki
     @memset(pad_arg, 'A');
     const big_rpc_req = try std.fmt.allocPrint(
         alloc,
-        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"name\":\"kiln_snapshot\",\"arguments\":{{\"pad\":\"{s}\"}}}}}}\n",
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{{\"name\":\"kiln_snapshot\",\"arguments\":{{\"png\":\"{s}\"}}}}}}\n",
         .{pad_arg},
     );
     defer alloc.free(big_rpc_req);

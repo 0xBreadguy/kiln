@@ -58,6 +58,9 @@ pub const ServerConfig = struct {
     /// When `null`, scales automatically to `@min(@max(DEFAULT_MAX_OUTBUF_BYTES, max_line_bytes *| 2), HARD_MAX_OUTBUF_BYTES)`.
     /// Explicit values must be in `1..=HARD_MAX_OUTBUF_BYTES` (use `write_timeout_ms = 0` to disable buffering).
     max_outbuf_bytes: ?usize = null,
+    /// Aggregate `stepOne` budget applied to `AgentSession` on each `pollOnce` (`0` = leave the session value unchanged).
+    /// Live hosts should set a finite budget so one `act`/`seek` cannot burn thousands of synchronous ticks.
+    max_ticks_per_command: u32 = 0,
 };
 
 pub const SendOptions = struct {
@@ -298,6 +301,7 @@ pub const LiveSocketServer = struct {
     write_budget_bytes: usize,
     max_line_bytes: usize,
     max_outbuf_bytes: usize,
+    max_ticks_per_command: u32,
     clients: std.ArrayList(ClientSlot) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: ServerConfig) !LiveSocketServer {
@@ -343,6 +347,7 @@ pub const LiveSocketServer = struct {
             .write_budget_bytes = cfg.write_budget_bytes,
             .max_line_bytes = max_line_bytes,
             .max_outbuf_bytes = max_outbuf_bytes,
+            .max_ticks_per_command = cfg.max_ticks_per_command,
         };
     }
 
@@ -412,6 +417,7 @@ pub const LiveSocketServer = struct {
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
     /// Returns the number of NDJSON commands processed during this poll.
     pub fn pollOnce(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks) usize {
+        if (self.max_ticks_per_command != 0) session.setMaxTicksPerCommand(self.max_ticks_per_command);
         const Ctx = struct {
             session: *session_mod.AgentSession,
             backend: session_mod.BackendHooks,
