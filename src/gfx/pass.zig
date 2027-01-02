@@ -21,6 +21,12 @@
 //! text. So "rect background, pass material, text label" batches across any number of
 //! non-overlapping elements, while an SDF rect or image queued on top of an earlier pass instance
 //! splits the run.
+//!
+//! Built-in primitives are clipped in Kiln's shaders and can move with a group
+//! (`Renderer.patchGroupTransform`). Pass instances get neither: they are cut by the exact rectangular
+//! hardware scissor in `PassFrame.clip` and stay where they were queued. Kiln keeps its own buffers on
+//! uniform buffer binding points 0 and 1 and rebinds them after every callback, so a pass that uses
+//! those points must bind its buffers in each `draw`.
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
 const shaders = @import("shaders.zig");

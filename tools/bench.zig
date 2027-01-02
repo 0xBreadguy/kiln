@@ -967,7 +967,7 @@ fn buildClippedCardScene(layout: *kiln.layout.clay.LayoutContext, labels: []cons
     return layout.endLayout();
 }
 
-fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx) !void {
+fn benchRendererExtensions(allocator: std.mem.Allocator, io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx) !void {
     const cl = kiln.layout.clay;
     const renderer = gpu.renderer;
     const layout = gpu.layout;
@@ -1026,34 +1026,105 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
     const pass_replay = benchTimedReplay(io, renderer, ext_replay, ext_flush);
     if (pass.draw_calls != ext_frames + ext_replay + ext_flush) return error.CustomPassReplayGateFailed;
 
-    // --- 5c. Clipped cards (40 cards with .clip + text) + dpr=2.0 HiDPI probe ---
-    const ClipCtx = struct { l: *kiln.layout.clay.LayoutContext, lbls: []const []const u8 };
-    const clip_med = benchTimedScene(io, renderer, ext_warmup, ext_frames, null, ClipCtx{ .l = layout, .lbls = labels[0..40] }, struct {
-        fn build(c: ClipCtx) clay.Clay_RenderCommandArray {
-            return buildClippedCardScene(c.l, c.lbls);
-        }
-    }.build);
-    const clip_draws = renderer.draws;
-    var hidpi_params = UI_PARAMS;
-    hidpi_params.logical_w = 960;
-    hidpi_params.logical_h = 540;
-    hidpi_params.dpr = 2.0;
-    layout.setDimensions(960, 540);
-    const t_hidpi = BenchTimer.start(io);
-    renderer.render(buildClippedCardScene(layout, labels[0..40]), hidpi_params);
-    gl.glFinish();
-    const hidpi_us = nsToUs(t_hidpi.read());
-    layout.setDimensions(1920, 1080);
-
     if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
     std.debug.print("[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay_cpu={d:.1} us (flush={d:.1} us) | gate=OK\n", .{
         pass_med.total_us, pass_med.render_us, pass_draws, pass_pass_draws, pass_replay.cpu_us, pass_replay.flush_us,
     });
-    std.debug.print("[bench:clipped_cards] 40 clipped cards: median={d:.1} us/frame (render={d:.1} us) | draws={d} | dpr2_flush={d:.1} us | gate=OK\n", .{
-        clip_med.total_us, clip_med.render_us, clip_draws, hidpi_us,
-    });
     try metrics.emit("draws_custom_pass", pass_draws);
-    try metrics.emit("draws_clipped_cards", clip_draws);
+    try benchClippedCards(allocator, io, metrics, gpu, labels[0..40]);
+    try benchGroupMotion(io, metrics, gpu, labels[0..40]);
+    if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
+}
+
+const ClippedCards = struct {
+    layout: *kiln.layout.clay.LayoutContext,
+    labels: []const []const u8,
+
+    fn build(self: ClippedCards) clay.Clay_RenderCommandArray {
+        return buildClippedCardScene(self.layout, self.labels);
+    }
+};
+
+/// Channels that differ between two frames, or an error when one is off by more than the last step.
+/// A quad cut in the vertex shader covers the same pixels as a scissored one but interpolates with its own
+/// rounding, which can tip an anti-aliased edge pixel by 1/255.
+fn countRoundingDiffs(a: []const u8, b: []const u8) !usize {
+    var off: usize = 0;
+    for (a, b) |x, y| {
+        if (@max(x, y) - @min(x, y) > 1) return error.ClippedCardsPixelParityGateFailed;
+        off += @intFromBool(x != y);
+    }
+    return off;
+}
+
+/// 40 cards with `.clip` + text, then the same frame at dpr 2. Gated on the draw count and on pixel parity
+/// with the hardware scissor.
+fn benchClippedCards(allocator: std.mem.Allocator, io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx, labels: []const []const u8) !void {
+    const renderer = gpu.renderer;
+    const scene = ClippedCards{ .layout = gpu.layout, .labels = labels };
+    const med = benchTimedScene(io, renderer, if (gpu.is_software) 1 else 5, if (gpu.is_software) 2 else 60, null, scene, ClippedCards.build);
+    const draws = renderer.draws;
+    if (draws > 4) return error.ClippedCardsDrawCountGateFailed;
+
+    const shaded = try kiln.headless.png.readFramebufferRgba(allocator, gpu.egl.fbo, 1920, 1080);
+    defer allocator.free(shaded);
+    renderer.gpu_clip_limit = 1;
+    renderer.render(scene.build(), UI_PARAMS);
+    renderer.gpu_clip_limit = kiln.gfx.renderer.frame_tables.MAX_GPU_CLIPS;
+    const scissor_draws = renderer.draws;
+    const scissored = try kiln.headless.png.readFramebufferRgba(allocator, gpu.egl.fbo, 1920, 1080);
+    defer allocator.free(scissored);
+    const off = try countRoundingDiffs(shaded, scissored);
+    if (off > 64) return error.ClippedCardsPixelParityGateFailed; // of 8.3 million
+
+    var hidpi_params = UI_PARAMS;
+    hidpi_params.logical_w = 960;
+    hidpi_params.logical_h = 540;
+    hidpi_params.dpr = 2.0;
+    gpu.layout.setDimensions(960, 540);
+    const t_hidpi = BenchTimer.start(io);
+    renderer.render(scene.build(), hidpi_params);
+    gl.glFinish();
+    const hidpi_us = nsToUs(t_hidpi.read());
+    gpu.layout.setDimensions(1920, 1080);
+    std.debug.print("[bench:clipped_cards] 40 clipped cards: median={d:.1} us/frame (render={d:.1} us) | draws={d} (scissor path {d}, {d} channels off by 1/255) | dpr2_flush={d:.1} us | gate=OK\n", .{
+        med.total_us, med.render_us, draws, scissor_draws, off, hidpi_us,
+    });
+    try metrics.emit("draws_clipped_cards", draws);
+}
+
+/// Layout-free motion: one clipped card springs around with `patchGroupTransform` + `replayPatched`.
+fn benchGroupMotion(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx, labels: []const []const u8) !void {
+    const cl = kiln.layout.clay;
+    const renderer = gpu.renderer;
+    const card = cl.idIndexed("clip-card", 12);
+    try renderer.setElementGroup(card.id, 1);
+    defer renderer.setElementGroup(card.id, 0) catch {};
+    renderer.render(buildClippedCardScene(gpu.layout, labels), UI_PARAMS);
+    gl.glFinish();
+    const bb = gpu.layout.getElementData(card).boundingBox;
+
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    renderer.setDiagnostics(&diag);
+    defer renderer.setDiagnostics(null);
+    const frames: usize = if (gpu.is_software) 4 else 120;
+    var buf: [120]u64 = undefined;
+    for (buf[0..frames], 0..) |*s, i| {
+        const dx: f32 = @floatFromInt(1 + i % 40);
+        const t = BenchTimer.start(io);
+        if (!renderer.patchGroupTransform(1, dx, 0, 1, 1, bb.x, bb.y)) return error.GroupMotionPatchGateFailed;
+        renderer.replayPatched(CLEAR_COL);
+        s.* = t.read();
+        if (diag.uploaded_vbo_bytes != 0 or diag.uploaded_ubo_bytes != 64) return error.GroupMotionUploadGateFailed;
+    }
+    _ = renderer.patchGroupTransform(1, 30, 0, 1, 1, bb.x, bb.y);
+    renderer.replayPatched(CLEAR_COL);
+    const y: i32 = @trunc(bb.y + bb.height / 2);
+    const vacated = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @trunc(bb.x + 15), y);
+    const moved = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @trunc(bb.x + bb.width + 15), y);
+    if (vacated[0] > 16 or moved[0] < 28) return error.GroupMotionPixelGateFailed;
+    std.debug.print("[bench:group_motion] 1 of 40 clipped cards moving: cpu={d:.1} us/frame | draws={d} | uploads=64 B ubo, 0 B vbo | gate=OK\n", .{ nsToUs(medianNs(buf[0..frames])), renderer.draws });
+    try metrics.emit("draws_group_motion", renderer.draws);
 }
 
 const Suite = enum { readback, eac, png, ui, ext };
@@ -1100,6 +1171,6 @@ pub fn main(init: std.process.Init) !void {
         var gpu = try BenchGpuCtx.init(allocator);
         defer gpu.deinit();
         if (run_ui) try benchDenseUiAndKeyedVp(allocator, io, metrics, &gpu);
-        if (run_ext) try benchRendererExtensions(io, metrics, &gpu);
+        if (run_ext) try benchRendererExtensions(allocator, io, metrics, &gpu);
     }
 }

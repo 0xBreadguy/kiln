@@ -870,6 +870,7 @@ test "consumer callbacks leaking GL state cannot corrupt Kiln draws, replays, up
             gl.glBlendEquation(GL_MIN);
             hideColorBuffer();
             for (0..9) |unit| gl.glBindSampler(@intCast(unit), self.sampler);
+            for (0..2) |slot| gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, @intCast(slot), self.buf);
             pixelStore(self.buf);
         }
 
@@ -2039,21 +2040,21 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
         testCustomCmd(0, 0, 64, 64, &elems[0]),
         testCustomCmd(0, 0, 8, 8, &elems[1]), // non-batched
         testRectCmd(20, 20, 8, 8, @splat(255)),
-        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, 0, 0, 40, 40), // clip
+        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, 0, 0, 40, 40), // joins the open batch
         testRectCmd(20, 20, 8, 8, @splat(255)),
-        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END, 0, 0, 0, 0), // clip
+        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END, 0, 0, 0, 0),
         testRectCmd(20, 20, 8, 8, @splat(255)),
     };
     var diag = kiln.gfx.renderer.Diagnostics{};
     r.setDiagnostics(&diag);
     rig.draw(&k, 1.0);
     const built = kiln.gfx.renderer.Diagnostics{
-        .engine_draws = 6, // 5 rect batches + 1 image
+        .engine_draws = 4, // 3 rect batches + 1 image
         .consumer_draws = 3,
         .uploaded_vbo_bytes = 5 * 88 + 56 + 2 * 16,
-        .batch_flushes = 6, // the causes below + the batch left open at the end
+        .uploaded_ubo_bytes = 32, // the one clip
+        .batch_flushes = 4, // the causes below + the batch left open at the end
         .flush_overlap = 1,
-        .flush_clip = 2,
         .flush_pass_switch = 1,
         .flush_non_batched = 1,
         .invalidation_cause = .never_rendered,
@@ -2063,7 +2064,7 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
     try std.testing.expectEqual(.none, r.replayInvalidationCause());
 
     r.replayStable(@splat(0));
-    try std.testing.expectEqual(kiln.gfx.renderer.Diagnostics{ .engine_draws = 6, .consumer_draws = 3 }, diag);
+    try std.testing.expectEqual(kiln.gfx.renderer.Diagnostics{ .engine_draws = 4, .consumer_draws = 3 }, diag);
     r.patchRectColor(r.findRectSlot(5).?, @splat(9), @splat(9));
     r.replayPatched(@splat(0));
     try std.testing.expectEqual(built.uploaded_vbo_bytes, diag.uploaded_vbo_bytes);
@@ -2094,4 +2095,636 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
     const before = diag;
     rig.draw(&k, 1.0);
     try std.testing.expectEqual(before, diag);
+}
+
+// -----------------------------------------------------------------------------
+// Frame tables: GPU clips, transform / opacity groups, explain(), paint contracts.
+// -----------------------------------------------------------------------------
+
+const tables = kiln.gfx.renderer.frame_tables;
+const paint_contract = kiln.gfx.renderer.paint_contract;
+
+fn testClipStart(x: f32, y: f32, w: f32, h: f32, clip: clay_c.Clay_ClipRenderData) clay_c.Clay_RenderCommand {
+    var k = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, x, y, w, h);
+    k.renderData = .{ .clip = clip };
+    return k;
+}
+
+const CLIP_END = clay_c.Clay_RenderCommand{ .commandType = clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END };
+
+fn testTextCmd(x: f32, y: f32, str: []const u8, col: [4]f32) clay_c.Clay_RenderCommand {
+    var k = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_TEXT, x, y, @floatFromInt(str.len * 8), 18);
+    k.renderData = .{ .text = .{
+        .stringContents = .{ .length = @intCast(str.len), .chars = str.ptr, .baseChars = str.ptr },
+        .textColor = .{ .r = col[0], .g = col[1], .b = col[2], .a = col[3] },
+        .fontId = 0,
+        .fontSize = 14,
+    } };
+    return k;
+}
+
+/// Opaque fills are dithered by up to one step.
+fn expectPx(want: [3]u8, got: [4]u8) !void {
+    for (want, got[0..3]) |w, g| if (@max(w, g) - @min(w, g) > 1) return std.testing.expectEqual(want, got[0..3].*);
+}
+
+fn withId(cmd: clay_c.Clay_RenderCommand, id: u32) clay_c.Clay_RenderCommand {
+    var k = cmd;
+    k.id = id;
+    return k;
+}
+
+fn readRig(rig: *PixelRig) ![]u8 {
+    return kiln.headless.png.readFramebufferRgba(std.testing.allocator, rig.egl.fbo, rig.w, rig.h);
+}
+
+/// Renders `k` through the shader clips and again with every clip on the hardware scissor and compares the
+/// pictures. Returns the draw counts and how many channels differ at all.
+fn compareClipPaths(rig: *PixelRig, k: []clay_c.Clay_RenderCommand, dpr: f32, tol: u8) !struct { gpu: usize, scissor: usize, off: usize } {
+    const r = rig.r;
+    rig.draw(k, dpr);
+    const gpu_draws = r.draws;
+    const gpu = try readRig(rig);
+    defer std.testing.allocator.free(gpu);
+    r.gpu_clip_limit = 1;
+    defer r.gpu_clip_limit = tables.MAX_GPU_CLIPS;
+    rig.draw(k, dpr);
+    const scissor = try readRig(rig);
+    defer std.testing.allocator.free(scissor);
+    var off: usize = 0;
+    for (gpu, scissor, 0..) |a, b, i| {
+        if (a != b) off += 1;
+        if (@max(a, b) - @min(a, b) <= tol) continue;
+        const w: usize = @intCast(rig.w);
+        std.log.warn("clip parity: channel {d} of pixel ({d},{d}): gpu {d} scissor {d}", .{ i % 4, i / 4 % w, i / 4 / w, a, b });
+        return error.ClipParityMismatch;
+    }
+    return .{ .gpu = gpu_draws, .scissor = r.draws, .off = off };
+}
+
+test "shader clips paint the same pixels as the hardware scissor at every density" {
+    for ([_]f32{ 1.0, 1.5, 2.0 }) |dpr| {
+        var rig = try PixelRig.init(480, 360, dpr, DEMO_ATLAS);
+        defer rig.deinit();
+        // Smooth texture, so a stretched UV at a cut edge would show.
+        var texels: [16 * 16 * 4]u8 = undefined;
+        for (0..256) |i| texels[i * 4 ..][0..4].* = .{ @intCast(i % 16 * 16), @intCast(i / 16 * 16), 90, 255 };
+        _ = try rig.r.textures.uploadRgba("grad", 16, 16, &texels, .{ .mipmaps = false });
+        var image = custom_mod.Image{ .key = "grad" };
+        var glow = custom_mod.CustomElement.sdfRect(.{ .fill_top = .{ 1, 0.4, 0, 1 }, .fill_bottom = .{ 0, 0.4, 1, 1 }, .border_color = .{ 1, 1, 1, 0.5 }, .border_width = 2, .glow_color = .{ 1, 0, 1 }, .glow_strength = 0.8, .glow_spread = 10, .glow_offset = .{ 3, 4 }, .corner_radii = .{ 3, 6, 9, 12 } });
+        var scrim = custom_mod.CustomElement.scrim(.{ .color_top = .{ 1, 1, 1, 0.9 }, .color_bottom = .{ 0, 0, 0, 0.1 }, .horizontal = true });
+
+        var prng = std.Random.DefaultPrng.init(0x4B494C4E);
+        const rand = prng.random();
+        var list: std.ArrayList(clay_c.Clay_RenderCommand) = .empty;
+        defer list.deinit(std.testing.allocator);
+        // Cards whose content overflows a fractional clip on every side, half of them with a nested one.
+        for (0..12) |i| {
+            const x = @as(f32, @floatFromInt(i % 4)) * 56 + 4 + rand.float(f32);
+            const y = @as(f32, @floatFromInt(i / 4)) * 56 + 4 + rand.float(f32);
+            const flags: clay_c.Clay_ClipRenderData = if (i % 5 == 4) .{ .vertical = true } else .{ .horizontal = true, .vertical = true };
+            try list.append(std.testing.allocator, testClipStart(x, y, 47.3, 44.7, flags));
+            try list.append(std.testing.allocator, testRectCmd(x - 6, y - 6, 70, 70, .{ 40, 60, @floatFromInt(20 * i), 255 }));
+            if (i % 2 == 0) try list.append(std.testing.allocator, testClipStart(x + 5.4, y - 9, 30.2, 40.1, .{}));
+            try list.append(std.testing.allocator, testCustomCmd(x - 4, y + 20, 30, 40, &glow));
+            try list.append(std.testing.allocator, testCustomCmd(x + 20, y - 5, 44, 20, &scrim));
+            var img = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_IMAGE, x + 22, y + 18, 40, 40);
+            img.renderData = .{ .image = .{ .imageData = &image, .cornerRadius = .{ .topLeft = 7, .bottomRight = 7 } } };
+            try list.append(std.testing.allocator, img);
+            try list.append(std.testing.allocator, testTextCmd(x - 3, y + 3, "Clipped text", .{ 255, 255, 255, 255 }));
+            var border = testBorderCmd(.{ .left = 3, .right = 1, .top = 2, .bottom = 4 }, 120);
+            border.boundingBox = .{ .x = x - 2, .y = y + 2, .width = 46, .height = 40 };
+            border.renderData.border.cornerRadius = .{ .topLeft = 8, .topRight = 8, .bottomLeft = 8, .bottomRight = 8 };
+            try list.append(std.testing.allocator, border);
+            if (i % 2 == 0) try list.append(std.testing.allocator, CLIP_END);
+            try list.append(std.testing.allocator, CLIP_END);
+        }
+        // Coverage is identical. A re-cut quad interpolates with its own rounding, which translucent,
+        // dithered layers can turn into a step or two on a handful of pixels.
+        const res = try compareClipPaths(&rig, list.items, dpr, 2);
+        try std.testing.expect(res.gpu * 2 < res.scissor);
+        try std.testing.expect(res.off * 200 < 480 * 360 * 4);
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
+}
+
+test "clips past the GPU table fall back to the scissor and stay in the CPU table" {
+    var rig = try PixelRig.init(320, 200, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    var k: [300 * 3 + 1]clay_c.Clay_RenderCommand = undefined;
+    for (0..300) |i| {
+        const x: f32 = @floatFromInt(i % 30 * 10);
+        const y: f32 = @floatFromInt(i / 30 * 10);
+        k[i * 3] = testClipStart(x, y, 8, 8, .{});
+        k[i * 3 + 1] = testRectCmd(x - 4, y - 4, 20, 20, .{ 255, @floatFromInt(i % 256), 0, 255 });
+        k[i * 3 + 2] = CLIP_END;
+    }
+    k[900] = testRectCmd(310, 190, 8, 8, .{ 0, 0, 255, 255 }); // back to unclipped
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    r.setDiagnostics(&diag);
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(u32, 301), r.clips.len());
+    // 255 clips share one draw, 45 take their own, and the last rect needs the scissor off again.
+    try std.testing.expectEqual(@as(usize, 47), diag.engine_draws);
+    try std.testing.expectEqual(@as(usize, 46), diag.flush_clip);
+    try std.testing.expectEqual(@as(usize, 255 * 32), diag.uploaded_ubo_bytes);
+    for ([_]usize{ 0, 254, 255, 299 }) |i| {
+        const x: i32 = @intCast(i % 30 * 10);
+        const y: i32 = @intCast(i / 30 * 10);
+        try expectPx(.{ 255, @intCast(i % 256), 0 }, rig.px(x + 7, y + 7));
+        try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(x + 8, y + 7));
+    }
+    try expectPx(.{ 0, 0, 255 }, rig.px(314, 194));
+    _ = try compareClipPaths(&rig, &k, 1.0, 0);
+}
+
+test "consumer callbacks keep the exact hardware scissor while built-in lanes share a batch" {
+    const Probe = struct {
+        pass: kiln.gfx.pass.CustomPass = undefined,
+        seen: [8]?kiln.gfx.viewport.PixelRect = undefined,
+        gl_seen: [8][4]i32 = undefined,
+        count: usize = 0,
+
+        fn emit(raw: *anyopaque, r: *Renderer, box: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            r.queuePassInstance(&self.pass, box, &@as([4]u8, @splat(0)));
+        }
+        fn record(self: *@This()) void {
+            gl.glGetIntegerv(0x0C10, &self.gl_seen[self.count]); // GL_SCISSOR_BOX
+            if (gl.glIsEnabled(gl.GL_SCISSOR_TEST) == gl.GL_FALSE) self.gl_seen[self.count] = @splat(-1);
+            self.count += 1;
+        }
+        fn draw(raw: *anyopaque, _: PassRun, frame: *const PassFrame) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen[self.count] = frame.clip;
+            self.record();
+        }
+        fn appDraw(raw: *anyopaque, _: LogicalRect) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen[self.count] = null;
+            self.record();
+        }
+    };
+    var rig = try PixelRig.init(120, 60, 1.0, null);
+    defer rig.deinit();
+    var probe = Probe{};
+    probe.pass = .{ .ctx = &probe, .instance_stride = 4, .emit = Probe.emit, .draw = Probe.draw };
+    var pe = custom_mod.CustomElement.customPass(&probe.pass, null);
+    var ae = custom_mod.CustomElement.appCustom(.{ .ctx = &probe, .draw = Probe.appDraw });
+    var k = [_]clay_c.Clay_RenderCommand{
+        testRectCmd(0, 0, 120, 60, .{ 9, 9, 9, 255 }),
+        testClipStart(10.5, 10, 20, 20, .{}),
+        testRectCmd(0, 0, 50, 50, .{ 200, 0, 0, 255 }),
+        testCustomCmd(10, 10, 40, 40, &pe),
+        CLIP_END,
+        testClipStart(60, 10, 20, 20, .{}),
+        testCustomCmd(60, 10, 40, 40, &pe),
+        testRectCmd(100, 0, 5, 5, .{ 0, 200, 0, 255 }), // culled by the clip
+        CLIP_END,
+        testCustomCmd(60, 40, 10, 10, &pe),
+        testClipStart(90, 10, 20, 20, .{}),
+        testCustomCmd(90, 10, 40, 40, &ae),
+        testRectCmd(80, 0, 100, 60, .{ 0, 0, 200, 255 }),
+        CLIP_END,
+        testRectCmd(90, 45, 10, 10, .{ 0, 200, 0, 255 }),
+    };
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    rig.r.setDiagnostics(&diag);
+    for ([_]bool{ false, true }) |again| {
+        probe.count = 0;
+        if (again) rig.r.replayStable(@splat(0)) else rig.draw(&k, 1.0);
+        try std.testing.expectEqual(@as(usize, 4), probe.count);
+        try std.testing.expectEqual(kiln.gfx.viewport.PixelRect{ .x = 10, .y = 30, .w = 21, .h = 20 }, probe.seen[0].?);
+        try std.testing.expectEqual(kiln.gfx.viewport.PixelRect{ .x = 60, .y = 30, .w = 20, .h = 20 }, probe.seen[1].?);
+        try std.testing.expect(probe.seen[2] == null);
+        try std.testing.expectEqual([4][4]i32{ .{ 10, 30, 21, 20 }, .{ 60, 30, 20, 20 }, @splat(-1), .{ 90, 30, 20, 20 } }, probe.gl_seen[0..4].*);
+        // Built-in draws next to the callbacks are not cut by the callbacks' scissor.
+        try expectPx(.{ 9, 9, 9 }, rig.px(50, 5));
+        try expectPx(.{ 200, 0, 0 }, rig.px(12, 12));
+        try expectPx(.{ 0, 0, 200 }, rig.px(92, 12));
+        try expectPx(.{ 9, 9, 9 }, rig.px(85, 12));
+        try expectPx(.{ 0, 200, 0 }, rig.px(95, 50));
+    }
+}
+
+test "setElementClipRadii rounds every built-in lane and only where the corner survives" {
+    var rig = try PixelRig.init(100, 100, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    const r = rig.r;
+    _ = try r.textures.uploadRgba("white", 1, 1, &@as([4]u8, @splat(255)), .{ .mipmaps = false });
+    var image = custom_mod.Image{ .key = "white" };
+    try r.setElementClipRadii(5, .{ 30, 30, 30, 0 });
+    var img = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_IMAGE, 50, 0, 50, 100);
+    img.renderData = .{ .image = .{ .imageData = &image } };
+    var k = [_]clay_c.Clay_RenderCommand{
+        withId(testClipStart(10, 10, 80, 80, .{}), 5),
+        testRectCmd(0, 0, 50, 100, .{ 255, 255, 255, 255 }),
+        img,
+        testTextCmd(10, 8, "MMMMMMMMMMMMMMMMMMMMMM", .{ 255, 0, 0, 255 }),
+        CLIP_END,
+    };
+    rig.draw(&k, 1.0);
+    for ([_][2]i32{ .{ 12, 12 }, .{ 87, 12 }, .{ 87, 87 } }) |p| try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(p[0], p[1]));
+    for ([_][2]i32{ .{ 12, 87 }, .{ 30, 50 }, .{ 70, 50 } }) |p| try expectPx(@splat(255), rig.px(p[0], p[1]));
+    // The corner is a circle of radius 30 around (60, 60); its 45 degree point is (81.2, 81.2).
+    try expectPx(@splat(255), rig.px(79, 79));
+    try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(83, 83));
+    try r.setElementClipRadii(5, null);
+    rig.draw(&k, 1.0);
+    for ([_][2]i32{ .{ 11, 80 }, .{ 88, 88 } }) |p| try expectPx(@splat(255), rig.px(p[0], p[1]));
+    try expectNearU8(255, rig.px(12, 12)[0], 1);
+}
+
+/// A card (clip 40 + rect + image + text) at `x, y`, plus a row it may slide over.
+fn groupScene(x: f32, y: f32, image: *custom_mod.Image) [9]clay_c.Clay_RenderCommand {
+    var img = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_IMAGE, x + 4, y + 4, 16, 16);
+    img.renderData = .{ .image = .{ .imageData = image } };
+    return .{
+        withId(testRectCmd(0, 0, 160, 20, .{ 60, 60, 60, 255 }), 1),
+        withId(testTextCmd(4, 1, "Row text below", .{ 255, 255, 0, 255 }), 2),
+        withId(testClipStart(x, y, 60, 30, .{}), 40),
+        withId(testRectCmd(x, y, 60, 30, .{ 0, 90, 160, 255 }), 40),
+        withId(testRectCmd(x + 50, y + 10, 30, 10, .{ 255, 0, 0, 255 }), 41), // cut by the card
+        img,
+        withId(testTextCmd(x + 24, y + 6, "Card", .{ 255, 255, 255, 255 }), 42),
+        CLIP_END,
+        withId(testRectCmd(150, 90, 8, 8, .{ 0, 255, 0, 255 }), 3),
+    };
+}
+
+test "patchGroupTransform moves a clipped card like a relayout would, uploading only table entries" {
+    var rig = try PixelRig.init(160, 100, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    const r = rig.r;
+    _ = try r.textures.uploadRgba("grad2", 2, 1, &.{ 255, 0, 255, 255, 0, 255, 255, 255 }, .{ .mipmaps = false });
+    var image = custom_mod.Image{ .key = "grad2" };
+    const clear = [4]f32{ 20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 1 };
+    var k = groupScene(20, 40, &image);
+    try std.testing.expect(!r.patchGroupTransform(0, 1, 1, 1, 1, 0, 0));
+    try r.setElementGroup(40, 9);
+    try std.testing.expectEqual(@as(?u8, 9), r.findGroupForElement(40));
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    r.setDiagnostics(&diag);
+    rig.draw(&k, 1.0);
+    const rest = try readRig(&rig);
+    defer std.testing.allocator.free(rest);
+
+    // Slides up over the row: its text was painted earlier but sits in a later lane.
+    for ([_][2]f32{ .{ 30, -38 }, .{ -45, 5 }, .{ 0, 0 } }) |t| {
+        try std.testing.expect(r.patchGroupTransform(9, t[0], t[1], 1, 1, 50, 55));
+        r.replayPatched(clear);
+        try std.testing.expectEqual(@as(usize, 0), diag.uploaded_vbo_bytes);
+        try std.testing.expectEqual(@as(usize, 64), diag.uploaded_ubo_bytes); // one group, one clip
+        const moved = try readRig(&rig);
+        defer std.testing.allocator.free(moved);
+        if (t[0] == 0) try std.testing.expectEqualSlices(u8, rest, moved);
+        var other = groupScene(20 + t[0], 40 + t[1], &image);
+        try std.testing.expect(!r.patchGroupTransform(9, std.math.nan(f32), 0, 1, 1, 0, 0));
+        try std.testing.expect(r.patchGroupTransform(9, 0, 0, 1, 1, 0, 0));
+        rig.draw(&other, 1.0);
+        const fresh = try readRig(&rig);
+        defer std.testing.allocator.free(fresh);
+        for (fresh, moved) |a, b| try expectNearU8(a, b, 1);
+        rig.draw(&k, 1.0);
+    }
+
+    // A replay without a new pose uploads nothing.
+    r.replayPatched(clear);
+    try std.testing.expectEqual(@as(usize, 0), diag.uploaded_ubo_bytes + diag.uploaded_vbo_bytes);
+
+    // Half size around the card centre: edges stay sharp and the clip shrinks with the card.
+    try std.testing.expect(r.patchGroupTransform(9, 0, 0, 0.5, 0.5, 50, 55));
+    r.replayPatched(clear);
+    try expectNearU8(160, rig.px(36, 48)[2], 3);
+    try expectNearU8(20, rig.px(34, 55)[2], 1);
+    try expectNearU8(20, rig.px(66, 55)[0], 1); // the red overflow is still cut at the card edge
+    try expectNearU8(255, rig.px(63, 55)[0], 2);
+
+    // Opacity multiplies per instance, and the pose survives a full render().
+    try std.testing.expect(r.patchGroupTransform(9, 0, 0, 1, 1, 50, 55));
+    try std.testing.expect(r.patchGroupOpacity(9, 0.5));
+    rig.draw(&k, 1.0);
+    try expectNearU8((160 + 20) / 2, rig.px(22, 66)[2], 2);
+    try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, rig.px(154, 94));
+    try std.testing.expect(r.patchGroupOpacity(9, 0));
+    r.replayPatched(clear);
+    try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(22, 66));
+
+    // Untagging returns the group to rest.
+    try r.setElementGroup(40, 0);
+    rig.draw(&k, 1.0);
+    const back = try readRig(&rig);
+    defer std.testing.allocator.free(back);
+    try std.testing.expectEqualSlices(u8, rest, back);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "content that starts outside its clip or the canvas is kept when its group can bring it in" {
+    var rig = try PixelRig.init(100, 40, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    try r.setElementGroup(7, 1);
+    var k = [_]clay_c.Clay_RenderCommand{
+        testClipStart(0, 0, 50, 40, .{}),
+        withId(testRectCmd(60, 10, 20, 20, .{ 255, 255, 255, 255 }), 7),
+        CLIP_END,
+    };
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(u8, 20), rig.px(70, 20)[0]); // the scroller clip does not move
+    _ = r.patchGroupTransform(1, -20, 0, 1, 1, 0, 0);
+    r.replayPatched(.{ 0, 0, 0, 1 });
+    try std.testing.expectEqual(@as(u8, 255), rig.px(45, 20)[0]);
+    try std.testing.expectEqual(@as(u8, 0), rig.px(55, 20)[0]);
+}
+
+test "beginGroup scopes emitted primitives and patchInstanceColor recolors one owner" {
+    const Widget = struct {
+        group: u8 = 0,
+        fn emit(raw: *anyopaque, r: *Renderer, box: LogicalRect, id: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.group = r.beginGroup(id);
+            r.queueSdfRect(box, 0, .{ .fill_top = .{ 1, 0, 0, 1 }, .fill_bottom = .{ 1, 0, 0, 1 } });
+            r.endGroup();
+            r.queueSdfRect(.{ .x = box.x, .y = box.y + 20, .w = box.w, .h = box.h }, 99, .{ .border_color = .{ 0, 1, 0, 1 }, .border_width = 3 });
+        }
+    };
+    var rig = try PixelRig.init(100, 60, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    var w = Widget{};
+    const pass = kiln.gfx.pass.CustomPass{ .ctx = &w, .emit = Widget.emit };
+    var e = custom_mod.CustomElement.customPass(&pass, null);
+    var k = [_]clay_c.Clay_RenderCommand{withId(testCustomCmd(10, 10, 16, 16, &e), 1234)};
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(?u8, w.group), r.findGroupForElement(1234));
+    try std.testing.expect(w.group != 0);
+    _ = r.patchGroupTransform(w.group, 50, 0, 1, 1, 0, 0);
+    try std.testing.expectEqual(@as(usize, 1), r.patchInstanceColor(r.findOwner(1234).?, .{ 0, 0, 255, 255 }));
+    try std.testing.expectEqual(@as(usize, 1), r.patchInstanceColor(r.findOwner(99).?, .{ 255, 255, 255, 255 }));
+    try std.testing.expectEqual(@as(usize, 0), r.patchInstanceColor(0, @splat(1)));
+    r.replayPatched(.{ 0, 0, 0, 1 });
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, rig.px(68, 18));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, rig.px(18, 18));
+    try std.testing.expectEqual([4]u8{ 255, 255, 255, 255 }, rig.px(11, 40)); // hollow: the border
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, rig.px(18, 38));
+
+    // The group is remembered for the element, but still covers only the scope, not the whole emission.
+    const g = w.group;
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(g, w.group);
+    try expectPx(.{ 255, 0, 0 }, rig.px(68, 18));
+    try expectPx(.{ 0, 255, 0 }, rig.px(11, 40));
+    try r.setElementGroup(1234, 0);
+    try std.testing.expectEqual(@as(?u8, null), r.findGroupForElement(1234));
+}
+
+test "explain returns the paint stack that produced each pixel" {
+    var rig = try PixelRig.init(160, 100, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    const r = rig.r;
+    try std.testing.expectError(error.NoRetainedFrame, r.explain(std.testing.allocator, 1, 1, null));
+    var glow = custom_mod.CustomElement.sdfRect(.{ .fill_top = .{ 1, 0, 0, 1 }, .fill_bottom = .{ 0, 0, 1, 1 }, .border_color = .{ 1, 1, 1, 0.5 }, .border_width = 3, .corner_radii = @splat(10), .fill_fraction = 0.4, .fill_accent = .{ 0, 1, 0, 0.5 } });
+    var scrim = custom_mod.CustomElement.scrim(.{ .color_top = .{ 1, 1, 0, 0.8 }, .color_bottom = .{ 0, 0, 0, 0.2 } });
+    try r.setElementGroup(12, 3);
+    var k = [_]clay_c.Clay_RenderCommand{
+        withId(testRectCmd(0, 0, 160, 100, .{ 30, 40, 50, 255 }), 10),
+        withId(testCustomCmd(10, 10, 60, 50, &glow), 11),
+        withId(testClipStart(80, 10, 60, 60, .{}), 12),
+        withId(testCustomCmd(70, 20, 80, 30, &scrim), 13),
+        withId(testRectCmd(100, 40, 20, 60, .{ 0, 200, 200, 128 }), 14),
+        CLIP_END,
+    };
+    _ = r.patchGroupTransform(3, -5, 7, 1.25, 0.75, 110, 40);
+    _ = r.patchGroupOpacity(3, 0.7);
+    rig.draw(&k, 1.0);
+
+    // Compositing the unclipped hits must reproduce the framebuffer wherever no edge is anti-aliased.
+    var compared: usize = 0;
+    var clipped_hits: usize = 0;
+    for (0..50) |iy| for (0..80) |ix| {
+        const x = @as(f32, @floatFromInt(ix * 2)) + 0.5;
+        const y = @as(f32, @floatFromInt(iy * 2)) + 0.5;
+        var res = try r.explain(std.testing.allocator, x, y, null);
+        defer res.deinit(std.testing.allocator);
+        var near = false;
+        for ([_][2]f32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |o| {
+            var side = try r.explain(std.testing.allocator, x + o[0], y + o[1], null);
+            defer side.deinit(std.testing.allocator);
+            if (side.hits.len != res.hits.len) near = true;
+            for (side.hits[0..@min(side.hits.len, res.hits.len)], res.hits[0..@min(side.hits.len, res.hits.len)]) |a, b| {
+                for (a.color_rgba, b.color_rgba) |ca, cb| if (@max(ca, cb) - @min(ca, cb) > 12) {
+                    near = true;
+                };
+                if (a.clipped_out != b.clipped_out) near = true;
+            }
+        }
+        var want = [3]f32{ 20, 20, 20 };
+        for (res.hits) |h| {
+            if (h.clipped_out) {
+                clipped_hits += 1;
+                continue;
+            }
+            const a = @as(f32, @floatFromInt(h.color_rgba[3])) / 255.0;
+            for (&want, h.color_rgba[0..3]) |*c, v| c.* += (@as(f32, @floatFromInt(v)) - c.*) * a;
+        }
+        if (near) continue;
+        compared += 1;
+        const got = rig.px(@intCast(ix * 2), @intCast(iy * 2));
+        for (want, got[0..3]) |w, g| expectNearU8(@intFromFloat(@round(w)), g, 3) catch |err| {
+            std.debug.print("explain at ({d},{d}): want {any} got {any}\n", .{ x, y, want, got });
+            return err;
+        };
+    };
+    try std.testing.expect(compared > 2000 and clipped_hits > 20);
+
+    var res = try r.explain(std.testing.allocator, 40, 35, null);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), res.hits.len);
+    try std.testing.expectEqual(@as(u32, 11), res.top().?.clay_id);
+    try std.testing.expectEqual(tables.Lane.sdf_rect, res.top().?.lane);
+    try std.testing.expectEqual([4]f32{ 10, 10, 60, 50 }, res.top().?.bounds);
+    try std.testing.expectEqual(tables.FlushReason.end_of_frame, res.top().?.flush_reason);
+    try std.testing.expectError(error.InvalidPoint, r.explain(std.testing.allocator, std.math.nan(f32), 0, null));
+}
+
+/// Builds and resolves one Clay layout and renders it.
+const ContractRig = struct {
+    rig: PixelRig,
+    layout: *kiln.layout.clay.LayoutContext,
+    sem: kiln.layout.semantics.SemanticTree,
+
+    const cl = kiln.layout.clay;
+
+    fn init() !ContractRig {
+        var rig = try PixelRig.init(320, 200, 1.0, DEMO_ATLAS);
+        errdefer rig.deinit();
+        const layout = try cl.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 200, .max_elements = 256 }, kiln.text.atlas.TextAtlas.measureCallback, rig.r.text_atlas.?);
+        return .{ .rig = rig, .layout = layout, .sem = .init(std.testing.allocator) };
+    }
+
+    fn deinit(self: *ContractRig) void {
+        self.sem.deinit();
+        self.layout.deinit();
+        self.rig.deinit();
+    }
+
+    fn begin(self: *ContractRig) void {
+        self.sem.reset();
+        self.layout.beginLayout();
+        cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(10), .childGap = 10, .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM }, .backgroundColor = cl.rgba(16, 18, 24, 255) });
+    }
+
+    const Box = struct { w: f32 = 120, bg: [3]f32 = .{ 40, 50, 70 }, fg: [3]f32 = .{ 240, 240, 240 }, border: cl.c.Clay_BorderWidth = .{}, clip: bool = false, ann: kiln.layout.semantics.Annotation, wrap: cl.c.Clay_TextElementConfigWrapMode = cl.c.CLAY_TEXT_WRAP_NONE };
+
+    fn box(self: *ContractRig, text: []const u8, b: Box) cl.c.Clay_ElementId {
+        const id = cl.id(b.ann.id);
+        cl.openElement(.{
+            .id = id,
+            .layout = .{ .sizing = .{ .width = cl.sizingFixed(b.w), .height = cl.sizingFixed(28) }, .padding = cl.paddingAll(6) },
+            .backgroundColor = cl.rgba(b.bg[0], b.bg[1], b.bg[2], 255),
+            .cornerRadius = cl.cornerRadius(5),
+            .border = .{ .color = cl.rgba(255, 255, 255, 255), .width = b.border },
+            .clip = .{ .horizontal = b.clip, .vertical = b.clip },
+        });
+        if (text.len != 0) cl.text(text, .{ .fontId = 0, .fontSize = 14, .textColor = cl.rgba(b.fg[0], b.fg[1], b.fg[2], 255), .wrapMode = b.wrap });
+        cl.closeElement();
+        self.sem.annotate(id, b.ann);
+        return id;
+    }
+
+    fn end(self: *ContractRig) void {
+        cl.closeElement();
+        const cmds = self.layout.endLayout();
+        self.sem.resolve(self.layout);
+        self.rig.r.render(cmds, .{ .logical_w = 320, .logical_h = 200, .fb_w = 320, .fb_h = 200, .semantics = &self.sem });
+    }
+
+    fn expect(self: *ContractRig, opts: paint_contract.Options, want: []const struct { paint_contract.ViolationKind, ?[]const u8 }) !void {
+        var report = try self.rig.r.verifyPaintContracts(std.testing.allocator, &self.sem, opts);
+        defer report.deinit(std.testing.allocator);
+        errdefer for (report.violations) |v| std.log.warn("violation: {s} {s} measured={d:.2} required={d:.2}", .{ @tagName(v.kind), v.semantic_id orelse "-", v.measured, v.required });
+        try std.testing.expectEqual(want.len, report.violations.len);
+        try std.testing.expectEqual(want.len == 0, report.ok);
+        for (want, report.violations) |w, v| {
+            try std.testing.expectEqual(w[0], v.kind);
+            if (w[1]) |id| try std.testing.expectEqualStrings(id, v.semantic_id.?) else try std.testing.expect(v.semantic_id == null);
+        }
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        try report.writeJson(&out.writer);
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(report.ok, parsed.value.object.get("ok").?.bool);
+    }
+};
+
+test "paint contract passes a sound frame and names contrast, clip, and border faults" {
+    const cl = kiln.layout.clay;
+    var c = try ContractRig.init();
+    defer c.deinit();
+    const r = c.rig.r;
+
+    c.begin();
+    _ = c.box("Render 4K", .{ .ann = .{ .id = "ok", .role = .button }, .border = cl.borderAll(2) });
+    _ = c.box("Tab", .{ .ann = .{ .id = "tab", .role = .tab }, .border = .{ .left = 2, .top = 2, .right = 1 } });
+    _ = c.box("A label cut by its own clip", .{ .ann = .{ .id = "scroller", .role = .list }, .clip = true });
+    c.end();
+    try c.expect(.{ .min_contrast = 7.0 }, &.{});
+
+    // Dim text: fails only the stricter body minimum, and only for role .text.
+    c.begin();
+    _ = c.box("Dim body", .{ .ann = .{ .id = "dim", .role = .text }, .fg = .{ 135, 140, 150 } });
+    _ = c.box("Dim button", .{ .ann = .{ .id = "dim.button", .role = .button }, .fg = .{ 125, 130, 140 } });
+    _ = c.box("Unreadable", .{ .ann = .{ .id = "bad", .role = .button }, .fg = .{ 60, 70, 90 } });
+    _ = c.box("Unreadable", .{ .ann = .{ .id = "off", .role = .button, .disabled = true }, .fg = .{ 60, 70, 90 } });
+    c.end();
+    try c.expect(.{ .min_contrast = 2.0 }, &.{.{ .low_contrast, "bad" }});
+    try c.expect(.{ .min_contrast = 2.0, .min_body_contrast = paint_contract.BODY_TEXT_CONTRAST }, &.{ .{ .low_contrast, "dim" }, .{ .low_contrast, "bad" } });
+
+    // A label that overflows its button and is cut by the panel around it.
+    c.begin();
+    cl.openElement(.{ .id = cl.id("panel"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(90), .height = cl.sizingFixed(60) } }, .clip = .{ .horizontal = true } });
+    _ = c.box("A label far too long", .{ .w = 80, .ann = .{ .id = "cut", .role = .button }, .bg = .{ 16, 18, 24 } });
+    cl.closeElement();
+    c.end();
+    try c.expect(.{}, &.{.{ .unexpected_clip, "cut" }});
+
+    // Borders whose paint went missing after the frame was built.
+    c.begin();
+    const id = c.box("", .{ .ann = .{ .id = "framed", .role = .panel }, .border = .{ .left = 2, .right = 2, .top = 2, .bottom = 4 } });
+    c.end();
+    try c.expect(.{}, &.{});
+    const decl = r.border_decls.items[0];
+    try std.testing.expect(decl.end > decl.first + 4);
+    for (r.rect_instances.items[decl.first..decl.end]) |*inst| if (inst.geometry[1] == 4) {
+        inst.color_top[3] = 0;
+        inst.color_bottom[3] = 0;
+    };
+    try c.expect(.{}, &.{.{ .broken_border, "framed" }});
+    _ = id;
+}
+
+test "paint contract catches private content that leaves its mask or survives redaction" {
+    const cl = kiln.layout.clay;
+    var c = try ContractRig.init();
+    defer c.deinit();
+    const r = c.rig.r;
+    const clear = [4]f32{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1 };
+
+    c.begin();
+    const pw = c.box("hunter2", .{ .ann = .{ .id = "password", .role = .input, .value = "hunter2", .privacy = .secret } });
+    const hid = c.box("internal", .{ .ann = .{ .id = "flag.hidden", .privacy = .hidden } });
+    try r.setElementGroup(pw.id, 4);
+    c.end();
+    try c.expect(.{}, &.{});
+
+    // The capture: raw pixels leak, masked pixels pass.
+    const raw = try readRig(&c.rig);
+    defer std.testing.allocator.free(raw);
+    const fb = paint_contract.Framebuffer{ .rgba = raw, .width = 320, .height = 200 };
+    try c.expect(.{ .framebuffer = fb }, &.{ .{ .privacy_leak, "password" }, .{ .privacy_leak, null } });
+    kiln.headless.session.maskPrivatePixels(raw, 320, 200, 1.0, &c.sem, clear);
+    try c.expect(.{ .framebuffer = fb }, &.{});
+    raw[(20 * 320 + 40) * 4] +%= 90;
+    try c.expect(.{ .framebuffer = fb }, &.{.{ .privacy_leak, "password" }});
+
+    // explain() never names hidden nodes, lists secret text, or reports a secret color.
+    const pbox = c.layout.getElementData(pw).boundingBox;
+    const hbox = c.layout.getElementData(hid).boundingBox;
+    for ([_]cl.c.Clay_BoundingBox{ pbox, hbox }, 0..) |b, i| for (0..@intFromFloat(b.width)) |dx| {
+        var res = try r.explain(std.testing.allocator, b.x + @as(f32, @floatFromInt(dx)) + 0.5, b.y + b.height / 2, &c.sem);
+        defer res.deinit(std.testing.allocator);
+        try std.testing.expect(res.redacted);
+        for (res.hits) |h| {
+            try std.testing.expect(h.lane != .text);
+            if (h.semantic_id) |sid| {
+                try std.testing.expect(i == 0 and std.mem.eql(u8, sid, "password"));
+                try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, h.color_rgba);
+            }
+            try std.testing.expect(h.clay_id != hid.id);
+        }
+    };
+
+    // Motion can carry a secret out from under the mask, which still sits at the layout box.
+    try std.testing.expect(!r.patchGroupTransform(4, 1, 0, 1, std.math.inf(f32), 0, 0));
+    _ = r.patchGroupTransform(4, 0, 90, 1, 1, 0, 0);
+    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
+    c.begin();
+    _ = c.box("hunter2", .{ .clip = true, .ann = .{ .id = "password", .role = .input, .privacy = .secret } });
+    c.end();
+    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
+
+    // A secret too long for its field is painted beyond the masked rect.
+    _ = r.patchGroupTransform(4, 0, 0, 1, 1, 0, 0);
+    c.begin();
+    _ = c.box("a secret that does not fit its field", .{ .w = 60, .ann = .{ .id = "password", .role = .input, .privacy = .secret } });
+    c.end();
+    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
+
+    c.sem.truncated = true;
+    try c.expect(.{}, &.{.{ .incomplete_frame, null }});
+    var res = try r.explain(std.testing.allocator, 20, 20, &c.sem);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expect(res.redacted and res.hits.len == 0);
 }
