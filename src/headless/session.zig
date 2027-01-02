@@ -413,16 +413,36 @@ pub fn maskPrivatePixels(
     }
 }
 
-pub fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
+pub fn boundsPhysicalRectXY(bounds: semantics_mod.Bounds, width: i32, height: i32, scale_x: f32, scale_y: f32) ?[4]usize {
     if (width <= 0 or height <= 0 or bounds.w <= 0 or bounds.h <= 0) return null;
-    const scale = if (std.math.isFinite(dpr) and dpr > 0.0) dpr else 1.0;
+    const sx = if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0;
+    const sy = if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0;
     const fw: f32 = @floatFromInt(width);
     const fh: f32 = @floatFromInt(height);
-    const x0: usize = @intFromFloat(std.math.clamp(@floor(bounds.x * scale), 0.0, fw));
-    const y0: usize = @intFromFloat(std.math.clamp(@floor(bounds.y * scale), 0.0, fh));
-    const x1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.x + bounds.w) * scale), 0.0, fw));
-    const y1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.y + bounds.h) * scale), 0.0, fh));
+    const x0: usize = @intFromFloat(std.math.clamp(@floor(bounds.x * sx), 0.0, fw));
+    const y0: usize = @intFromFloat(std.math.clamp(@floor(bounds.y * sy), 0.0, fh));
+    const x1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.x + bounds.w) * sx), 0.0, fw));
+    const y1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.y + bounds.h) * sy), 0.0, fh));
     return if (x1 > x0 and y1 > y0) .{ x0, y0, x1, y1 } else null;
+}
+
+pub fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
+    return boundsPhysicalRectXY(bounds, width, height, dpr, dpr);
+}
+
+pub fn maskBoundsPixelsXY(
+    rgba_top_down: []u8,
+    width: i32,
+    height: i32,
+    scale_x: f32,
+    scale_y: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) void {
+    const dims = rgbaBufferDims(rgba_top_down, width, height) orelse return;
+    const rect = boundsPhysicalRectXY(bounds, width, height, scale_x, scale_y) orelse return;
+    fillMaskRect(rgba_top_down, dims[0], rect, if (privacy == .hidden) colorToRgba8(clear_color) else null);
 }
 
 pub fn maskBoundsPixels(
@@ -434,9 +454,28 @@ pub fn maskBoundsPixels(
     privacy: semantics_mod.Privacy,
     clear_color: [4]f32,
 ) void {
-    const dims = rgbaBufferDims(rgba_top_down, width, height) orelse return;
-    const rect = boundsPhysicalRect(bounds, width, height, dpr) orelse return;
-    fillMaskRect(rgba_top_down, dims[0], rect, if (privacy == .hidden) colorToRgba8(clear_color) else null);
+    maskBoundsPixelsXY(rgba_top_down, width, height, dpr, dpr, bounds, privacy, clear_color);
+}
+
+pub fn maskedBoundsPixelAtXY(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale_x: f32,
+    scale_y: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) ?[4]u8 {
+    if (x < 0 or y < 0 or x >= width or y >= height) return null;
+    const ux: usize = @intCast(x);
+    const uy: usize = @intCast(y);
+    const rect = boundsPhysicalRectXY(bounds, width, height, scale_x, scale_y) orelse return null;
+    if (ux >= rect[0] and ux < rect[2] and uy >= rect[1] and uy < rect[3]) {
+        return if (privacy == .hidden) colorToRgba8(clear_color) else secretHatchPixel(ux, uy);
+    }
+    return null;
 }
 
 pub fn maskedBoundsPixelAt(
@@ -449,14 +488,7 @@ pub fn maskedBoundsPixelAt(
     privacy: semantics_mod.Privacy,
     clear_color: [4]f32,
 ) ?[4]u8 {
-    if (x < 0 or y < 0 or x >= width or y >= height) return null;
-    const ux: usize = @intCast(x);
-    const uy: usize = @intCast(y);
-    const rect = boundsPhysicalRect(bounds, width, height, dpr) orelse return null;
-    if (ux >= rect[0] and ux < rect[2] and uy >= rect[1] and uy < rect[3]) {
-        return if (privacy == .hidden) colorToRgba8(clear_color) else secretHatchPixel(ux, uy);
-    }
-    return null;
+    return maskedBoundsPixelAtXY(x, y, width, height, dpr, dpr, bounds, privacy, clear_color);
 }
 
 /// If physical top-left pixel `(x, y)` lies inside a visible `.secret` or `.hidden` node,

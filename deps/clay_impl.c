@@ -289,16 +289,17 @@ int32_t kiln_clay_fill_paint_ranks(uint32_t *out_ids, uint32_t *out_ranks, int32
     return count;
 }
 
-static bool kiln_clay_element_contains_point(
+static bool kiln_clay_check_node_hit(
     Clay_Context *ctx,
     const Clay__LayoutElementTreeRoot *root,
     int32_t idx,
     Clay_Vector2 pos,
-    Clay_LayoutElementHashMapItem **out_map_item
+    uint32_t elem_id,
+    bool check_target_clip,
+    bool *found_in_root
 ) {
     Clay_LayoutElement *elem = &ctx->layoutElements.internalArray[idx];
     Clay_LayoutElementHashMapItem *map_item = Clay__GetHashMapItem(elem->id);
-    *out_map_item = map_item;
     if (map_item == NULL ||
         map_item == &Clay_LayoutElementHashMapItem_DEFAULT ||
         map_item->generation != ctx->generation + 1) {
@@ -310,15 +311,22 @@ static bool kiln_clay_element_contains_point(
     box.y -= root->pointerOffset.y;
     if (!Clay__PointIsInsideRect(pos, box)) return false;
 
+    bool is_target = (map_item->elementId.id == elem_id || map_item->idAlias == elem_id);
+    if (is_target && !check_target_clip) return true;
+
     KilnClipBounds clip = kiln_clay_clip_bounds(ctx, elem);
-    return pos.x >= clip.x0 && pos.x <= clip.x1 && pos.y >= clip.y0 && pos.y <= clip.y1;
+    if (pos.x < clip.x0 || pos.x > clip.x1 || pos.y < clip.y0 || pos.y > clip.y1) return false;
+    *found_in_root = true;
+    return is_target;
 }
 
 // Pure read-only z-ordered Clay hit test without mutating `pointerInfo`, `pointerOverIds`,
 // `layoutElementChildrenBuffer`, or invoking `onHoverFunction` (safe to call even from inside
 // `Clay_OnHover`). Returns true iff `(x, y)` hits `elem_id` without being intercepted by any
-// higher `CLAY_POINTER_CAPTURE_MODE_CAPTURE` floating root.
-bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
+// higher `CLAY_POINTER_CAPTURE_MODE_CAPTURE` floating root. When `check_target_clip` is false,
+// higher capturing roots still enforce their own clips while `elem_id` itself relies on the
+// caller's effective (e.g. group-moved) clip check.
+bool kiln_clay_point_hits_element_ex(uint32_t elem_id, float x, float y, bool check_target_clip) {
     Clay_Context *ctx = Clay_GetCurrentContext();
     if (ctx == NULL || elem_id == 0 || ctx->booleanWarnings.maxElementsExceeded) return false;
 
@@ -333,10 +341,8 @@ bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
         if (root_idx < 0 || root_idx >= elem_count) continue;
 
         bool found_in_root = false;
-        Clay_LayoutElementHashMapItem *root_item = NULL;
-        if (kiln_clay_element_contains_point(ctx, root, root_idx, pos, &root_item)) {
-            found_in_root = true;
-            if (root_item->elementId.id == elem_id || root_item->idAlias == elem_id) return true;
+        if (kiln_clay_check_node_hit(ctx, root, root_idx, pos, elem_id, check_target_clip, &found_in_root)) {
+            return true;
         }
 
         int32_t sp = 0;
@@ -352,10 +358,8 @@ bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
             int32_t child_idx = elem->childrenOrTextContent.children.elements[top->next_child++];
             if (child_idx < 0 || child_idx >= elem_count) continue;
 
-            Clay_LayoutElementHashMapItem *child_item = NULL;
-            if (kiln_clay_element_contains_point(ctx, root, child_idx, pos, &child_item)) {
-                found_in_root = true;
-                if (child_item->elementId.id == elem_id || child_item->idAlias == elem_id) return true;
+            if (kiln_clay_check_node_hit(ctx, root, child_idx, pos, elem_id, check_target_clip, &found_in_root)) {
+                return true;
             }
             if (sp < (int32_t)(sizeof(stack) / sizeof(stack[0]))) {
                 stack[sp++] = (KilnDfsFrame){ .elem_idx = child_idx, .next_child = 0 };
@@ -371,4 +375,8 @@ bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
         }
     }
     return false;
+}
+
+bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
+    return kiln_clay_point_hits_element_ex(elem_id, x, y, true);
 }

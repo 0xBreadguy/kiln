@@ -832,10 +832,15 @@ pub const PrivacyMap = struct {
         if (named) |i| _ = self.raise(&best, self.nodes[i]);
         for (self.sem.nodes.items, 0..) |*n, i| {
             if (n.privacy == .public) continue;
-            const nb = nodeBox(n.bounds);
             const owns = !is_host and ref.clay_id != 0 and self.sem.clayIdForNode(n) == ref.clay_id;
-            // Any overlap counts for text: a scrolled string neither starts nor ends in its field.
-            if (owns or liesIn(nb, ref.layout_box) or (is_text and boxArea(intersectBox(nb, ref.layout_box)) > 0.0)) _ = self.raise(&best, @intCast(i));
+            if (owns) {
+                _ = self.raise(&best, @intCast(i));
+                continue;
+            }
+            if (!n.visible) continue;
+            const vb = nodeBox(n.visible_bounds);
+            // Any overlap counts for text: a scrolled string neither starts nor ends in its visible field.
+            if (liesIn(vb, ref.layout_box) or (is_text and boxArea(intersectBox(vb, ref.layout_box)) > 0.0)) _ = self.raise(&best, @intCast(i));
         }
         return if (best == NO_SEMANTIC) null else best;
     }

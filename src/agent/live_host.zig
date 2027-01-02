@@ -62,18 +62,20 @@ fn maskCapturePixels(allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.re
         kiln.headless.session.maskPrivatePixels(rgba, width, height, dpr, sem, clear_color);
         return;
     }
-    const masks = renderer.?.collectPrivateMaskRects(allocator, sem) catch {
-        const safe_dpr = if (std.math.isFinite(dpr) and dpr > 0.0) dpr else 1.0;
-        kiln.headless.session.maskBoundsPixels(rgba, width, height, safe_dpr, .{
+    const r = renderer.?;
+    const sx = if (r.logical_w > 0.0) @as(f32, @floatFromInt(width)) / r.logical_w else dpr;
+    const sy = if (r.logical_h > 0.0) @as(f32, @floatFromInt(height)) / r.logical_h else dpr;
+    const masks = r.collectPrivateMaskRects(allocator, sem) catch {
+        kiln.headless.session.maskBoundsPixelsXY(rgba, width, height, 1.0, 1.0, .{
             .x = 0,
             .y = 0,
-            .w = @as(f32, @floatFromInt(width)) / safe_dpr,
-            .h = @as(f32, @floatFromInt(height)) / safe_dpr,
+            .w = @floatFromInt(width),
+            .h = @floatFromInt(height),
         }, .secret, clear_color);
         return;
     };
     defer allocator.free(masks);
-    for (masks) |m| kiln.headless.session.maskBoundsPixels(rgba, width, height, dpr, m.bounds, m.privacy, clear_color);
+    for (masks) |m| kiln.headless.session.maskBoundsPixelsXY(rgba, width, height, sx, sy, m.bounds, m.privacy, clear_color);
 }
 
 fn createCaptureColorTex(comptime gl_api: type, fb_w: i32, fb_h: i32) gl_api.GLuint {
@@ -144,6 +146,9 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
             gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, 0);
         }
 
+        /// Layout-space convenience wrapper around `captureMaskedPngWithRenderer`. Callers that
+        /// animate private content via `Renderer.patchGroupTransform` must use
+        /// `captureMaskedPngWithRenderer` so moved private pixels are redacted.
         pub fn captureMaskedPng(self: *const Self, allocator: std.mem.Allocator, rel_path: []const u8, output_dir: std.Io.Dir, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32) !void {
             try self.captureMaskedPngWithRenderer(allocator, null, rel_path, output_dir, sem, dpr, clear_color);
         }

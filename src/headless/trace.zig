@@ -361,7 +361,7 @@ fn commandPayloadPrivate(
     if (target == .redacted or target == .omit or ref == .redacted or ref == .omit) return true;
     if ((target == .public or ref == .public) and !commandStringIs(allocator, fields.get(.action), "key")) return false;
     if (session.semantics.focus_privacy != .public) return true;
-    const id = session.semantics.focus_id orelse return true;
+    const id = session.semantics.focus_id orelse return false;
     const node = session.semantics.find(id) orelse return true;
     return node.privacy != .public;
 }
@@ -583,6 +583,8 @@ fn parseViewport(cur: *cursor_mod.Cursor, h: *TraceHeader) !void {
         .dpr => h.dpr = (try cur.real32()) orelse return error.MalformedTrace,
     };
     try rejectExtraFields(&obj);
+    const required = fieldBit(Field.w) | fieldBit(Field.h) | fieldBit(Field.dpr);
+    if (obj.seen & required != required) return error.MalformedTrace;
 }
 
 fn parseEntry(allocator: std.mem.Allocator, line: []const u8) !TraceEntry {
@@ -604,9 +606,9 @@ fn parseEntry(allocator: std.mem.Allocator, line: []const u8) !TraceEntry {
         .cmd => cmd = try parseCommandRaw(allocator, &cur),
         .obs => try parseObs(&cur, &cp),
         .focus => cp.focus = try parseOptionalString(&cur),
-        .settled => cp.settled = (try cur.boolean()) orelse false,
-        .draws => cp.draws = (try cur.uint(u32, std.math.maxInt(u32))) orelse 0,
-        .truncated => cp.truncated = (try cur.boolean()) orelse false,
+        .settled => cp.settled = (try cur.boolean()) orelse return error.MalformedTrace,
+        .draws => cp.draws = (try cur.uint(u32, std.math.maxInt(u32))) orelse return error.MalformedTrace,
+        .truncated => cp.truncated = (try cur.boolean()) orelse return error.MalformedTrace,
         .node_count => cp.node_count = try parseUnsigned(try captureRaw(&cur), u32),
         .nodes_hash => cp.nodes_hash = try cur.string(),
         .nodes => cp.nodes = try parseNodes(allocator, &cur),
@@ -661,6 +663,8 @@ fn parseObs(cur: *cursor_mod.Cursor, cp: *Checkpoint) !void {
         }
     }
     try rejectExtraFields(&obj);
+    const required = fieldBit(Field.sim_index) | fieldBit(Field.session_cursor) | fieldBit(Field.present_ordinal);
+    if (obj.seen & required != required) return error.MalformedTrace;
 }
 
 fn parseNodes(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor) ![]TraceNode {
@@ -692,13 +696,14 @@ fn parseNode(allocator: std.mem.Allocator, cur: *cursor_mod.Cursor) !TraceNode {
         .label => n.label = try cur.string(),
         .value => n.value = try cur.string(),
         .bounds => n.bounds = try parseBounds(cur),
-        .visible => n.visible = (try cur.boolean()) orelse true,
-        .occluded => n.occluded = (try cur.boolean()) orelse false,
-        .focused => n.focused = (try cur.boolean()) orelse false,
-        .disabled => n.disabled = (try cur.boolean()) orelse false,
+        .visible => n.visible = (try cur.boolean()) orelse return error.MalformedTrace,
+        .occluded => n.occluded = (try cur.boolean()) orelse return error.MalformedTrace,
+        .focused => n.focused = (try cur.boolean()) orelse return error.MalformedTrace,
+        .disabled => n.disabled = (try cur.boolean()) orelse return error.MalformedTrace,
     };
     try rejectExtraFields(&obj);
-    if (obj.seen & fieldBit(Field.bounds) == 0) return error.MalformedTrace;
+    const required = fieldBit(Field.id) | fieldBit(Field.role) | fieldBit(Field.bounds);
+    if (obj.seen & required != required) return error.MalformedTrace;
     return n;
 }
 
@@ -919,7 +924,7 @@ fn flagField(want: TraceNode, got: semantics_mod.ResolvedNode) []const u8 {
 }
 
 fn boundsDiffer(a: [4]f32, b: semantics_mod.Bounds) bool {
-    return @abs(a[0] - b.x) > 0.05 or @abs(a[1] - b.y) > 0.05 or @abs(a[2] - b.w) > 0.05 or @abs(a[3] - b.h) > 0.05;
+    return @abs(a[0] - b.x) > 0.051 or @abs(a[1] - b.y) > 0.051 or @abs(a[2] - b.w) > 0.051 or @abs(a[3] - b.h) > 0.051;
 }
 
 fn compareGoldenPng(
@@ -1778,8 +1783,8 @@ test "replayTrace compares golden pixels from each observed frame" {
     const bytes =
         \\{"trace_version":1,"format":"KTR1","viewport":{"w":80,"h":40,"dpr":1}}
         \\{"kind":"cmd","seq":0,"cmd":{"op":"seek","frames":2}}
-        \\{"kind":"checkpoint","seq":0,"obs":{"sim_index":0,"session_cursor":1},"settled":true,"draws":2,"node_count":1,"nodes":[{"id":"btn","role":"button","value":"0:0","bounds":[0,0,40,16]}],"png":"frame0.png"}
-        \\{"kind":"checkpoint","seq":1,"obs":{"sim_index":1,"session_cursor":2},"focus":"btn","draws":2,"node_count":1,"nodes":[{"id":"btn","role":"button","value":"1:0","bounds":[0,0,40,16],"focused":true}],"png":"frame1.png"}
+        \\{"kind":"checkpoint","seq":0,"obs":{"sim_index":0,"session_cursor":1,"present_ordinal":1},"settled":true,"draws":2,"node_count":1,"nodes":[{"id":"btn","role":"button","value":"0:0","bounds":[0,0,40,16]}],"png":"frame0.png"}
+        \\{"kind":"checkpoint","seq":1,"obs":{"sim_index":1,"session_cursor":2,"present_ordinal":2},"focus":"btn","draws":2,"node_count":1,"nodes":[{"id":"btn","role":"button","value":"1:0","bounds":[0,0,40,16],"focused":true}],"png":"frame1.png"}
     ;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

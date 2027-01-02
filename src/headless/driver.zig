@@ -98,11 +98,15 @@ pub const FrameRecorder = struct {
     /// another size are skipped (compare `frames` with the steps taken to detect this). Enables all color
     /// writes, the color buffer, and rasterization (so leaked GL state cannot skip redaction) and leaves scissor disabled, so
     /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
+    /// Layout-space convenience wrapper around `captureWithMasks`. Callers that animate
+    /// private content via `Renderer.patchGroupTransform` must call `captureWithMasks` with
+    /// `Renderer.collectPrivateMaskRects` so moved private pixels are redacted.
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
-        self.captureWithMasks(fbo, color_tex, width, height, dpr, sem, clear_color, null, false);
+        self.captureWithMasks(fbo, color_tex, width, height, dpr, dpr, sem, clear_color, null, false);
     }
 
-    /// `capture()` using precomputed paint-aware `masks` (e.g. from `Renderer.collectPrivateMaskRects`).
+    /// `capture()` using precomputed paint-aware `masks` (e.g. from `Renderer.collectPrivateMaskRects`)
+    /// and independent per-axis canvas scales `(scale_x, scale_y)`.
     /// When `force_redact` is true (e.g. mask collection failed), redacts the entire frame fail-closed.
     pub fn captureWithMasks(
         self: *FrameRecorder,
@@ -110,7 +114,8 @@ pub const FrameRecorder = struct {
         color_tex: gl.GLuint,
         width: i32,
         height: i32,
-        dpr: f32,
+        scale_x: f32,
+        scale_y: f32,
         sem: *const semantics_mod.SemanticTree,
         clear_color: [4]f32,
         masks: ?[]const renderer_mod.PrivateMaskRect,
@@ -131,16 +136,20 @@ pub const FrameRecorder = struct {
         } else if (masks) |list| {
             for (list) |m| {
                 const col = if (m.privacy == .hidden) clear_color else REDACT_COLOR;
-                if (session_mod.boundsPhysicalRect(m.bounds, width, height, dpr)) |rect| fillRect(rect, height, col);
+                if (session_mod.boundsPhysicalRectXY(m.bounds, width, height, scale_x, scale_y)) |rect| fillRect(rect, height, col);
             }
         } else for (sem.nodes.items) |*n| {
             if (n.privacy == .public) continue;
             const col = if (n.privacy == .hidden) clear_color else REDACT_COLOR;
-            if (session_mod.nodePhysicalRect(n.*, width, height, dpr)) |rect| fillRect(rect, height, col);
+            if (session_mod.boundsPhysicalRectXY(n.visible_bounds, width, height, scale_x, scale_y)) |rect| fillRect(rect, height, col);
         }
         gl.glDisable(gl.GL_SCISSOR_TEST);
+        const popped = self.ring.pushTextureAndPop(color_tex, fbo) catch |e| {
+            self.err = e;
+            return;
+        };
         self.queued_frames += 1;
-        self.write(self.ring.pushTextureAndPop(color_tex, fbo));
+        self.write(popped);
     }
 
     /// Drains the in-flight frame and returns the total frames written, or the first error.
@@ -317,11 +326,12 @@ pub const HeadlessDriver = struct {
         self.last_record_ordinal = null;
         const rec = self.recorder orelse return;
         const before = rec.queued_frames;
+        const s = self.maskScales();
         if (self.renderer.collectPrivateMaskRects(self.allocator, sem)) |masks| {
             defer self.allocator.free(masks);
-            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color, masks, false);
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, s[0], s[1], sem, self.clear_color, masks, false);
         } else |_| {
-            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color, null, true);
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, s[0], s[1], sem, self.clear_color, null, true);
         }
         if (rec.queued_frames > before) self.last_record_ordinal = rec.queued_frames - 1;
         self.renderer.invalidateGlState();
@@ -386,23 +396,30 @@ pub const HeadlessDriver = struct {
         return capturePngAndProbeCb(raw, rel_path, &.{}, &.{}, sem);
     }
 
+    fn maskScales(self: *const HeadlessDriver) [2]f32 {
+        const sx = if (self.renderer.logical_w > 0.0) @as(f32, @floatFromInt(self.egl.width)) / self.renderer.logical_w else self.dpr;
+        const sy = if (self.renderer.logical_h > 0.0) @as(f32, @floatFromInt(self.egl.height)) / self.renderer.logical_h else self.dpr;
+        return .{ sx, sy };
+    }
+
     fn applyFrameMasks(self: *const HeadlessDriver, rgba: []u8, sem: *const semantics_mod.SemanticTree) void {
         if (sem.truncated) {
             session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
             return;
         }
+        const scales = self.maskScales();
         const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
-            session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, .{
+            session_mod.maskBoundsPixelsXY(rgba, self.egl.width, self.egl.height, 1.0, 1.0, .{
                 .x = 0,
                 .y = 0,
-                .w = @as(f32, @floatFromInt(self.egl.width)) / self.dpr,
-                .h = @as(f32, @floatFromInt(self.egl.height)) / self.dpr,
+                .w = @floatFromInt(self.egl.width),
+                .h = @floatFromInt(self.egl.height),
             }, .secret, self.clear_color);
             return;
         };
         defer self.allocator.free(masks);
         for (masks) |m| {
-            session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, m.bounds, m.privacy, self.clear_color);
+            session_mod.maskBoundsPixelsXY(rgba, self.egl.width, self.egl.height, scales[0], scales[1], m.bounds, m.privacy, self.clear_color);
         }
     }
 
@@ -431,14 +448,15 @@ pub const HeadlessDriver = struct {
         if (sem.truncated) {
             if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| return masked;
         }
+        const scales = self.maskScales();
         const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
             const full = semantics_mod.Bounds{
                 .x = 0,
                 .y = 0,
-                .w = @as(f32, @floatFromInt(self.egl.width)) / self.dpr,
-                .h = @as(f32, @floatFromInt(self.egl.height)) / self.dpr,
+                .w = @floatFromInt(self.egl.width),
+                .h = @floatFromInt(self.egl.height),
             };
-            if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, full, .secret, self.clear_color)) |m| return m;
+            if (session_mod.maskedBoundsPixelAtXY(x, y, self.egl.width, self.egl.height, 1.0, 1.0, full, .secret, self.clear_color)) |m| return m;
             return .{ 0, 0, 0, 255 };
         };
         defer self.allocator.free(masks);
@@ -447,7 +465,7 @@ pub const HeadlessDriver = struct {
         while (i > 0) {
             i -= 1;
             const m = masks[i];
-            if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, m.bounds, m.privacy, self.clear_color)) |masked| return masked;
+            if (session_mod.maskedBoundsPixelAtXY(x, y, self.egl.width, self.egl.height, scales[0], scales[1], m.bounds, m.privacy, self.clear_color)) |masked| return masked;
         }
         return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
     }

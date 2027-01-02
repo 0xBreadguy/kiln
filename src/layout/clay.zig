@@ -254,6 +254,7 @@ extern fn kiln_clay_layout_overflowed() callconv(.c) bool;
 extern fn kiln_clay_element_index(elem_id: u32) callconv(.c) i32;
 extern fn kiln_clay_fill_paint_ranks(out_ids: [*]u32, out_ranks: [*]u32, capacity: i32) callconv(.c) i32;
 extern fn kiln_clay_point_hits_element(elem_id: u32, x: f32, y: f32) callconv(.c) bool;
+extern fn kiln_clay_point_hits_element_ex(elem_id: u32, x: f32, y: f32, check_target_clip: bool) callconv(.c) bool;
 extern fn kiln_clay_resolve_element_box(
     elem_id: u32,
     out_x: *f32,
@@ -562,6 +563,15 @@ pub const LayoutContext = struct {
         if (elem_id == 0) return false;
         self.makeCurrent();
         return kiln_clay_point_hits_element(elem_id, x, y);
+    }
+
+    /// Variant of `pointHitsElement` that still rejects points intercepted by any higher
+    /// `CLAY_POINTER_CAPTURE_MODE_CAPTURE` floating root, but skips Clay's own static clip
+    /// check on `elem_id` for callers that already validated an effective (e.g. group-moved) clip.
+    pub fn pointHitsElementWithEffectiveClip(self: *LayoutContext, elem_id: u32, x: f32, y: f32) bool {
+        if (elem_id == 0) return false;
+        self.makeCurrent();
+        return kiln_clay_point_hits_element_ex(elem_id, x, y, false);
     }
 };
 

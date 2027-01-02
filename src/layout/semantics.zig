@@ -854,7 +854,20 @@ pub const SemanticTree = struct {
         x: f32,
         y: f32,
     ) bool {
-        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, true);
+        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, true, true);
+    }
+
+    /// Variant of `canRouteToViewportElement` for callers (such as `Renderer`) that have
+    /// already verified containment against the viewport's effective (possibly group-moved)
+    /// clip and logical bounds, keeping modal-barrier and occlusion checks intact.
+    pub fn canRouteToViewportElementWithEffectiveClip(
+        self: *const SemanticTree,
+        layout: *clay_mod.LayoutContext,
+        vp_elem_id: u32,
+        x: f32,
+        y: f32,
+    ) bool {
+        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, true, false);
     }
 
     /// Strict targeted-action variant of `canRouteToViewportElement`: also returns `false` if
@@ -866,7 +879,7 @@ pub const SemanticTree = struct {
         x: f32,
         y: f32,
     ) bool {
-        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, false);
+        return self.canRouteToViewportElementImpl(layout, vp_elem_id, x, y, false, true);
     }
 
     fn canRouteToViewportElementImpl(
@@ -876,9 +889,16 @@ pub const SemanticTree = struct {
         x: f32,
         y: f32,
         allow_higher_viewport: bool,
+        check_clay_clip: bool,
     ) bool {
         if (self.truncated) return false;
-        if (vp_elem_id != 0 and !layout.pointHitsElement(vp_elem_id, x, y)) return false;
+        if (vp_elem_id != 0) {
+            const hits = if (check_clay_clip)
+                layout.pointHitsElement(vp_elem_id, x, y)
+            else
+                layout.pointHitsElementWithEffectiveClip(vp_elem_id, x, y);
+            if (!hits) return false;
+        }
 
         const vp_rank = self.clayPaintRank(layout, vp_elem_id);
         if (vp_rank == 0) return self.scanViewportRoute(.any, x, y);

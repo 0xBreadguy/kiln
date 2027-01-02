@@ -995,7 +995,7 @@ pub const Renderer = struct {
             const vp = self.prepared_viewports.items[i];
             if (vp.hooks.on_input == null or !clipContains(vp.logical_clip, logical_x, logical_y)) continue;
             const uv = viewport_mod.mapPointerToViewport(vp.ctx.logical, logical_x, logical_y) orelse continue;
-            if (!sem.canRouteToViewportElement(layout, vp.elem_id, logical_x, logical_y)) continue;
+            if (!sem.canRouteToViewportElementWithEffectiveClip(layout, vp.elem_id, logical_x, logical_y)) continue;
             if (deliverViewportInput(vp, kind, uv, delta, button, modifiers, source)) {
                 if (kind == .pointer_down) {
                     var btns: ButtonSet = .empty;
@@ -2714,6 +2714,8 @@ pub const Renderer = struct {
         if (sem.truncated) return error.SemanticTreeTruncated;
         if (self.in_frame) return error.FrameInProgress;
         if (self.frame_truncated) return error.FrameTruncated;
+        if (self.owners.overflowed) return error.OwnersOverflowed;
+        if (self.groups.dirty.any() or self.clips.dirty.any()) return error.StaleGroupPose;
         var map = try frame_tables.PrivacyMap.init(allocator, sem);
         defer map.deinit(allocator);
         if (!map.any_private) return &.{};
@@ -2727,7 +2729,11 @@ pub const Renderer = struct {
         // Not `paintIterator()`: a frame that may not be replayed is still the one on screen.
         var it = PaintIterator{ .r = self };
         while (it.next()) |item| {
-            const shown = frame_tables.intersectBox(item.box, self.clips.entry(item.clip_id).rect);
+            const raw_box = if (item.lane == .sdf_rect and self.rect_instances.items[item.index].glow[3] != 0)
+                self.groups.entries[item.group_id].apply(Bounds.fromRect(self.rect_instances.items[item.index].rect).toBox())
+            else
+                item.box;
+            const shown = frame_tables.intersectBox(raw_box, self.clips.entry(item.clip_id).rect);
             if (map.nodeFor(.of(item))) |node| try self.addMask(allocator, &out, shown, sem, node);
             if (item.lane != .gpu_viewport) continue;
             // The clip may have moved over other projected nodes since the viewport described them.

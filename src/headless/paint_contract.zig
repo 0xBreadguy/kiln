@@ -418,15 +418,42 @@ const Check = struct {
         const h: usize = @intCast(fb.height);
         if (fb.rgba.len < w * h * 4) return error.InvalidFramebuffer;
         const canvas = tables.Canvas{ .fb_w = fb.width, .fb_h = fb.height, .logical_w = self.r.logical_w, .logical_h = self.r.logical_h };
-        var leaked = try std.DynamicBitSetUnmanaged.initEmpty(self.arena, w * h);
+        var min_x: usize = w;
+        var min_y: usize = h;
+        var max_x: usize = 0;
+        var max_y: usize = 0;
+        var rect_count: usize = 0;
         for (self.masks) |mask| {
             if (mask.node != index) continue;
             const px = canvas.toPixels(tables.nodeBox(mask.bounds));
-            for (0..@intCast(px[2] * px[3])) |i| {
-                const x: usize = @intCast(px[0] + @rem(@as(i32, @intCast(i)), px[2]));
-                const y: usize = @intCast(fb.height - px[1] - px[3] + @divTrunc(@as(i32, @intCast(i)), px[2]));
-                if (!self.redacted(fb, x, y)) leaked.set(y * w + x);
-            }
+            if (px[2] <= 0 or px[3] <= 0) continue;
+            const x0: usize = @intCast(px[0]);
+            const y0: usize = @intCast(fb.height - px[1] - px[3]);
+            min_x = @min(min_x, x0);
+            min_y = @min(min_y, y0);
+            max_x = @max(max_x, x0 + @as(usize, @intCast(px[2])));
+            max_y = @max(max_y, y0 + @as(usize, @intCast(px[3])));
+            rect_count += 1;
+        }
+        if (rect_count == 0 or max_x <= min_x or max_y <= min_y) return 0;
+        if (rect_count == 1) {
+            var leaks: usize = 0;
+            for (min_y..max_y) |y| for (min_x..max_x) |x| {
+                if (!self.redacted(fb, x, y)) leaks += 1;
+            };
+            return leaks;
+        }
+        const bw = max_x - min_x;
+        var leaked = try std.DynamicBitSetUnmanaged.initEmpty(self.arena, bw * (max_y - min_y));
+        for (self.masks) |mask| {
+            if (mask.node != index) continue;
+            const px = canvas.toPixels(tables.nodeBox(mask.bounds));
+            if (px[2] <= 0 or px[3] <= 0) continue;
+            const x0: usize = @intCast(px[0]);
+            const y0: usize = @intCast(fb.height - px[1] - px[3]);
+            for (y0..y0 + @as(usize, @intCast(px[3]))) |y| for (x0..x0 + @as(usize, @intCast(px[2]))) |x| {
+                if (!self.redacted(fb, x, y)) leaked.set((y - min_y) * bw + (x - min_x));
+            };
         }
         return leaked.count();
     }
@@ -435,9 +462,10 @@ const Check = struct {
     fn redacted(self: *const Check, fb: Framebuffer, x: usize, y: usize) bool {
         const got = fb.rgba[(y * @as(usize, @intCast(fb.width)) + x) * 4 ..][0..4].*;
         const clear = fb.clear_color orelse self.r.last_clear_color;
-        const scale = @as(f32, @floatFromInt(fb.width)) / self.r.logical_w;
+        const sx = @as(f32, @floatFromInt(fb.width)) / self.r.logical_w;
+        const sy = @as(f32, @floatFromInt(fb.height)) / self.r.logical_h;
         for (self.masks) |mask| {
-            const want = session_mod.maskedBoundsPixelAt(@intCast(x), @intCast(y), fb.width, fb.height, scale, mask.bounds, mask.privacy, clear) orelse continue;
+            const want = session_mod.maskedBoundsPixelAtXY(@intCast(x), @intCast(y), fb.width, fb.height, sx, sy, mask.bounds, mask.privacy, clear) orelse continue;
             if (nearColor(got, want) or (mask.privacy == .secret and nearColor(got, RECORDER_FILL))) return true;
         }
         return false;
