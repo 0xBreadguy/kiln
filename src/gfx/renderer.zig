@@ -14,8 +14,8 @@
 //! Clips and groups: instances of the built-in lanes carry a clip id and a group id into two uniform
 //! blocks (`frame_tables.zig`), so a Clay scissor costs no draw call and moving a group uploads no
 //! instances. Lanes of different groups do not share a batch where paint order could change once one of
-//! them moves. The hardware scissor still applies to everything a consumer draws, and to clips past the
-//! GPU table.
+//! them moves. The hardware scissor still applies to everything a consumer draws, to clips past the GPU
+//! table, and to a clip that cuts through the rounded corner of an ancestor.
 const std = @import("std");
 const builtin = @import("builtin");
 const gl_mod = @import("gl.zig");
@@ -163,9 +163,21 @@ const BlitLocs = struct {
     uPremultiplied: gl.GLint = -1,
 };
 
+/// A private rect that captures and probes must blank, see `Renderer.collectPrivateMaskRects()`.
+pub const PrivateMaskRect = struct {
+    /// Logical canvas space, already moved by its group and cut by its clip.
+    bounds: semantics_mod.Bounds,
+    /// `.secret` or `.hidden`.
+    privacy: semantics_mod.Privacy,
+    /// Index into `SemanticTree.nodes` of the private node behind the rect.
+    node: u32 = frame_tables.NO_SEMANTIC,
+};
+
 const PreparedViewport = struct {
     id: u32,
     elem_id: u32,
+    /// Index into `clips` once the paint walk has queued the viewport.
+    clip_id: u32 = 0,
     logical_clip: ?viewport_mod.LogicalRect,
     hooks: viewport_mod.ViewportHooks,
     retention: @FieldType(viewport_mod.GpuViewport, "retention"),
@@ -336,61 +348,6 @@ test "spatial layer reports partial insert failure and clears every touched tile
     try std.testing.expect(layer.extent == null);
 }
 
-const ScissorStack = struct {
-    stack: [SCISSOR_STACK_MAX][4]f32,
-    depth: usize,
-    excess: usize,
-
-    inline fn init() ScissorStack {
-        var s: ScissorStack = undefined;
-        s.depth = 0;
-        s.excess = 0;
-        return s;
-    }
-
-    /// Intersects the clipped axes of `bb` with the enclosing clip. An unclipped axis inherits the
-    /// enclosing clip (the whole canvas at depth 0). No flags at all means both axes: raw commands
-    /// and Clay's clipped floating roots leave them unset.
-    fn push(self: *ScissorStack, bb: clay.Clay_BoundingBox, clip: clay.Clay_ClipRenderData, logical_w: f32, logical_h: f32) [4]f32 {
-        const clip_x = clip.horizontal or !clip.vertical;
-        const clip_y = clip.vertical or !clip.horizontal;
-        var r = self.current() orelse [4]f32{
-            if (clip_x) bb.x else 0.0,
-            if (clip_y) bb.y else 0.0,
-            if (clip_x) bb.x + bb.width else logical_w,
-            if (clip_y) bb.y + bb.height else logical_h,
-        };
-        if (clip_x) {
-            r[0] = @max(r[0], bb.x);
-            r[2] = @min(r[2], bb.x + bb.width);
-        }
-        if (clip_y) {
-            r[1] = @max(r[1], bb.y);
-            r[3] = @min(r[3], bb.y + bb.height);
-        }
-        if (self.depth < self.stack.len) {
-            self.stack[self.depth] = r;
-            self.depth += 1;
-        } else {
-            self.excess += 1;
-        }
-        return r;
-    }
-
-    fn pop(self: *ScissorStack) ?[4]f32 {
-        if (self.excess > 0) {
-            self.excess -= 1;
-        } else if (self.depth > 0) {
-            self.depth -= 1;
-        }
-        return self.current();
-    }
-
-    fn current(self: *const ScissorStack) ?[4]f32 {
-        return if (self.depth > 0) self.stack[self.depth - 1] else null;
-    }
-};
-
 /// Distinct textures referenced by one `PassRun`; the index is the slot handed to the consumer.
 const PassTextures = struct {
     ids: [IMAGE_SLOTS]u32 = @splat(0),
@@ -531,8 +488,9 @@ pub const Diagnostics = struct {
     batch_flushes: usize = 0,
     /// A primitive had to draw above one that is pending in a later lane.
     flush_overlap: usize = 0,
-    /// The hardware scissor changed: pass instances under different clips, or a clip past the GPU table.
-    /// Clips that fit the table never close a batch of built-in primitives.
+    /// The hardware scissor changed: pass instances under different clips, a clip past the GPU table, or a
+    /// clip that cuts through the rounded corner of an ancestor. Other clips never close a batch of
+    /// built-in primitives.
     flush_clip: usize = 0,
     /// A primitive had to draw above one pending in a later lane that belongs to another group.
     flush_group: usize = 0,
@@ -675,7 +633,7 @@ pub const Renderer = struct {
     clip_lost: bool = false,
     /// The active clip moves with a group, so nothing can be culled or ordered against it.
     clip_moves: bool = false,
-    /// Hardware scissor the open batch's built-in lanes need: 0 unless the clip is past the GPU table.
+    /// Hardware scissor the open batch's built-in lanes need, see `builtinScissor()`.
     batch_scissor: u32 = 0,
     /// Scissor left active by the last recorded `.clip` op.
     list_scissor: u32 = 0,
@@ -1277,6 +1235,7 @@ pub const Renderer = struct {
         }
         const radii = if (self.clip_radii.count() == 0) null else self.clip_radii.get(cmd.id);
         self.pushClip(.{ .local = local, .radii = radii orelse @splat(0.0) });
+        if (!self.clip_lost) self.clips.opened.append(self.allocator, .{ .clay_id = cmd.id, .clip = self.active_clip }) catch self.markTruncated();
     }
 
     fn closeClip(self: *Renderer, scopes: *ClipScopes) void {
@@ -1491,6 +1450,7 @@ pub const Renderer = struct {
         const atlas = self.text_atlas orelse return;
         if (self.culls(Bounds.fromLogical(box))) return;
         self.joinScissor();
+        self.text_instances.ensureUnusedCapacity(self.allocator, 1) catch self.markTruncated();
         const first = self.text_instances.items.len;
         const raw_ink = atlas.appendShapeInstance(self.allocator, &self.text_instances, name, box.x, box.y, box.w, box.h, color, self.px_scale) orelse return;
         self.finishTextRun(first, raw_ink);
@@ -1501,30 +1461,12 @@ pub const Renderer = struct {
     pub fn queueShapedText(self: *Renderer, glyphs: []const text_mod.ShapedGlyph, x: f32, y: f32, box_h: f32, style: TextStyle) void {
         if (!self.frameOpen("queueShapedText") or glyphs.len == 0) return;
         const atlas = self.text_atlas orelse return;
-        if (self.culls(.{ .x0 = x - 16.0, .y0 = y - 16.0, .x1 = std.math.inf(f32), .y1 = y + box_h + 16.0 })) return;
+        // No early cull: offsets and signed advances can put the ink anywhere. `finishTextRun()` culls it.
         self.joinScissor();
         self.text_instances.ensureUnusedCapacity(self.allocator, glyphs.len) catch self.markTruncated();
         const first = self.text_instances.items.len;
         const raw_ink = atlas.appendShapedGlyphs(self.allocator, &self.text_instances, glyphs, x, y, box_h, style.font_id, style.font_size, style.color, self.px_scale) orelse return;
         self.finishTextRun(first, raw_ink);
-    }
-
-    /// Logical box of a private semantic node after any non-identity Addressable Frame group
-    /// transform applied to its Clay element during the last `render()`, or `null` when ungrouped.
-    pub fn transformedPrivateBounds(self: *const Renderer, sem: *const semantics_mod.SemanticTree, n: *const semantics_mod.ResolvedNode) ?semantics_mod.Bounds {
-        const cid = sem.clayIdForNode(n);
-        if (cid == 0) return null;
-        const gid: u8 = blk: {
-            if (self.owners.find(cid)) |oid| {
-                if (self.owners.get(oid)) |entry| if (entry.group_id != 0) break :blk entry.group_id;
-            }
-            break :blk self.groups.groupOf(cid) orelse 0;
-        };
-        if (gid == 0) return null;
-        const src = n.visible_bounds;
-        if (src.w <= 0 or src.h <= 0) return null;
-        const b = self.groups.entries[gid].apply(.{ src.x, src.y, src.x + src.w, src.y + src.h });
-        return .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] };
     }
 
     /// Queues an SDF rect identical to a Clay `sdf_rect` custom element. A non-zero `elem_id` is
@@ -1623,9 +1565,7 @@ pub const Renderer = struct {
         if (self.pass_batch_pass) |active| {
             if (active != pass) {
                 self.flushFor(.pass_switch);
-            } else if (!std.meta.eql(self.clips.pixels(self.pass_batch_clip), self.clips.pixels(self.active_clip))) {
-                self.flushFor(.clip);
-            }
+            } else if (self.passClipDiffers()) self.flushFor(.clip);
         }
         const ink = if (self.clip_moves) b else b.intersect(self.visible_bounds);
         const mask = self.boundsTileMask(ink);
@@ -1652,20 +1592,28 @@ pub const Renderer = struct {
         return true;
     }
 
+    /// Whether the active clip needs another scissor than the open pass run, in this pose or a later one.
+    fn passClipDiffers(self: *const Renderer) bool {
+        if (self.pass_batch_clip == self.active_clip) return false;
+        if (self.clip_moves or self.clips.source(self.pass_batch_clip).movable) return true;
+        return !std.meta.eql(self.clips.pixels(self.pass_batch_clip), self.clips.pixels(self.active_clip));
+    }
+
     // -------------------------------------------------------------------------
     // Transform / opacity groups: motion without layout
     // -------------------------------------------------------------------------
 
     /// Tags a Clay element with a group (`0` removes the tag) from the next `render()` on. The tag covers
-    /// what the element itself paints. If the element has a Clay `.clip` it also covers the clip and the
-    /// whole subtree, which is the way to move a card with its content. A group splits the batch around it
-    /// wherever text or images painted before it could end up underneath.
+    /// the element's own fill, image, or custom element. If the element has a Clay `.clip` it also covers the
+    /// clip and the whole subtree, which is the way to move a card with its content. Clay paints borders and
+    /// text lines under ids of their own, so those do not follow the tag of an element without `.clip`:
+    /// give it a `.clip`, or paint it from `CustomPass.emit` between `pushGroup()` and `popGroup()`. A group
+    /// splits the batch around it wherever text or images painted before it could end up underneath.
     ///
     /// Groups move the rect, scrim, image, and text lanes. Consumer drawing (`CustomPass` instances,
-    /// viewports, `app_custom`, alpha holes) stays where the layout put it. Groups do not nest: the
-    /// innermost tag wins. Semantic bounds, hit-testing, and readback privacy masks keep describing the
-    /// layout, so do not move `.secret` or `.hidden` content out of its box (`verifyPaintContracts()`
-    /// reports it as `privacy_leak`).
+    /// viewports, `app_custom`, alpha holes) stays where the layout put it, but a clip that moves still cuts
+    /// it. Groups do not nest: the innermost tag wins. Semantic bounds and hit-testing keep describing the
+    /// layout; `collectPrivateMaskRects()` follows `.secret` and `.hidden` content to where it is painted.
     pub fn setElementGroup(self: *Renderer, elem_id: u32, group_id: u8) !void {
         const rested = try self.groups.tag(self.allocator, elem_id, group_id) orelse return;
         self.clips.moveGroup(rested, &self.groups);
@@ -1738,7 +1686,8 @@ pub const Renderer = struct {
     /// Rounds the corners (`tl, tr, br, bl` in logical px) of the clip a Clay `.clip` element opens, from
     /// the next `render()` on; null restores the plain rect. Applies to the rect, scrim, image, and text
     /// lanes. Consumer drawing and clips past the 255 the GPU table holds keep the rectangular scissor.
-    /// A nested clip keeps an ancestor's rounding only at corners the two share.
+    /// Clips nested inside stay within the rounding. One that cuts through a rounded corner, or moves apart
+    /// from it, takes a batch of its own and has its own corners square.
     pub fn setElementClipRadii(self: *Renderer, elem_id: u32, radii: ?[4]f32) !void {
         if (elem_id == 0) return;
         if (radii) |r| try self.clip_radii.put(self.allocator, elem_id, r) else _ = self.clip_radii.remove(elem_id);
@@ -1841,12 +1790,14 @@ pub const Renderer = struct {
     }
 
     /// Moves the retained viewports to the current frame clock and, when asked, runs the `prepare()`
-    /// of those without a reusable result. Their layout boxes cannot have changed since `render()`.
+    /// of those without a reusable result. Their layout boxes cannot have changed since `render()`, but
+    /// their clips may have moved with a group.
     fn refreshViewports(self: *Renderer, rerun: bool) void {
         for (self.prepared_viewports.items) |*vp| {
             vp.ctx.time_secs = self.frame_time_secs;
             vp.ctx.dt_secs = self.frame_dt_secs;
             vp.ctx.frame_index = self.frame_index;
+            self.syncViewportClip(vp, vp.clip_id);
             if (rerun) vp.result = self.resolveViewportComposite(.{ .id = vp.id, .hooks = vp.hooks, .retention = vp.retention }, vp.ctx);
         }
     }
@@ -1898,31 +1849,54 @@ pub const Renderer = struct {
         return null;
     }
 
+    /// Runs the `prepare()` of every viewport under the clip the paint walk will give it. Clips are
+    /// resolved with the same table and groups as that walk, which then records them again.
     fn prepareViewports(self: *Renderer, list: []const clay.Clay_RenderCommand, params: RenderFrameParams) void {
-        var scissors = ScissorStack.init();
+        const found = for (list) |*cmd| {
+            if (viewportOf(cmd) != null) break true;
+        } else false;
+        if (!found) return;
+        var scopes = ClipScopes{};
         for (list) |*cmd| {
-            const bb = cmd.boundingBox;
             switch (cmd.commandType) {
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
-                    _ = scissors.push(bb, cmd.renderData.clip, self.logical_w, self.logical_h);
-                    if (scissors.excess > 0) self.markTruncated();
+                    const outer_group = self.active_group;
+                    if (self.groups.groupOf(cmd.id)) |g| self.active_group = g;
+                    self.openClip(&scopes, cmd, outer_group);
                 },
-                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => _ = scissors.pop(),
-                clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM => {
-                    const raw_ptr = cmd.renderData.custom.customData orelse continue;
-                    const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
-                    if (elem.kind == .gpu_viewport) self.prepareOneViewport(cmd.id, bb, scissors.current(), elem.payload.gpu_viewport, params);
-                },
-                else => {},
+                clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => self.closeClip(&scopes),
+                else => if (viewportOf(cmd)) |gv| self.prepareOneViewport(cmd.id, cmd.boundingBox, gv, params),
             }
         }
+        self.clips.reset(self.canvas());
+        self.active_group = 0;
+        self.setActiveClip(0);
+    }
+
+    fn viewportOf(cmd: *const clay.Clay_RenderCommand) ?viewport_mod.GpuViewport {
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) return null;
+        const raw_ptr = cmd.renderData.custom.customData orelse return null;
+        const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw_ptr));
+        return if (elem.kind == .gpu_viewport) elem.payload.gpu_viewport else null;
+    }
+
+    /// Points `vp` at clip `index` as it is resolved now.
+    fn syncViewportClip(self: *const Renderer, vp: *PreparedViewport, index: u32) void {
+        vp.clip_id = index;
+        vp.ctx.clip = clipToPixelRect(self.clips.pixels(index));
+        vp.logical_clip = self.logicalClip(index);
+    }
+
+    fn logicalClip(self: *const Renderer, index: u32) ?viewport_mod.LogicalRect {
+        if (index == 0) return null;
+        const b = self.clips.source(index).resolved;
+        return .{ .x = b[0], .y = b[1], .w = @max(0.0, b[2] - b[0]), .h = @max(0.0, b[3] - b[1]) };
     }
 
     fn prepareOneViewport(
         self: *Renderer,
         elem_id: u32,
         bb: clay.Clay_BoundingBox,
-        scissor: ?[4]f32,
         gv: viewport_mod.GpuViewport,
         params: RenderFrameParams,
     ) void {
@@ -1930,16 +1904,11 @@ pub const Renderer = struct {
         self.registerTeardown(gv.hooks);
 
         const box = boxRect(bb);
-        const logical_clip: ?viewport_mod.LogicalRect = if (scissor) |r| .{
-            .x = r[0],
-            .y = r[1],
-            .w = @max(0.0, r[2] - r[0]),
-            .h = @max(0.0, r[3] - r[1]),
-        } else null;
+        const logical_clip = self.logicalClip(self.active_clip);
         const vp_ctx = viewport_mod.ViewportContext{
             .logical = box,
             .physical = self.logicalToPixelRect(box),
-            .clip = if (scissor) |r| self.scissorToPixelRect(r) else null,
+            .clip = clipToPixelRect(self.clips.pixels(self.active_clip)),
             .fb_width = self.fb_w,
             .fb_height = self.fb_h,
             .dpr = params.dpr,
@@ -2039,10 +2008,6 @@ pub const Renderer = struct {
         return .{ .x = px[0], .y = px[1], .w = px[2], .h = px[3] };
     }
 
-    fn scissorToPixelRect(self: *const Renderer, r: [4]f32) viewport_mod.PixelRect {
-        return self.logicalToPixelRect(.{ .x = r[0], .y = r[1], .w = @max(0.0, r[2] - r[0]), .h = @max(0.0, r[3] - r[1]) });
-    }
-
     fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
         switch (elem.kind) {
             .sdf_rect => self.drawSdfRect(bb, elem_id, sdfStyleFromCustom(elem.payload.sdf_rect)),
@@ -2053,6 +2018,7 @@ pub const Renderer = struct {
                 const idx = next_vp_idx.*;
                 if (idx < self.prepared_viewports.items.len and self.prepared_viewports.items[idx].elem_id == elem_id) {
                     next_vp_idx.* += 1;
+                    self.syncViewportClip(&self.prepared_viewports.items[idx], self.active_clip);
                     self.queueDraw(.{ .viewport_idx = idx });
                 }
             },
@@ -2114,17 +2080,18 @@ pub const Renderer = struct {
 
     /// Clay derives a fresh id for every text line and border, so their owners need no lookup.
     inline fn ownCommand(self: *Renderer) void {
-        if (self.cmd_clay_id != 0) self.cmd_owner = self.owners.add(self.allocator, self.cmd_clay_id, self.active_group);
+        if (self.cmd_clay_id != 0) self.cmd_owner = self.owners.add(self.allocator, self.cmd_clay_id, self.cmd_clay_id, self.active_group);
     }
 
     /// Owner id for a primitive queued under `elem_id`, or under the current Clay command when 0.
     inline fn ownerFor(self: *Renderer, elem_id: u32, group: u8) u16 {
         if (elem_id == 0 and self.cmd_owner != 0) return self.cmd_owner;
-        return self.owners.assign(self.allocator, if (elem_id != 0) elem_id else self.cmd_clay_id, group);
+        return self.owners.assign(self.allocator, if (elem_id != 0) elem_id else self.cmd_clay_id, self.cmd_clay_id, group);
     }
 
     inline fn instanceMeta(self: *Renderer, elem_id: u32) [4]u8 {
-        const clip: u8 = if (self.active_clip < self.gpu_clip_limit) @intCast(self.active_clip) else 0;
+        const mask = self.clips.source(self.active_clip).mask;
+        const clip: u8 = if (mask < self.gpu_clip_limit) @intCast(mask) else 0;
         return frame_tables.packMeta(self.ownerFor(elem_id, self.active_group), clip, self.active_group);
     }
 
@@ -2134,10 +2101,15 @@ pub const Renderer = struct {
         return if (self.active_clip == 0 or self.active_group != 0 or self.clip_moves) b else b.intersect(self.visible_bounds);
     }
 
-    /// Closes the open batch if its built-in lanes need another hardware scissor than the active clip,
-    /// which only happens for clips past the GPU table.
+    /// Hardware scissor the built-in lanes need under the active clip: 0 when a shader entry covers it.
+    inline fn builtinScissor(self: *const Renderer) u32 {
+        const clip = self.active_clip;
+        return if (clip < self.gpu_clip_limit and !self.clips.needsScissor(clip)) 0 else clip;
+    }
+
+    /// Closes the open batch if its built-in lanes need another hardware scissor than the active clip.
     inline fn joinScissor(self: *Renderer) void {
-        const scissor = if (self.active_clip < self.gpu_clip_limit) 0 else self.active_clip;
+        const scissor = self.builtinScissor();
         if (scissor == self.batch_scissor) return;
         if (self.builtinPending()) self.flushFor(.clip);
         self.batch_scissor = scissor;
@@ -2537,14 +2509,18 @@ pub const Renderer = struct {
     /// Everything the retained frame painted at logical `(x, y)`, bottom to top, including primitives
     /// whose clip removed them there. Reads the retained CPU tables only: no GL calls, no readback.
     ///
-    /// `sem` names the hits and applies privacy. Content inside a `.hidden` node is left out; of a
-    /// `.secret` node only its own box is listed, without color. Without `sem` nothing is withheld,
-    /// so pass the tree whenever the result leaves the process. Free with `ExplainResult.deinit()`.
+    /// `sem` names the hits and applies privacy. Content of a `.hidden` node is left out, also where it
+    /// overflows the node or a group moved it; of a `.secret` node only its own box is listed, without
+    /// color. Without `sem` nothing is withheld, so pass the tree whenever the result leaves the process.
+    /// Free with `ExplainResult.deinit()`.
     pub fn explain(self: *const Renderer, allocator: std.mem.Allocator, x: f32, y: f32, sem: ?*const semantics_mod.SemanticTree) !frame_tables.ExplainResult {
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidPoint;
         var hits: std.ArrayList(frame_tables.ExplainHit) = .empty;
         errdefer hits.deinit(allocator);
         var it = try self.paintIterator();
+        var map: ?frame_tables.PrivacyMap = if (sem) |tree| try .init(allocator, tree) else null;
+        defer if (map) |*m| m.deinit(allocator);
+        var redacted = if (sem) |tree| frame_tables.pointIsPrivate(tree, x, y) else false;
         while (it.next()) |item| {
             const sample = self.paintSampleAt(item, x, y) orelse continue;
             const b = item.box;
@@ -2561,24 +2537,29 @@ pub const Renderer = struct {
                 .batch_index = item.batch_index,
                 .flush_reason = self.batch_reasons.items[item.batch_index],
             };
-            if (sem) |tree| if (!nameHit(tree, item, &hit)) continue;
+            if (map) |*m| if (!nameHit(m, item, &hit)) {
+                if (!hit.clipped_out) redacted = true;
+                continue;
+            };
             try hits.append(allocator, hit);
         }
         return .{
             .x = x,
             .y = y,
             .hits = try hits.toOwnedSlice(allocator),
-            .redacted = if (sem) |tree| frame_tables.pointIsPrivate(tree, x, y) else false,
+            .redacted = redacted,
         };
     }
 
     /// Fills `semantic_id`. Returns false when the hit must be withheld.
-    fn nameHit(sem: *const semantics_mod.SemanticTree, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit) bool {
+    fn nameHit(map: *const frame_tables.PrivacyMap, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit) bool {
+        const sem = map.sem;
         const nodes = sem.nodes.items;
         const is_text = item.lane == .text;
-        switch (frame_tables.privacyForPaint(sem, item.clay_id, item.layout_box, is_text)) {
+        switch (map.privacy(.of(item))) {
             .public => if (frame_tables.nodeForPaint(sem, item.clay_id, item.layout_box, is_text)) |i| {
-                hit.semantic_id = nodes[i].id;
+                // A viewport without an annotation finds the nodes projected into it.
+                if (nodes[i].privacy != .hidden) hit.semantic_id = nodes[i].id;
             },
             .secret => {
                 const i = frame_tables.nodeForClayId(sem, item.clay_id) orelse return false;
@@ -2621,7 +2602,7 @@ pub const Renderer = struct {
                     var item = found;
                     item.paint_order = self.order;
                     item.batch_index = self.r.draw_batches.items[self.entry];
-                    if (item.clip_id == 0) item.clip_id = self.scissor;
+                    if (self.scissor != 0) item.clip_id = self.scissor; // instances may name an ancestor
                     self.order += 1;
                     self.sub += 1;
                     return item;
@@ -2674,6 +2655,7 @@ pub const Renderer = struct {
         var item = self.instanceItem(lane, index, frame_tables.packMeta(owner, 0, 0), Bounds.fromLogical(box).toBox());
         if (lane == .gpu_viewport) {
             item.clay_id = self.prepared_viewports.items[index].elem_id;
+            item.command_id = item.clay_id;
             item.owner_id = self.owners.find(item.clay_id) orelse 0;
         }
         return item;
@@ -2681,11 +2663,13 @@ pub const Renderer = struct {
 
     fn instanceItem(self: *const Renderer, lane: frame_tables.Lane, index: usize, meta: [4]u8, layout_box: frame_tables.Box) frame_tables.PaintItem {
         const owner_id = frame_tables.metaOwner(meta);
+        const owner: frame_tables.OwnerEntry = if (self.owners.get(owner_id)) |o| o.* else .{ .clay_id = 0 };
         return .{
             .paint_order = 0,
             .lane = lane,
             .owner_id = owner_id,
-            .clay_id = if (self.owners.get(owner_id)) |o| o.clay_id else 0,
+            .clay_id = owner.clay_id,
+            .command_id = owner.command_id,
             .group_id = meta[3],
             .clip_id = meta[2],
             .batch_index = 0,
@@ -2697,12 +2681,110 @@ pub const Renderer = struct {
 
     /// True when the clip of `item` leaves the canvas point `(x, y)`.
     pub fn clipKeeps(self: *const Renderer, item: frame_tables.PaintItem, x: f32, y: f32) bool {
-        const clip = self.clips.entry(item.clip_id);
-        return switch (item.lane) {
-            .sdf_rect, .scrim, .image, .text => if (item.clip_id < self.gpu_clip_limit) clip.contains(x, y) else frame_tables.boxContains(clip.rect, x, y),
-            // The hardware scissor has no corners.
-            else => frame_tables.boxContains(clip.rect, x, y),
-        };
+        // The hardware scissor has no corners.
+        if (!frame_tables.boxContains(self.clips.entry(item.clip_id).rect, x, y)) return false;
+        return if (self.roundedClip(item.lane, item.clip_id)) |shape| shape.contains(x, y) else true;
+    }
+
+    /// Rounded shape the shaders cut `lane` with under clip `clip_id`, on top of its rect, or null.
+    pub fn roundedClip(self: *const Renderer, lane: frame_tables.Lane, clip_id: u32) ?frame_tables.ClipEntry {
+        switch (lane) {
+            .sdf_rect, .scrim, .image, .text => {},
+            else => return null,
+        }
+        const mask = self.clips.source(clip_id).mask;
+        if (mask >= self.gpu_clip_limit) return null;
+        const clip = self.clips.entry(mask);
+        return if (clip.rounded()) clip else null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Privacy masks
+    // -------------------------------------------------------------------------
+
+    /// Every canvas rect that shows, or belongs to, a `.secret` or `.hidden` node in the last frame. A
+    /// capture that blanks all of them keeps private content private wherever groups moved it. Where rects
+    /// overlap the later one wins. Caller frees.
+    ///
+    /// Covers per node its visible layout rect, its full layout rect moved by its group, and the box of each
+    /// primitive painted for it or nested in it. `sem` must be the tree resolved for the same layout, and a
+    /// group patched since has to be replayed first. On any error blank the whole capture: a truncated tree
+    /// or frame, or a call while a frame is being built, cannot tell what is private.
+    pub fn collectPrivateMaskRects(self: *const Renderer, allocator: std.mem.Allocator, sem: *const semantics_mod.SemanticTree) ![]PrivateMaskRect {
+        if (sem.truncated) return error.SemanticTreeTruncated;
+        if (self.in_frame) return error.FrameInProgress;
+        if (self.frame_truncated) return error.FrameTruncated;
+        var map = try frame_tables.PrivacyMap.init(allocator, sem);
+        defer map.deinit(allocator);
+        if (!map.any_private) return &.{};
+        var out: std.ArrayList(PrivateMaskRect) = .empty;
+        errdefer out.deinit(allocator);
+        for (sem.nodes.items, 0..) |*n, i| {
+            if (n.privacy == .public) continue;
+            if (n.visible) try self.addMask(allocator, &out, frame_tables.nodeBox(n.visible_bounds), sem, @intCast(i));
+            if (self.transformedPrivateBounds(sem, n)) |moved| try self.addMask(allocator, &out, frame_tables.nodeBox(moved), sem, @intCast(i));
+        }
+        // Not `paintIterator()`: a frame that may not be replayed is still the one on screen.
+        var it = PaintIterator{ .r = self };
+        while (it.next()) |item| {
+            const shown = frame_tables.intersectBox(item.box, self.clips.entry(item.clip_id).rect);
+            if (map.nodeFor(.of(item))) |node| try self.addMask(allocator, &out, shown, sem, node);
+            if (item.lane != .gpu_viewport) continue;
+            // The clip may have moved over other projected nodes since the viewport described them.
+            for (sem.nodes.items, 0..) |*n, i| {
+                if (n.privacy == .public or sem.clayIdForNode(n) != item.clay_id) continue;
+                try self.addMask(allocator, &out, frame_tables.intersectBox(shown, frame_tables.nodeBox(n.bounds)), sem, @intCast(i));
+            }
+        }
+        std.mem.sort(PrivateMaskRect, out.items, {}, maskBefore);
+        return out.toOwnedSlice(allocator);
+    }
+
+    /// `.hidden` last: where the two overlap, a hatch would tell that something is there.
+    fn maskBefore(_: void, a: PrivateMaskRect, b: PrivateMaskRect) bool {
+        if (a.privacy != b.privacy) return a.privacy == .secret;
+        return a.node < b.node;
+    }
+
+    fn addMask(self: *const Renderer, allocator: std.mem.Allocator, out: *std.ArrayList(PrivateMaskRect), box: frame_tables.Box, sem: *const semantics_mod.SemanticTree, node: u32) !void {
+        const b = frame_tables.intersectBox(box, self.canvas().box());
+        if (b[2] <= b[0] or b[3] <= b[1]) return;
+        try out.append(allocator, .{ .bounds = boundsOf(b), .privacy = sem.nodes.items[node].privacy, .node = node });
+    }
+
+    /// Full layout box of `n` where its group puts it, cut by the clip it lies in. Null when the node does
+    /// not move, or nothing of it is left. One of the rects of `collectPrivateMaskRects()`, which also
+    /// covers what the node paints outside its box.
+    pub fn transformedPrivateBounds(self: *const Renderer, sem: *const semantics_mod.SemanticTree, n: *const semantics_mod.ResolvedNode) ?semantics_mod.Bounds {
+        const clay_id = sem.clayIdForNode(n);
+        if (clay_id == 0) return null;
+        const clip = self.clipAround(sem, clay_id);
+        const group_id = self.groups.groupOf(clay_id) orelse if (self.clips.source(clip).group_id != 0)
+            self.clips.source(clip).group_id
+        else
+            self.paintedGroup(clay_id);
+        const group = self.groups.entries[group_id];
+        if (std.meta.eql(group.xform, (frame_tables.GroupEntry{}).xform)) return null;
+        const left = frame_tables.intersectBox(group.apply(frame_tables.nodeBox(n.bounds)), self.clips.entry(clip).rect);
+        const b = frame_tables.intersectBox(left, self.canvas().box());
+        return if (b[2] > b[0] and b[3] > b[1]) boundsOf(b) else null;
+    }
+
+    /// Clip opened by the element itself or its nearest ancestor that has one, or 0.
+    fn clipAround(self: *const Renderer, sem: *const semantics_mod.SemanticTree, clay_id: u32) u32 {
+        const parents = sem.clay_element_parents;
+        var at = std.mem.findScalar(u32, sem.clay_element_ids, clay_id) orelse return self.clips.openedBy(clay_id) orelse 0;
+        while (true) {
+            if (self.clips.openedBy(sem.clay_element_ids[at])) |clip| return clip;
+            if (at >= parents.len or parents[at] >= at) return 0; // parents come before their children
+            at = parents[at];
+        }
+    }
+
+    /// Group `clay_id` painted in, for content put there with `pushGroup()`, or 0.
+    fn paintedGroup(self: *const Renderer, clay_id: u32) u8 {
+        for (self.owners.entries.items) |o| if (o.clay_id == clay_id and o.group_id != 0) return o.group_id;
+        return 0;
     }
 
     pub const PaintSample = struct {
@@ -3074,6 +3156,10 @@ fn boxRect(bb: clay.Clay_BoundingBox) viewport_mod.LogicalRect {
     return .{ .x = bb.x, .y = bb.y, .w = bb.width, .h = bb.height };
 }
 
+fn boundsOf(b: frame_tables.Box) semantics_mod.Bounds {
+    return .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] };
+}
+
 fn clipToPixelRect(clip: ?[4]i32) ?viewport_mod.PixelRect {
     const r = clip orelse return null;
     return .{ .x = r[0], .y = r[1], .w = r[2], .h = r[3] };
@@ -3292,30 +3378,51 @@ test "Clay borders draw one ring when equal and non-overlapping strips per side 
     }
 }
 
-test "ScissorStack clips only the flagged axes and nests 64 deep" {
-    const bb = clay.Clay_BoundingBox{ .x = 100, .y = 50, .width = 200, .height = 100 };
-    var s = ScissorStack.init();
-    try std.testing.expectEqual([4]f32{ 0, 50, 800, 150 }, s.push(bb, .{ .vertical = true }, 800, 600));
-    // Nested: the free axis inherits the parent, the clipped one intersects it.
-    try std.testing.expectEqual([4]f32{ 100, 50, 300, 150 }, s.push(.{ .x = 100, .y = 0, .width = 200, .height = 10 }, .{ .horizontal = true }, 800, 600));
-    try std.testing.expectEqual([4]f32{ 250, 60, 300, 150 }, s.push(.{ .x = 250, .y = 60, .width = 900, .height = 900 }, .{}, 800, 600));
-    try std.testing.expectEqual(@as(?[4]f32, .{ 100, 50, 300, 150 }), s.pop());
-    _ = s.pop();
-    try std.testing.expectEqual(@as(?[4]f32, null), s.pop());
+test "Clay scissors clip only the flagged axes, restore their parent, and nest 64 deep" {
+    var r = cpuTestRenderer(std.testing.allocator);
+    defer deinitCpuTestRenderer(&r);
+    const Nest = struct {
+        r: *Renderer,
+        scopes: ClipScopes = .{},
 
-    try std.testing.expectEqual([4]f32{ 100, 0, 300, 600 }, s.push(bb, .{ .horizontal = true }, 800, 600));
-    _ = s.pop();
+        fn open(self: *@This(), bb: clay.Clay_BoundingBox, clip: clay.Clay_ClipRenderData) frame_tables.Box {
+            var cmd = std.mem.zeroes(clay.Clay_RenderCommand);
+            cmd.boundingBox = bb;
+            cmd.renderData = .{ .clip = clip };
+            self.r.openClip(&self.scopes, &cmd, 0);
+            return self.r.visible_bounds.toBox();
+        }
+        fn close(self: *@This()) frame_tables.Box {
+            self.r.closeClip(&self.scopes);
+            return self.r.visible_bounds.toBox();
+        }
+    };
+    const bb = clay.Clay_BoundingBox{ .x = 100, .y = 50, .width = 200, .height = 100 };
+    const canvas = frame_tables.Box{ 0, 0, 800, 600 };
+    var s = Nest{ .r = &r };
+    try std.testing.expectEqual(frame_tables.Box{ 0, 50, 800, 150 }, s.open(bb, .{ .vertical = true }));
+    // Nested: the free axis inherits the parent, the clipped one intersects it.
+    try std.testing.expectEqual(frame_tables.Box{ 100, 50, 300, 150 }, s.open(.{ .x = 100, .y = 0, .width = 200, .height = 10 }, .{ .horizontal = true }));
+    try std.testing.expectEqual(frame_tables.Box{ 250, 60, 300, 150 }, s.open(.{ .x = 250, .y = 60, .width = 900, .height = 900 }, .{}));
+    try std.testing.expectEqual(frame_tables.Box{ 100, 50, 300, 150 }, s.close());
+    _ = s.close();
+    try std.testing.expectEqual(canvas, s.close());
+    try std.testing.expectEqual(canvas, s.close()); // unbalanced
+
+    try std.testing.expectEqual(frame_tables.Box{ 100, 0, 300, 600 }, s.open(bb, .{ .horizontal = true }));
+    _ = s.close();
     for ([_]clay.Clay_ClipRenderData{ .{}, .{ .horizontal = true, .vertical = true } }) |both| {
-        try std.testing.expectEqual([4]f32{ 100, 50, 300, 150 }, s.push(bb, both, 800, 600));
-        _ = s.pop();
+        try std.testing.expectEqual(frame_tables.Box{ 100, 50, 300, 150 }, s.open(bb, both));
+        _ = s.close();
     }
 
     for (0..65) |depth| {
-        try std.testing.expectEqual(@as(usize, 0), s.excess);
-        _ = s.push(bb, .{}, 800, 600);
-        try std.testing.expectEqual(@min(depth + 1, 64), s.depth);
+        try std.testing.expect(!r.frameTruncated());
+        _ = s.open(bb, .{});
+        try std.testing.expectEqual(@min(depth + 1, 64), s.scopes.depth);
     }
-    try std.testing.expectEqual(@as(usize, 1), s.excess);
+    try std.testing.expectEqual(@as(usize, 1), s.scopes.excess);
+    try std.testing.expect(r.frameTruncated());
 }
 
 test "scissor overflow and every failed frame allocation fail closed instead of staying retained" {
@@ -3364,4 +3471,25 @@ test "scissor overflow and every failed frame allocation fail closed instead of 
         try std.testing.expectEqual(complete, r.has_retained_frame);
     }
     try std.testing.expect(fail_index >= 6);
+}
+
+test "an icon lost to a failed allocation truncates the frame" {
+    const name = "gear";
+    const shape = text_mod.BakedShape{ .name_hash = std.hash.Wyhash.hash(0, name), .name_offset = 0, .name_len = name.len, .u0 = 0, .v0 = 0, .u1 = 8, .v1 = 8, .w = 8, .h = 8, .viewbox_w = 8, .viewbox_h = 8, .sdf_spread_px = 2 };
+    var atlas: text_mod.TextAtlas = undefined;
+    atlas.shapes = &.{shape};
+    atlas.shape_names = name;
+    atlas.width = 64;
+    atlas.height = 64;
+    const box = viewport_mod.LogicalRect{ .x = 10, .y = 10, .w = 40, .h = 40 };
+    for ([_]usize{ 0, std.math.maxInt(usize) }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var r = cpuTestRenderer(failing.allocator());
+        defer deinitCpuTestRenderer(&r);
+        r.text_atlas = &atlas;
+        r.frame_open = true;
+        r.queueIcon(name, box, @splat(255));
+        try std.testing.expectEqual(@as(usize, if (fail_index == 0) 0 else 1), r.text_instances.items.len);
+        try std.testing.expectEqual(fail_index == 0, r.frameTruncated());
+    }
 }

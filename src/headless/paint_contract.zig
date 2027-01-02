@@ -5,8 +5,9 @@
 //! - `unexpected_clip`: a node the layout reports as unclipped whose paint an enclosing clip or the canvas
 //!   edge cuts, such as a label overflowing its button inside a panel.
 //! - `broken_border`: a declared border side with no visible paint on it.
-//! - `privacy_leak`: paint of a `.secret` / `.hidden` node outside the rect readback redacts, or a captured
-//!   framebuffer that still shows unredacted pixels inside it.
+//! - `privacy_leak`: a captured framebuffer that still shows unredacted pixels where the frame painted a
+//!   `.secret` / `.hidden` node (`Renderer.collectPrivateMaskRects()`), wherever groups moved it. Needs
+//!   `Options.framebuffer`.
 //! - `incomplete_frame`: the frame or the tree was truncated, so nothing else can be trusted.
 //!
 //! Everything but the optional framebuffer check runs on retained CPU data: no GL, no readback.
@@ -39,7 +40,7 @@ pub const Options = struct {
     min_body_contrast: ?f32 = null,
     /// Share of a primitive's box that may be cut before it counts as clipped.
     max_clipped: f32 = 0.1,
-    /// Also scan private rects of this capture for pixels that are not redaction.
+    /// Also scan this capture for pixels of private content that are not redaction.
     framebuffer: ?Framebuffer = null,
 };
 
@@ -52,7 +53,7 @@ pub const PaintContractViolation = struct {
     clay_id: u32 = 0,
     /// Offending paint as `x, y, w, h` in logical px.
     bounds: [4]f32 = @splat(0.0),
-    /// Contrast ratio, clipped share, painted share of the border, or px / pixels leaked.
+    /// Contrast ratio, clipped share, painted share of the border, or pixels leaked.
     measured: f32 = 0.0,
     /// Limit `measured` broke: a minimum for contrast and borders, a maximum otherwise.
     required: f32 = 0.0,
@@ -91,7 +92,7 @@ pub const PaintContractReport = struct {
 pub fn verify(allocator: std.mem.Allocator, renderer: *Renderer, sem: *const SemanticTree, opts: Options) !PaintContractReport {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var check = Check{ .arena = arena.allocator(), .gpa = allocator, .r = renderer, .sem = sem, .opts = opts };
+    var check = Check{ .arena = arena.allocator(), .gpa = allocator, .r = renderer, .sem = sem, .opts = opts, .map = try .init(arena.allocator(), sem) };
     errdefer check.violations.deinit(allocator);
     if (renderer.frameTruncated() or sem.truncated) {
         try check.violations.append(allocator, .{ .kind = .incomplete_frame });
@@ -140,8 +141,11 @@ fn rectOf(b: Box) [4]f32 {
 const Paint = struct {
     item: tables.PaintItem,
     node: ?usize,
-    /// What the clips and the canvas leave of `item.box`.
+    /// What the clip rect and the canvas leave of `item.box`.
     visible: Box,
+    /// Part of `visible` that the rounded corners of the clip leave, as a box and as a share of the paint.
+    shown: Box,
+    share: f32 = 1.0,
 };
 
 const Check = struct {
@@ -154,21 +158,56 @@ const Check = struct {
     violations: std.ArrayList(PaintContractViolation) = .empty,
     checked: u32 = 0,
     unknown_backgrounds: u32 = 0,
+    map: tables.PrivacyMap,
+    masks: []const renderer_mod.PrivateMaskRect = &.{},
 
     fn collect(self: *Check) !void {
         self.r.owners.bindSemantics(self.sem);
+        if (self.opts.framebuffer != null) self.masks = try self.r.collectPrivateMaskRects(self.arena, self.sem);
         const canvas = self.r.clips.canvas.box();
         var it = try self.r.paintIterator();
         while (it.next()) |item| {
             const owner = self.r.owners.get(item.owner_id);
             const exact = if (owner) |o| o.semantic_index else tables.NO_SEMANTIC;
-            const clip = self.r.clips.entry(self.r.clips.declared(item.clip_id)).rect;
-            try self.paints.append(self.arena, .{
+            const clip_id = self.r.clips.declared(item.clip_id);
+            const visible = tables.intersectBox(tables.intersectBox(item.box, self.r.clips.entry(clip_id).rect), canvas);
+            var paint = Paint{
                 .item = item,
                 .node = if (exact != tables.NO_SEMANTIC) exact else tables.nodeByGeometry(self.sem, item.layout_box, item.lane == .text),
-                .visible = tables.intersectBox(tables.intersectBox(item.box, clip), canvas),
-            });
+                .visible = visible,
+                .shown = visible,
+            };
+            if (self.r.roundedClip(item.lane, clip_id)) |shape| self.cutCorners(&paint, shape);
+            try self.paints.append(self.arena, paint);
         }
+    }
+
+    /// Estimates on a grid what the rounded clip `shape` leaves of `p.visible`.
+    fn cutCorners(self: *const Check, p: *Paint, shape: tables.ClipEntry) void {
+        const v = p.visible;
+        if (tables.boxArea(v) <= 0.0) return;
+        const x1 = v[2] - 0.01; // boxes are half open
+        const y1 = v[3] - 0.01;
+        if (shape.contains(v[0], v[1]) and shape.contains(x1, v[1]) and shape.contains(v[0], y1) and shape.contains(x1, y1)) return;
+        const cells = 24;
+        const step = [2]f32{ (v[2] - v[0]) / cells, (v[3] - v[1]) / cells };
+        var painted: f32 = 0;
+        var kept: f32 = 0;
+        var shown = Box{ v[2], v[3], v[0], v[1] };
+        for (0..cells * cells) |cell| {
+            const x = v[0] + step[0] * @as(f32, @floatFromInt(cell % cells));
+            const y = v[1] + step[1] * @as(f32, @floatFromInt(cell / cells));
+            const centre = [2]f32{ x + step[0] * 0.5, y + step[1] * 0.5 };
+            // A shape with round corners of its own loses nothing there. Glyph boxes are too sparse to ask.
+            if (p.item.lane != .text and self.r.paintSampleAt(p.item, centre[0], centre[1]) == null) continue;
+            painted += 1;
+            if (!shape.contains(centre[0], centre[1])) continue;
+            kept += 1;
+            shown = .{ @min(shown[0], x), @min(shown[1], y), @max(shown[2], x + step[0]), @max(shown[3], y + step[1]) };
+        }
+        if (painted == 0) return;
+        p.share = kept / painted;
+        p.shown = shown;
     }
 
     fn report(self: *Check, v: PaintContractViolation) !void {
@@ -192,7 +231,7 @@ const Check = struct {
         const required = if (n.role == .text) self.opts.min_body_contrast orelse self.opts.min_contrast else self.opts.min_contrast;
         var worst: ?PaintContractViolation = null;
         for (self.paints.items, 0..) |p, i| {
-            if (p.node != index or p.item.lane != .text or tables.boxArea(p.visible) <= 0.0) continue;
+            if (p.node != index or p.item.lane != .text or tables.boxArea(p.shown) <= 0.0) continue;
             const ratio = self.textContrast(p, i) orelse {
                 self.unknown_backgrounds += 1;
                 continue;
@@ -211,8 +250,11 @@ const Check = struct {
         color[3] = @intFromFloat(@round(@as(f32, @floatFromInt(color[3])) * opacity));
         var lowest: ?f32 = null;
         for ([_]f32{ 0.2, 0.5, 0.8 }) |t| {
-            const x = p.visible[0] + (p.visible[2] - p.visible[0]) * t;
-            const y = (p.visible[1] + p.visible[3]) * 0.5;
+            const x = p.shown[0] + (p.shown[2] - p.shown[0]) * t;
+            const y = for ([_]f32{ 0.5, 0.2, 0.8 }) |v| {
+                const at = p.shown[1] + (p.shown[3] - p.shown[1]) * v;
+                if (self.r.clipKeeps(p.item, x, at)) break at;
+            } else continue;
             const under = self.backgroundAt(x, y, order) orelse continue;
             const ratio = contrastRatio(blendOver(under, color), under);
             lowest = if (lowest) |l| @min(l, ratio) else ratio;
@@ -249,7 +291,7 @@ const Check = struct {
             }
             const area = tables.boxArea(p.item.box);
             if (area <= 0.0 or self.clippedByOwnBox(p.item.clip_id, nb)) continue;
-            const lost = 1.0 - tables.boxArea(p.visible) / area;
+            const lost = 1.0 - tables.boxArea(p.visible) * p.share / area;
             if (lost <= self.opts.max_clipped or lost <= worst.measured) continue;
             worst.measured = lost;
             worst.semantic_id = n.id;
@@ -295,7 +337,7 @@ const Check = struct {
         }
         const painted = self.borderCoverage(decl);
         if (painted >= 1.0) return;
-        const private = tables.privacyForPaint(self.sem, decl.clay_id, decl.box, false) == .hidden;
+        const private = self.map.privacy(.{ .clay_id = decl.clay_id, .layout_box = decl.box }) == .hidden;
         try self.report(.{
             .kind = .broken_border,
             .semantic_id = if (own and !private) owner.?.id else null,
@@ -306,12 +348,14 @@ const Check = struct {
         });
     }
 
-    /// Share of sample points on the declared sides that show border paint.
+    /// Share of sample points on the declared sides that show border paint. Points that the rounded corner
+    /// of a clip removes are meant to be cut and do not count.
     fn borderCoverage(self: *Check, decl: renderer_mod.BorderDecl) f32 {
         const b = decl.box;
         const group = self.r.groups.entries[decl.group_id];
         const size = [2]f32{ b[2] - b[0], b[3] - b[1] };
         const radii = tables.unpackRadii(decl.radii_q);
+        const shape = self.r.roundedClip(.sdf_rect, decl.clip_id) orelse tables.ClipEntry{};
         const radius = @min(@max(radii[0], radii[1], radii[2], radii[3]), @min(size[0], size[1]) * 0.5);
         var hit: f32 = 0;
         var total: f32 = 0;
@@ -325,8 +369,9 @@ const Check = struct {
                 const inset = @min(w, size[1 - along]) * 0.5;
                 var p = [2]f32{ if (side == 2) b[2] - inset else b[0] + inset, if (side == 3) b[3] - inset else b[1] + inset };
                 p[along] = (b[along] + b[along + 2]) * 0.5 + t * @max(straight - 2.0 * inset, 0.0);
-                total += 1;
                 const pose = group.apply(.{ p[0], p[1], p[0], p[1] });
+                if (shape.rounded() and tables.boxContains(shape.rect, pose[0], pose[1]) and !shape.contains(pose[0], pose[1])) continue;
+                total += 1;
                 if (self.borderPaintedAt(decl, pose[0], pose[1])) hit += 1;
             }
         }
@@ -345,63 +390,57 @@ const Check = struct {
 
     // --- privacy ------------------------------------------------------------
 
+    /// The masks cover everything the retained frame painted for the node, so only a capture can leak it.
     fn privacy(self: *Check, n: *const semantics_mod.ResolvedNode, index: usize) !void {
-        const mask = tables.nodeBox(n.visible_bounds);
-        var escaped: f32 = 0;
-        for (self.paints.items) |p| {
-            const item = p.item;
-            if (tables.boxArea(p.visible) <= 0.0 or self.r.groups.entries[item.group_id].alpha() <= 0.0) continue;
-            if (!tables.paintBelongsTo(self.sem, index, item.clay_id, item.layout_box, item.lane == .text)) continue;
-            if (tables.boxArea(mask) <= 0.0) {
-                escaped = @max(escaped, p.visible[2] - p.visible[0], p.visible[3] - p.visible[1]);
-                continue;
-            }
-            const over = @max(mask[0] - p.visible[0], mask[1] - p.visible[1], p.visible[2] - mask[2], p.visible[3] - mask[3]);
-            escaped = @max(escaped, over);
-        }
-        const slack = 2.0; // glyph side bearings and the anti-aliasing fringe
-        if (escaped > slack) try self.report(privateViolation(n, self.sem, escaped, slack));
-        const leaked = if (self.opts.framebuffer) |fb| try self.unredactedPixels(n, fb) else 0;
-        if (leaked > 0) try self.report(privateViolation(n, self.sem, @floatFromInt(leaked), 0));
+        const fb = self.opts.framebuffer orelse return;
+        const leaked = try self.unredactedPixels(index, fb);
+        if (leaked > 0) try self.report(privateViolation(n, self.sem, @floatFromInt(leaked)));
     }
 
-    fn privateViolation(n: *const semantics_mod.ResolvedNode, sem: *const SemanticTree, measured: f32, required: f32) PaintContractViolation {
-        if (n.privacy == .hidden) return .{ .kind = .privacy_leak, .measured = measured, .required = required };
+    fn privateViolation(n: *const semantics_mod.ResolvedNode, sem: *const SemanticTree, measured: f32) PaintContractViolation {
+        if (n.privacy == .hidden) return .{ .kind = .privacy_leak, .measured = measured };
         return .{
             .kind = .privacy_leak,
             .semantic_id = n.id,
             .clay_id = sem.clayIdForNode(n),
             .bounds = rectOf(tables.nodeBox(n.bounds)),
             .measured = measured,
-            .required = required,
         };
     }
 
     /// Solid fill `FrameRecorder` uses for `.secret` nodes instead of the snapshot hatch.
     const RECORDER_FILL = [4]u8{ 24, 24, 28, 255 };
 
-    fn unredactedPixels(self: *Check, n: *const semantics_mod.ResolvedNode, fb: Framebuffer) !usize {
+    /// Pixels of node `index` that no mask over them explains.
+    fn unredactedPixels(self: *Check, index: usize, fb: Framebuffer) !usize {
         if (fb.width <= 0 or fb.height <= 0) return error.InvalidFramebuffer;
         const w: usize = @intCast(fb.width);
         const h: usize = @intCast(fb.height);
         if (fb.rgba.len < w * h * 4) return error.InvalidFramebuffer;
-        if (!n.visible) return 0;
         const canvas = tables.Canvas{ .fb_w = fb.width, .fb_h = fb.height, .logical_w = self.r.logical_w, .logical_h = self.r.logical_h };
-        const px = canvas.toPixels(tables.nodeBox(n.visible_bounds));
-        const clear = fb.clear_color orelse self.r.last_clear_color;
-        const scale = @as(f32, @floatFromInt(fb.width)) / self.r.logical_w;
-        var leaked: usize = 0;
-        for (0..@intCast(px[3])) |row| {
-            const y = fb.height - px[1] - px[3] + @as(i32, @intCast(row));
-            for (0..@intCast(px[2])) |col| {
-                const x = px[0] + @as(i32, @intCast(col));
-                const want = session_mod.maskedPixelAt(x, y, fb.width, fb.height, scale, self.sem, clear) orelse continue;
-                const at = (@as(usize, @intCast(y)) * w + @as(usize, @intCast(x))) * 4;
-                const got = fb.rgba[at..][0..4].*;
-                if (!nearColor(got, want) and !(n.privacy == .secret and nearColor(got, RECORDER_FILL))) leaked += 1;
+        var leaked = try std.DynamicBitSetUnmanaged.initEmpty(self.arena, w * h);
+        for (self.masks) |mask| {
+            if (mask.node != index) continue;
+            const px = canvas.toPixels(tables.nodeBox(mask.bounds));
+            for (0..@intCast(px[2] * px[3])) |i| {
+                const x: usize = @intCast(px[0] + @rem(@as(i32, @intCast(i)), px[2]));
+                const y: usize = @intCast(fb.height - px[1] - px[3] + @divTrunc(@as(i32, @intCast(i)), px[2]));
+                if (!self.redacted(fb, x, y)) leaked.set(y * w + x);
             }
         }
-        return leaked;
+        return leaked.count();
+    }
+
+    /// Whether the pixel shows the fill of any mask that covers it.
+    fn redacted(self: *const Check, fb: Framebuffer, x: usize, y: usize) bool {
+        const got = fb.rgba[(y * @as(usize, @intCast(fb.width)) + x) * 4 ..][0..4].*;
+        const clear = fb.clear_color orelse self.r.last_clear_color;
+        const scale = @as(f32, @floatFromInt(fb.width)) / self.r.logical_w;
+        for (self.masks) |mask| {
+            const want = session_mod.maskedBoundsPixelAt(@intCast(x), @intCast(y), fb.width, fb.height, scale, mask.bounds, mask.privacy, clear) orelse continue;
+            if (nearColor(got, want) or (mask.privacy == .secret and nearColor(got, RECORDER_FILL))) return true;
+        }
+        return false;
     }
 
     /// One step per channel absorbs the rounding of a GPU clear.

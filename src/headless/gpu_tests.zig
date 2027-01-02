@@ -2406,7 +2406,7 @@ test "patchGroupTransform moves a clipped card like a relayout would, uploading 
     try std.testing.expect(r.patchGroupOpacity(9, 0.5));
     rig.draw(&k, 1.0);
     try expectNearU8((160 + 20) / 2, rig.px(22, 66)[2], 2);
-    try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, rig.px(154, 94));
+    for ([4]u8{ 0, 255, 0, 255 }, rig.px(154, 94)) |want, got| try expectNearU8(want, got, 1); // dithered
     try std.testing.expect(r.patchGroupOpacity(9, 0));
     r.replayPatched(clear);
     try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(22, 66));
@@ -2600,6 +2600,13 @@ const ContractRig = struct {
         self.rig.r.render(cmds, .{ .logical_w = 320, .logical_h = 200, .fb_w = 320, .fb_h = 200, .semantics = &self.sem });
     }
 
+    /// Blanks every rect of `collectPrivateMaskRects()` in a capture, as a host must.
+    fn mask(self: *ContractRig, rgba: []u8) !void {
+        const rects = try self.rig.r.collectPrivateMaskRects(std.testing.allocator, &self.sem);
+        defer std.testing.allocator.free(rects);
+        for (rects) |m| kiln.headless.session.maskBoundsPixels(rgba, 320, 200, 1.0, m.bounds, m.privacy, self.rig.r.last_clear_color);
+    }
+
     fn expect(self: *ContractRig, opts: paint_contract.Options, want: []const struct { paint_contract.ViolationKind, ?[]const u8 }) !void {
         var report = try self.rig.r.verifyPaintContracts(std.testing.allocator, &self.sem, opts);
         defer report.deinit(std.testing.allocator);
@@ -2706,25 +2713,330 @@ test "paint contract catches private content that leaves its mask or survives re
         }
     };
 
-    // Motion can carry a secret out from under the mask, which still sits at the layout box.
+    // Motion carries a secret out of its layout box, and a long one overflows it. Masking the layout box
+    // alone leaks both; the collected rects do not.
     try std.testing.expect(!r.patchGroupTransform(4, 1, 0, 1, std.math.inf(f32), 0, 0));
-    _ = r.patchGroupTransform(4, 0, 90, 1, 1, 0, 0);
-    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
-    c.begin();
-    _ = c.box("hunter2", .{ .clip = true, .ann = .{ .id = "password", .role = .input, .privacy = .secret } });
-    c.end();
-    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
-
-    // A secret too long for its field is painted beyond the masked rect.
-    _ = r.patchGroupTransform(4, 0, 0, 1, 1, 0, 0);
-    c.begin();
-    _ = c.box("a secret that does not fit its field", .{ .w = 60, .ann = .{ .id = "password", .role = .input, .privacy = .secret } });
-    c.end();
-    try c.expect(.{}, &.{.{ .privacy_leak, "password" }});
+    for ([_]struct { f32, f32, []const u8 }{ .{ 90, 120, "hunter2" }, .{ 0, 60, "a secret that does not fit its field" } }) |case| {
+        _ = r.patchGroupTransform(4, 0, case[0], 1, 1, 0, 0);
+        c.begin();
+        _ = c.box(case[2], .{ .w = case[1], .clip = case[0] != 0, .ann = .{ .id = "password", .role = .input, .privacy = .secret } });
+        c.end();
+        try c.expect(.{}, &.{});
+        const shot = try readRig(&c.rig);
+        defer std.testing.allocator.free(shot);
+        const moved = paint_contract.Framebuffer{ .rgba = shot, .width = 320, .height = 200 };
+        kiln.headless.session.maskPrivatePixels(shot, 320, 200, 1.0, &c.sem, clear);
+        try c.expect(.{ .framebuffer = moved }, &.{.{ .privacy_leak, "password" }});
+        try c.mask(shot);
+        try c.expect(.{ .framebuffer = moved }, &.{});
+    }
 
     c.sem.truncated = true;
     try c.expect(.{}, &.{.{ .incomplete_frame, null }});
     var res = try r.explain(std.testing.allocator, 20, 20, &c.sem);
     defer res.deinit(std.testing.allocator);
     try std.testing.expect(res.redacted and res.hits.len == 0);
+}
+
+test "a rect clip inside a rounded ancestor keeps the ancestor's corner, still and in motion" {
+    var rig = try PixelRig.init(100, 100, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    try r.setElementClipRadii(5, @splat(30));
+    var k = [_]clay_c.Clay_RenderCommand{
+        withId(testClipStart(10, 10, 80, 80, .{}), 5),
+        withId(testClipStart(12, 12, 76, 76, .{}), 6),
+        testRectCmd(0, 0, 100, 100, .{ 255, 255, 255, 255 }),
+        CLIP_END,
+        CLIP_END,
+    };
+    // Layout, then the inner clip sliding around inside the corner arcs of the ancestor that stays.
+    for ([_]?[2]f32{ null, .{ 0, 0 }, .{ -6, 9 }, .{ 30, 30 } }) |motion| {
+        if (motion) |t| {
+            try r.setElementGroup(6, 2);
+            rig.draw(&k, 1.0);
+            _ = r.patchGroupTransform(2, t[0], t[1], 1, 1, 0, 0);
+            r.replayPatched(.{ 20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 1 });
+        } else rig.draw(&k, 1.0);
+        const t = motion orelse .{ 0, 0 };
+        for (0..100) |iy| for (0..100) |ix| {
+            const x = @as(f32, @floatFromInt(ix)) + 0.5;
+            const y = @as(f32, @floatFromInt(iy)) + 0.5;
+            const d = tables.sdRoundedBox(.{ x - 50, y - 50 }, .{ 40, 40 }, @splat(30));
+            const cut = !tables.boxContains(.{ 12 + t[0], 12 + t[1], 88 + t[0], 88 + t[1] }, x, y);
+            if (@abs(d) < 1.0 and !cut) continue; // anti-aliased
+            const want: u8 = if (cut or d > 0.0) 20 else 255;
+            try expectNearU8(want, rig.px(@intCast(ix), @intCast(iy))[0], if (want == 20) 0 else 1);
+            var res = try r.explain(std.testing.allocator, x, y, null);
+            defer res.deinit(std.testing.allocator);
+            for (res.hits) |h| try std.testing.expectEqual(want == 20, h.clipped_out);
+        };
+        try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(14, 14));
+    }
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+/// One row of secret or public text in a card that may move, in a panel that does not.
+const SecretScene = struct {
+    /// Group of the card, and where it goes.
+    group: u8 = 7,
+    shift: [2]f32 = .{ 0, 0 },
+    /// Empty rows above the secret push it out of the panel's clip.
+    above: f32 = 0,
+
+    fn draw(self: SecretScene, c: *ContractRig, text: []const u8) !void {
+        const cl = kiln.layout.clay;
+        const r = c.rig.r;
+        const card = cl.id("card");
+        try r.setElementGroup(card.id, self.group);
+        c.begin();
+        cl.openElement(.{ .id = cl.id("stage"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(300), .height = cl.sizingFixed(90) }, .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM }, .clip = .{ .horizontal = true, .vertical = true } });
+        cl.openElement(.{ .id = cl.id("spacer"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(10), .height = cl.sizingFixed(self.above) } } });
+        cl.closeElement();
+        cl.openElement(.{ .id = card, .layout = .{ .sizing = .{ .width = cl.sizingFixed(140), .height = cl.sizingFixed(40) }, .padding = cl.paddingAll(6) }, .backgroundColor = cl.rgba(60, 70, 90, 255), .clip = .{ .horizontal = true, .vertical = true } });
+        // The secret itself is not tagged: it moves because the card does.
+        _ = c.box(text, .{ .ann = .{ .id = "pin", .role = .input, .privacy = .secret } });
+        // Paints nothing, but where it went must be masked all the same. The card cuts it at 140.
+        const quiet = cl.id("quiet");
+        cl.openElement(.{ .id = quiet, .layout = .{ .sizing = .{ .width = cl.sizingFixed(30), .height = cl.sizingFixed(10) } } });
+        cl.closeElement();
+        c.sem.annotate(quiet, .{ .id = "quiet", .privacy = .hidden });
+        cl.closeElement();
+        cl.closeElement();
+        c.end();
+        _ = r.patchGroupTransform(self.group, self.shift[0], self.shift[1], 1, 1, 0, 0);
+        r.replayPatched(r.last_clear_color);
+    }
+};
+
+test "collectPrivateMaskRects covers secrets a group moved or brought out of a clip" {
+    const a = std.testing.allocator;
+    var c = try ContractRig.init();
+    defer c.deinit();
+    for ([_]SecretScene{
+        .{},
+        .{ .shift = .{ 120, 30 } },
+        .{ .shift = .{ 60, -70 }, .above = 100 }, // starts below the panel's clip, so it has no visible rect
+    }, 0..) |scene, i| {
+        // Two secrets must be indistinguishable once masked, and not before.
+        var shots: [2][]u8 = undefined;
+        for ([_][]const u8{ "hunter2", "swordfi" }, 0..) |text, n| {
+            try scene.draw(&c, text);
+            shots[n] = try readRig(&c.rig);
+        }
+        defer for (shots) |s| a.free(s);
+        try std.testing.expect(!std.mem.eql(u8, shots[0], shots[1]));
+        const fb = paint_contract.Framebuffer{ .rgba = shots[1], .width = 320, .height = 200 };
+        try std.testing.expectEqual(i != 2, c.sem.find("pin").?.visible);
+        try c.expect(.{ .framebuffer = fb }, &.{ .{ .privacy_leak, "pin" }, .{ .privacy_leak, null } });
+        for (shots) |s| try c.mask(s);
+        try std.testing.expectEqualSlices(u8, shots[0], shots[1]);
+        try c.expect(.{ .framebuffer = fb }, &.{});
+        const rects = try c.rig.r.collectPrivateMaskRects(a, &c.sem);
+        defer a.free(rects);
+        const quiet = c.sem.find("quiet").?.bounds;
+        const want = kiln.layout.semantics.Bounds{ .x = quiet.x + scene.shift[0], .y = quiet.y + scene.shift[1], .w = 14, .h = quiet.h };
+        for (rects) |m| {
+            if (m.privacy == .hidden and std.meta.eql(m.bounds, want)) break;
+        } else return error.MovedBoxNotMasked;
+        // The card around it is still there to see.
+        const card = c.layout.getElementData(kiln.layout.clay.id("card")).boundingBox;
+        const x: usize = @intFromFloat(card.x + scene.shift[0] + 2);
+        const y: usize = @intFromFloat(card.y + scene.shift[1] + 20);
+        try expectPx(.{ 60, 70, 90 }, shots[0][(y * 320 + x) * 4 ..][0..4].*);
+    }
+    // What is on screen stays private after the app gives up replaying it.
+    const before = try c.rig.r.collectPrivateMaskRects(a, &c.sem);
+    defer a.free(before);
+    c.rig.r.invalidateRetained();
+    const after = try c.rig.r.collectPrivateMaskRects(a, &c.sem);
+    defer a.free(after);
+    try std.testing.expect(after.len > 2);
+    try std.testing.expectEqualSlices(kiln.gfx.renderer.PrivateMaskRect, before, after);
+    c.sem.truncated = true;
+    try std.testing.expectError(error.SemanticTreeTruncated, c.rig.r.collectPrivateMaskRects(a, &c.sem));
+}
+
+test "explain withholds scrolled secret text and children that overflow a hidden ancestor" {
+    const cl = kiln.layout.clay;
+    var c = try ContractRig.init();
+    defer c.deinit();
+    c.begin();
+    cl.openElement(.{ .id = cl.id("spacer"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(10), .height = cl.sizingFixed(50) } } });
+    cl.closeElement();
+    // Scrolled both ways: some lines only cross the field, the first ones lie over the spacer. Lines cut
+    // entirely are kept in the frame because the field may move.
+    const field = cl.id("notes");
+    try c.rig.r.setElementGroup(field.id, 3);
+    cl.openElement(.{ .id = field, .layout = .{ .sizing = .{ .width = cl.sizingFixed(60), .height = cl.sizingFixed(30) } }, .backgroundColor = cl.rgba(40, 50, 70, 255), .clip = .{ .horizontal = true, .vertical = true, .childOffset = .{ .x = -30, .y = -50 } } });
+    cl.text("first secret line of many\nsecond secret line, longer\nthird\nfourth", .{ .fontId = 0, .fontSize = 14, .textColor = cl.rgba(255, 255, 255, 255), .wrapMode = cl.c.CLAY_TEXT_WRAP_NEWLINES });
+    cl.closeElement();
+    c.sem.annotate(field, .{ .id = "notes", .role = .input, .privacy = .secret });
+    const vault = cl.id("vault");
+    cl.openElement(.{ .id = vault, .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } } });
+    const spill = c.box("spilled", .{ .w = 200, .ann = .{ .id = "spill" } });
+    cl.closeElement();
+    c.sem.annotate(vault, .{ .id = "vault", .privacy = .hidden });
+    c.end();
+
+    const vb = c.layout.getElementData(vault).boundingBox;
+    var withheld: usize = 0;
+    for (0..50) |iy| for (0..80) |ix| {
+        const x = @as(f32, @floatFromInt(ix * 4)) + 0.5;
+        const y = @as(f32, @floatFromInt(iy * 4)) + 0.5;
+        var all = try c.rig.r.explain(std.testing.allocator, x, y, null);
+        defer all.deinit(std.testing.allocator);
+        var res = try c.rig.r.explain(std.testing.allocator, x, y, &c.sem);
+        defer res.deinit(std.testing.allocator);
+        withheld += all.hits.len - res.hits.len;
+        for (res.hits) |h| {
+            try std.testing.expect(h.lane != .text and h.clay_id != spill.id);
+            if (h.semantic_id) |id| try std.testing.expectEqualStrings("notes", id);
+        }
+        if (x > vb.x + vb.width and x < vb.x + 200 and y > vb.y and y < vb.y + 28) try std.testing.expect(res.redacted);
+    };
+    try std.testing.expect(withheld > 300);
+}
+
+/// Logs the clip of every `draw` and fills it.
+const ClipPass = struct {
+    pass: kiln.gfx.pass.CustomPass = undefined,
+    counts: [4]u32 = undefined,
+    clips: [4]?kiln.gfx.viewport.PixelRect = undefined,
+    draws: usize = 0,
+
+    fn emit(raw: *anyopaque, r: *Renderer, box: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+        const self: *ClipPass = @ptrCast(@alignCast(raw));
+        r.queuePassInstance(&self.pass, box, &@as([4]u8, @splat(0)));
+    }
+    fn draw(raw: *anyopaque, run: PassRun, frame: *const PassFrame) void {
+        const self: *ClipPass = @ptrCast(@alignCast(raw));
+        self.counts[self.draws] = run.instance_count;
+        self.clips[self.draws] = frame.clip;
+        self.draws += 1;
+        gl.glClearColor(0, 1, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    }
+};
+
+test "pass runs and viewports follow the clip they were queued under when it moves" {
+    var rig = try PixelRig.init(100, 40, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    var cp = ClipPass{};
+    cp.pass = .{ .ctx = &cp, .instance_stride = 4, .emit = ClipPass.emit, .draw = ClipPass.draw };
+    var pe = custom_mod.CustomElement.customPass(&cp.pass, null);
+    var vp = ClockViewport{};
+    vp.init();
+    defer vp.deinit();
+    var ve = vp.element(3, .{ .keyed = 1 });
+    // Two clips with the same pixels at rest, one of them movable.
+    try r.setElementGroup(50, 1);
+    try r.setElementGroup(60, 1);
+    var k = [_]clay_c.Clay_RenderCommand{
+        withId(testClipStart(10, 0, 20, 10, .{}), 49),
+        testCustomCmd(0, 0, 100, 10, &pe),
+        CLIP_END,
+        withId(testClipStart(10, 0, 20, 10, .{}), 50),
+        testCustomCmd(0, 0, 100, 10, &pe),
+        CLIP_END,
+        withId(testClipStart(10, 20, 20, 20, .{}), 60),
+        withId(testCustomCmd(0, 20, 100, 20, &ve), 61),
+        CLIP_END,
+    };
+    const PixelRect = kiln.gfx.viewport.PixelRect;
+    const clear = [4]f32{ 0, 0, 1, 1 };
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(usize, 2), cp.draws);
+    try std.testing.expectEqual(PixelRect{ .x = 10, .y = 0, .w = 20, .h = 20 }, vp.last.?.clip.?);
+
+    cp.draws = 0;
+    _ = r.patchGroupTransform(1, 40, 0, 1, 1, 0, 0);
+    r.replayPatchedEx(.{ .clear_color = clear, .time_secs = 1 });
+    try std.testing.expectEqual([2]u32{ 1, 1 }, cp.counts[0..2].*);
+    try std.testing.expectEqual(PixelRect{ .x = 10, .y = 30, .w = 20, .h = 10 }, cp.clips[0].?);
+    try std.testing.expectEqual(PixelRect{ .x = 50, .y = 30, .w = 20, .h = 10 }, cp.clips[1].?);
+    for ([_]i32{ 12, 52 }) |x| try std.testing.expectEqual([4]u8{ 0, 255, 0, 255 }, rig.px(x, 5));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, rig.px(40, 5));
+    // The moved clip invalidates the keyed result, and a full render prepares under the moved clip at once.
+    const moved = PixelRect{ .x = 50, .y = 0, .w = 20, .h = 20 };
+    try std.testing.expectEqual(@as(usize, 2), vp.prepares);
+    try std.testing.expectEqual(moved, vp.last.?.clip.?);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, rig.px(52, 30));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, rig.px(12, 30));
+    cp.draws = 0;
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(usize, 2), vp.prepares);
+    r.invalidateViewport(3);
+    cp.draws = 0;
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(moved, vp.last.?.clip.?);
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "paint contract measures what a rounded clip leaves of text and fills" {
+    const cl = kiln.layout.clay;
+    var c = try ContractRig.init();
+    defer c.deinit();
+    const card = cl.id("card");
+    try c.rig.r.setElementClipRadii(card.id, @splat(40));
+    for ([_]bool{ false, true }) |in_corner| {
+        c.begin();
+        cl.openElement(.{ .id = card, .layout = .{ .sizing = .{ .width = cl.sizingFixed(120), .height = cl.sizingFixed(120) }, .childAlignment = .{ .y = if (in_corner) cl.c.CLAY_ALIGN_Y_TOP else cl.c.CLAY_ALIGN_Y_CENTER } }, .backgroundColor = cl.rgba(40, 50, 70, 255), .cornerRadius = cl.cornerRadius(40), .clip = .{ .horizontal = true, .vertical = true } });
+        _ = c.box("ok", .{ .w = 30, .ann = .{ .id = "chip", .role = .button } });
+        cl.closeElement();
+        c.sem.annotate(card, .{ .id = "card", .role = .panel });
+        c.end();
+        if (in_corner) try c.expect(.{}, &.{.{ .unexpected_clip, "chip" }}) else try c.expect(.{}, &.{});
+    }
+}
+
+test "queueShapedText keeps ink that offsets carry far left of the run's origin" {
+    const Shaped = struct {
+        fn emit(_: *anyopaque, r: *Renderer, _: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+            r.queueShapedText(&.{.{ .codepoint = 'M', .x_offset = -200, .x_advance = -10 }}, 210, 10, 20, .{ .font_id = 0, .font_size = 14, .color = @splat(255) });
+            r.queueShapedText(&.{.{ .codepoint = 'M', .x_advance = 10 }}, 210, 10, 20, .{ .font_id = 0, .font_size = 14, .color = @splat(255) });
+        }
+    };
+    var rig = try PixelRig.init(100, 40, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    var unused: u8 = 0;
+    const pass = kiln.gfx.pass.CustomPass{ .ctx = &unused, .emit = Shaped.emit };
+    var e = custom_mod.CustomElement.customPass(&pass, null);
+    var k = [_]clay_c.Clay_RenderCommand{testCustomCmd(0, 0, 100, 40, &e)};
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(usize, 1), rig.r.text_instances.items.len); // the offscreen one is culled
+    var brightest: u8 = 0;
+    for (10..26) |x| for (10..30) |y| {
+        brightest = @max(brightest, rig.px(@intCast(x), @intCast(y))[0]);
+    };
+    try std.testing.expect(brightest > 200);
+}
+
+test "a secret projected into a viewport is masked by itself, not with the whole viewport" {
+    const cl = kiln.layout.clay;
+    const Scene = struct {
+        fn prepare(_: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            return .skip;
+        }
+        fn describe(_: *anyopaque, vp: kiln.gfx.viewport.ViewportContext, out: *kiln.layout.semantics.SemanticWriter) void {
+            out.emit(.{ .id = "stage.token", .role = .viewport_object, .privacy = .secret }, .{ .x = vp.logical.x + 20, .y = vp.logical.y + 20, .w = 10, .h = 10 });
+        }
+    };
+    var c = try ContractRig.init();
+    defer c.deinit();
+    var unused: u8 = 0;
+    var e = custom_mod.CustomElement.gpuViewport(.{ .id = 1, .hooks = .{ .ctx = &unused, .prepare = Scene.prepare, .describe = Scene.describe } });
+    c.begin();
+    cl.openElement(.{ .id = cl.id("stage"), .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(60) } }, .custom = .{ .customData = &e } });
+    cl.closeElement();
+    c.end();
+    const rects = try c.rig.r.collectPrivateMaskRects(std.testing.allocator, &c.sem);
+    defer std.testing.allocator.free(rects);
+    try std.testing.expect(rects.len > 0);
+    for (rects) |m| try std.testing.expectEqual(kiln.layout.semantics.Bounds{ .x = 30, .y = 30, .w = 10, .h = 10 }, m.bounds);
+    var res = try c.rig.r.explain(std.testing.allocator, 90, 50, &c.sem);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tables.Lane.gpu_viewport, res.top().?.lane);
+    try std.testing.expect(!res.redacted);
 }
