@@ -42,7 +42,7 @@ See [ARCHITECTURE.md — Performance Guidelines & Trade-offs](ARCHITECTURE.md#7-
 | `kiln.layout` | Patched Clay v0.14 wrapper (`-DCLAY_DISABLE_SIMD`, 64 scroll containers, balanced scissors, ABI-safe flat text-measure trampoline), per-frame scratch arena, tagged-union `CustomElement` payloads, and a post-layout `SemanticTree` with parent hierarchy (`parent_id`), range (`value_min`/`value_max`/`value_now`), and toggle/selection (`checked`/`selected`) state. |
 | `kiln.gfx` | Unified instanced GLES3 / OpenGL 4.1 renderer with a triple-buffered frame VBO ring, 4-lane overlap-aware batching (`rects → images → custom pass → text`), Addressable Frame `std140` UBOs (zero-draw-call GPU clipping, transform/opacity groups for layout-free spring motion, `explain(x, y)` pixel-to-paint-stack inspector, and automated Paint-Contract Gate), 8-texture-unit image batching, `glProgramBinary` disk cache (`KSH1`), and LRU `TextureCache`. |
 | `kiln.gfx.viewport` | Two-phase custom multi-pass GPU viewports: run offscreen `GL_RGBA16F` / HDR / 3D passes in `prepare()`, then composite in Clay paint order via rounded-corner texture handoff or `direct_draw` with hard GL state isolation and normalized UV input carrying `InputSource` provenance. |
-| `kiln.gfx.pass` | Batchable consumer `CustomPass` (`emit` + `draw`, `initVao` / `bindRun`) with paint-ordered `queueSdfRect`, `queueImage`, `queueText`, `queueIcon`, `queueShapedText`, `queuePassInstance`, and 8-slot auto-bound `queuePassInstanceTextured` so custom instanced materials share Kiln's frame VBO without per-element draw calls. |
+| `kiln.gfx.pass` | Batchable consumer `CustomPass` (`emit` + `draw`, `initVao` / `bindRun`) with paint-ordered `queueSdfRect`, `queueImage`, `queueText`, `queueIcon`, `queueShapedText`, `queuePassInstance`, 8-slot auto-bound `queuePassInstanceTextured`, and opt-in `use_gpu_clip` Addressable Frame clipping/group transforms (`PassFrame.{clip_id,group_id}`, exported `FRAME_VERT_GLSL`/`FRAME_FRAG_GLSL`, `shaders.bindFrameBlocks`; default passes keep rectangular `glScissor`). |
 | `kiln.text` | Manifest-driven `KLA1` & `KLA2` hybrid pre-baked atlas (LZ4 metrics/kerning + `GL_COMPRESSED_R11_EAC` blocks with automatic `GL_R8` fallback, HiDPI multi-scale `scales`, `extra_codepoints`, KLA2 wide `u16`/`i16` metrics, opt-in display SDF faces, host-baked SVG fill/stroke SDF vector icons, and externally shaped glyph runs), linear-time `wrapWords` / `fitText` / `clampLines`, and quarter-pixel tracking in Clay's `fontId`. |
 | `kiln-core` | Freestanding, libc-free pure-Zig subset (`json.{cursor,scan}`, `motion`, `loop`, `layout.format`, `headless.clock`, `text.lz4`, `text.eac_r11`) that builds with zero imports on `wasm32-freestanding`. |
 | `kiln-behaviors` | Opt-in freestanding, zero-rendering interaction state machines (`TextEdit`, `SliderState`, `ScrollState`, `ListNav`, `TabFocusOrder`), zero imports on `wasm32-freestanding`. |
@@ -116,7 +116,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.3.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.4.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:

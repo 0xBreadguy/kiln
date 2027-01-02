@@ -177,7 +177,7 @@ const Check = struct {
                 .visible = visible,
                 .shown = visible,
             };
-            if (self.r.roundedClip(item.lane, clip_id)) |shape| self.cutCorners(&paint, shape);
+            if (self.r.roundedClipForItem(item, clip_id)) |shape| self.cutCorners(&paint, shape);
             try self.paints.append(self.arena, paint);
         }
     }

@@ -13,11 +13,12 @@
 //! overlaps a pending primitive in a later lane (which Clay painted earlier but the batch would
 //! draw later); in that case the batch is flushed first so paint order is preserved.
 //!
-//! Clips and groups: instances of the built-in lanes carry a clip id and a group id into two uniform
-//! blocks (`frame_tables.zig`), so a Clay scissor costs no draw call and moving a group uploads no
-//! instances. Lanes of different groups do not share a batch where paint order could change once one of
-//! them moves. The hardware scissor still applies to everything a consumer draws, to clips past the GPU
-//! table, and to a clip that cuts through the rounded corner of an ancestor.
+//! Clips and groups: instances of the built-in lanes—and opt-in `CustomPass`es with `use_gpu_clip = true`—
+//! carry a clip id and a group id into two uniform blocks (`frame_tables.zig`), so a Clay scissor costs
+//! no draw call and moving a group uploads no instances. Lanes of different groups do not share a batch
+//! where paint order could change once one of them moves. The hardware scissor still applies to default
+//! `CustomPass`es (`use_gpu_clip = false`), `GpuViewport`, `AppCustomDraw`, clips past the GPU table,
+//! and clips that cut through the rounded corner of an ancestor.
 const std = @import("std");
 const builtin = @import("builtin");
 const gl_mod = @import("gl.zig");
@@ -604,7 +605,13 @@ const DrawOp = union(enum) {
 const TextRun = struct { first: u32, end: u32, ink: Bounds };
 
 /// One accepted `queuePassInstance()` call. Kiln cannot read the instance bytes, only their box.
-const PassMark = struct { box: Bounds, owner: u16 };
+const PassMark = struct {
+    box: Bounds,
+    owner: u16,
+    clip_id: u8 = 0,
+    group_id: u8 = 0,
+    gpu_clip: bool = false,
+};
 
 /// A border the layout asked for and the rect instances that were queued for it.
 pub const BorderDecl = struct {
@@ -1014,13 +1021,7 @@ pub const Renderer = struct {
         self.clip_ubos.init(&clips);
         self.group_ubos.init(&self.groups.entries);
         for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_image }) |prog| {
-            inline for (.{
-                .{ shaders.CLIP_BLOCK_NAME, shaders.CLIP_BLOCK_BINDING },
-                .{ shaders.GROUP_BLOCK_NAME, shaders.GROUP_BLOCK_BINDING },
-            }) |block| {
-                const index = gl.glGetUniformBlockIndex(prog, block[0]);
-                if (index != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(prog, index, block[1]);
-            }
+            shaders.bindFrameBlocks(prog);
         }
     }
 
@@ -1695,7 +1696,27 @@ pub const Renderer = struct {
         return false;
     }
 
-    fn passFrame(self: *Renderer, clip: ?[4]i32, is_replay: bool) pass_mod.PassFrame {
+    /// Active GPU `ClipBlock` index (`0..255`; `0` = unclipped or hardware-scissored past the GPU
+    /// clip limit) while `CustomPass.emit` is running; `0` outside `render()`.
+    pub fn activeClipId(self: *const Renderer) u8 {
+        if (!self.frame_open) return 0;
+        const mask = self.clips.source(self.active_clip).mask;
+        return if (mask < self.gpu_clip_limit) @intCast(mask) else 0;
+    }
+
+    /// Active `GroupBlock` index (`0..255`; `0` = ungrouped) while `CustomPass.emit` is running;
+    /// reflects `pushGroup()` / `beginGroup()` calls immediately; `0` outside `render()`.
+    pub fn activeGroupId(self: *const Renderer) u8 {
+        return if (self.frame_open) self.active_group else 0;
+    }
+
+    /// Packed `[4]u8` normalized attribute matching `shaders.FRAME_VERT_GLSL`'s `placeCorner(..., meta, canvas)`:
+    /// `meta[2]` is `activeClipId()` and `meta[3]` is `activeGroupId()`.
+    pub fn activeFrameMeta(self: *const Renderer) [4]u8 {
+        return .{ 0, 0, self.activeClipId(), self.activeGroupId() };
+    }
+
+    fn passFrame(self: *Renderer, clip: ?[4]i32, is_replay: bool, in_emit: bool) pass_mod.PassFrame {
         return .{
             .time_secs = self.frame_time_secs,
             .dt_secs = self.frame_dt_secs,
@@ -1710,6 +1731,8 @@ pub const Renderer = struct {
             .replay = is_replay,
             .program_cache = &self.program_cache,
             .caps = self.caps,
+            .clip_id = if (in_emit) self.activeClipId() else 0,
+            .group_id = if (in_emit) self.active_group else 0,
         };
     }
 
@@ -1834,23 +1857,37 @@ pub const Renderer = struct {
             misuse(what ++ "() ignored: instance length is not a whole number of instance_stride bytes");
             return null;
         }
-        return if (box.w > 0.0 and box.h > 0.0 and !self.isClipped(.fromLogical(box))) .fromLogical(box) else null;
+        const b = Bounds.fromLogical(box);
+        const culled = if (pass.use_gpu_clip) self.culls(b) else self.isClipped(b);
+        return if (box.w > 0.0 and box.h > 0.0 and !culled) b else null;
+    }
+
+    fn flushIfPassRunChanged(self: *Renderer, pass: *const pass_mod.CustomPass, clip_for_run: u32) void {
+        const active = self.pass_batch_pass orelse return;
+        if (active != pass) return self.flushFor(.pass_switch);
+        const clip_differs = if (pass.use_gpu_clip) self.pass_batch_clip != clip_for_run else self.passClipDiffers();
+        if (clip_differs) self.flushFor(.clip);
+    }
+
+    fn makePassMark(self: *Renderer, b: Bounds, gpu: bool) PassMark {
+        if (!gpu) return .{ .box = b, .owner = self.ownerFor(0, 0) };
+        const meta = self.instanceMeta(0);
+        return .{ .box = b, .owner = frame_tables.metaOwner(meta), .clip_id = meta[2], .group_id = meta[3], .gpu_clip = true };
     }
 
     fn appendPassInstance(self: *Renderer, pass: *const pass_mod.CustomPass, b: Bounds, bytes: []const u8, tex: []const u32, out_slots: []u8) bool {
         if (pass.retention == .dynamic) self.has_dynamic_pass = true;
         self.has_texture_deps = true;
+        const gpu = pass.use_gpu_clip;
+        const group: u8 = if (gpu) self.active_group else 0;
+        const clip_for_run: u32 = if (gpu) self.builtinScissor() else self.active_clip;
 
         // One pass pointer and one hardware scissor per run; text already pending under this instance
         // must draw first.
-        if (self.pass_batch_pass) |active| {
-            if (active != pass) {
-                self.flushFor(.pass_switch);
-            } else if (self.passClipDiffers()) self.flushFor(.clip);
-        }
-        const ink = if (self.clip_moves) b else b.intersect(self.visible_bounds);
+        self.flushIfPassRunChanged(pass, clip_for_run);
+        const ink = if (gpu) self.inkBounds(b) else if (self.clip_moves) b else b.intersect(self.visible_bounds);
         const key = self.boundsTileKey(ink);
-        if (self.text_layer.hasOtherGroup(0)) self.flushFor(.group) else if (self.text_layer.overlaps(ink, key)) self.flushFor(.overlap);
+        if (self.text_layer.hasOtherGroup(group)) self.flushFor(.group) else if (self.text_layer.overlaps(ink, key)) self.flushFor(.overlap);
         self.pass_bytes.ensureUnusedCapacity(self.allocator, bytes.len) catch {
             self.markTruncated();
             return false;
@@ -1864,11 +1901,11 @@ pub const Renderer = struct {
             _ = self.pass_batch_textures.assign(tex, out_slots); // at most 8 always fit an empty run
         }
         self.pass_bytes.appendSliceAssumeCapacity(bytes);
-        self.pass_marks.appendAssumeCapacity(.{ .box = b, .owner = self.ownerFor(0, 0) });
+        self.pass_marks.appendAssumeCapacity(self.makePassMark(b, gpu));
         self.pass_batch_pass = pass;
-        self.pass_batch_clip = self.active_clip;
+        self.pass_batch_clip = clip_for_run;
         self.pass_batch_count += @intCast(bytes.len / pass.instance_stride);
-        self.pass_layer.join(0);
+        self.pass_layer.join(group);
         if (!self.pass_layer.insert(self.allocator, ink, key)) self.flushFor(.layer_oom);
         return true;
     }
@@ -1892,10 +1929,11 @@ pub const Renderer = struct {
     /// subtree it opens. A group splits the batch around it wherever text or images painted before it
     /// could end up underneath.
     ///
-    /// Groups move the rect, scrim, image, and text lanes. Consumer drawing (`CustomPass` instances,
-    /// viewports, `app_custom`, alpha holes) stays where the layout put it, but a clip that moves still cuts
-    /// it. Groups do not nest: the innermost tag wins. Semantic bounds and hit-testing keep describing the
-    /// layout; `collectPrivateMaskRects()` follows `.secret` and `.hidden` content to where it is painted.
+    /// Groups move the rect, scrim, image, text lanes, and opt-in `CustomPass`es (`use_gpu_clip = true`).
+    /// Default consumer drawing (`use_gpu_clip = false` `CustomPass`es, viewports, `app_custom`, alpha
+    /// holes) stays where the layout put it, though a clip that moves still cuts it. Groups do not nest:
+    /// the innermost tag wins. Semantic bounds and hit-testing keep describing the layout;
+    /// `collectPrivateMaskRects()` follows `.secret` and `.hidden` content to where it is painted.
     pub fn setElementGroup(self: *Renderer, elem_id: u32, group_id: u8) !void {
         const rested = try self.groups.tag(self.allocator, elem_id, group_id) orelse return;
         self.clips.moveGroup(rested, &self.groups);
@@ -1968,8 +2006,9 @@ pub const Renderer = struct {
     }
 
     /// Rounds the corners (`tl, tr, br, bl` in logical px) of the clip a Clay `.clip` element opens, from
-    /// the next `render()` on; null restores the plain rect. Applies to the rect, scrim, image, and text
-    /// lanes. Consumer drawing and clips past the 255 the GPU table holds keep the rectangular scissor.
+    /// the next `render()` on; null restores the plain rect. Applies to the rect, scrim, image, text
+    /// lanes, and opt-in `CustomPass`es (`use_gpu_clip = true`). Default consumer drawing and clips past
+    /// the 255 the GPU table holds keep the rectangular scissor.
     /// Clips nested inside stay within the rounding. One that cuts through a rounded corner, or moves apart
     /// from it, takes a batch of its own and has its own corners square.
     pub fn setElementClipRadii(self: *Renderer, elem_id: u32, radii: ?[4]f32) !void {
@@ -2324,7 +2363,7 @@ pub const Renderer = struct {
     noinline fn emitPass(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, ref: custom.CustomPassRef) void {
         if (ref.pass.retention == .dynamic) self.has_dynamic_pass = true;
         if (ref.pass.draw != null) self.has_texture_deps = true;
-        const frame = self.passFrame(self.clips.pixels(self.active_clip), false);
+        const frame = self.passFrame(self.clips.pixels(self.active_clip), false, true);
         ref.pass.emit(ref.pass.ctx, self, boxRect(bb), elem_id, ref.data, &frame);
         self.emit_ran = true;
     }
@@ -2817,9 +2856,9 @@ pub const Renderer = struct {
     /// whose clip removed them there. Reads the retained CPU tables only: no GL calls, no readback.
     ///
     /// `sem` names the hits and applies privacy. Content of a `.hidden` node is left out, also where it
-    /// overflows the node or a group moved it; of a `.secret` node only its own box is listed, without
-    /// color. Without `sem` nothing is withheld, so pass the tree whenever the result leaves the process.
-    /// Free with `ExplainResult.deinit()`.
+    /// overflows the node or a group moved it; of a `.secret` node only its own outer box is listed, without
+    /// color (`CustomPass` instances and text are withheld). Without `sem` nothing is withheld, so pass the
+    /// tree whenever the result leaves the process. Free with `ExplainResult.deinit()`.
     pub fn explain(self: *const Renderer, allocator: std.mem.Allocator, x: f32, y: f32, sem: ?*const semantics_mod.SemanticTree) !frame_tables.ExplainResult {
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidPoint;
         var hits: std.ArrayList(frame_tables.ExplainHit) = .empty;
@@ -2844,10 +2883,11 @@ pub const Renderer = struct {
                 .batch_index = item.batch_index,
                 .flush_reason = self.batch_reasons.items[item.batch_index],
             };
-            if (map) |*m| if (!nameHit(m, item, &hit)) {
-                if (!hit.clipped_out) redacted = true;
-                continue;
-            };
+            if (map) |*m| {
+                const privacy = m.privacy(.of(item));
+                if (privacy != .public and !hit.clipped_out) redacted = true;
+                if (!nameHit(m, item, &hit, privacy)) continue;
+            }
             try hits.append(allocator, hit);
         }
         return .{
@@ -2859,18 +2899,18 @@ pub const Renderer = struct {
     }
 
     /// Fills `semantic_id`. Returns false when the hit must be withheld.
-    fn nameHit(map: *const frame_tables.PrivacyMap, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit) bool {
+    fn nameHit(map: *const frame_tables.PrivacyMap, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit, privacy: semantics_mod.Privacy) bool {
         const sem = map.sem;
         const nodes = sem.nodes.items;
         const is_text = item.lane == .text;
-        switch (map.privacy(.of(item))) {
+        switch (privacy) {
             .public => if (frame_tables.nodeForPaint(sem, item.clay_id, item.layout_box, is_text)) |i| {
                 // A viewport without an annotation finds the nodes projected into it.
                 if (nodes[i].privacy != .hidden) hit.semantic_id = nodes[i].id;
             },
             .secret => {
                 const i = frame_tables.nodeForClayId(sem, item.clay_id) orelse return false;
-                if (is_text or nodes[i].privacy != .secret) return false;
+                if (is_text or item.lane == .custom_pass or nodes[i].privacy != .secret) return false;
                 hit.semantic_id = nodes[i].id;
                 hit.color_rgba = @splat(0);
             },
@@ -2946,7 +2986,7 @@ pub const Renderer = struct {
             .pass => |p| {
                 if (p.marks.first + sub >= p.marks.end) return null;
                 const mark = self.pass_marks.items[p.marks.first + sub];
-                return self.instanceItem(.custom_pass, p.marks.first + sub, frame_tables.packMeta(mark.owner, 0, 0), mark.box.toBox());
+                return self.instanceItem(.custom_pass, p.marks.first + sub, frame_tables.packMeta(mark.owner, mark.clip_id, mark.group_id), mark.box.toBox());
             },
             else => return if (sub == 0) self.consumerItem(op) else null,
         }
@@ -2990,7 +3030,19 @@ pub const Renderer = struct {
     pub fn clipKeeps(self: *const Renderer, item: frame_tables.PaintItem, x: f32, y: f32) bool {
         // The hardware scissor has no corners.
         if (!frame_tables.boxContains(self.clips.entry(item.clip_id).rect, x, y)) return false;
-        return if (self.roundedClip(item.lane, item.clip_id)) |shape| shape.contains(x, y) else true;
+        return if (self.roundedClipForItem(item, item.clip_id)) |shape| shape.contains(x, y) else true;
+    }
+
+    /// Rounded shape the shaders cut `item` with under `clip_id`, on top of its clip rect, or null.
+    /// Includes opt-in `CustomPass` (`use_gpu_clip = true`) items as well as built-in lanes.
+    pub fn roundedClipForItem(self: *const Renderer, item: frame_tables.PaintItem, clip_id: u32) ?frame_tables.ClipEntry {
+        const supports_rounded = switch (item.lane) {
+            .sdf_rect, .scrim, .image, .text => true,
+            .custom_pass => item.index < self.pass_marks.items.len and self.pass_marks.items[item.index].gpu_clip,
+            else => false,
+        };
+        if (!supports_rounded) return null;
+        return self.roundedClipMask(clip_id);
     }
 
     /// Rounded shape the shaders cut `lane` with under clip `clip_id`, on top of its rect, or null.
@@ -2999,6 +3051,10 @@ pub const Renderer = struct {
             .sdf_rect, .scrim, .image, .text => {},
             else => return null,
         }
+        return self.roundedClipMask(clip_id);
+    }
+
+    fn roundedClipMask(self: *const Renderer, clip_id: u32) ?frame_tables.ClipEntry {
         const mask = self.clips.source(clip_id).mask;
         if (mask >= self.gpu_clip_limit) return null;
         const clip = self.clips.entry(mask);
@@ -3341,7 +3397,7 @@ pub const Renderer = struct {
                 if (skip_textured and p.textures.count != 0) return;
                 self.bindImageUnits(p.textures.ids[0..p.textures.count], false);
                 gl.glBindVertexArray(0);
-                const frame = self.passFrame(active_clip.*, is_replay);
+                const frame = self.passFrame(active_clip.*, is_replay, false);
                 draw_fn(p.pass.ctx, .{
                     .vbo = lay.vbo,
                     .byte_offset = lay.pass_base + p.byte_first,

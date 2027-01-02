@@ -23,10 +23,13 @@
 //! splits the run.
 //!
 //! Built-in primitives are clipped in Kiln's shaders and can move with a group
-//! (`Renderer.patchGroupTransform`). Pass instances get neither: they are cut by the exact rectangular
-//! hardware scissor in `PassFrame.clip` and stay where they were queued. Kiln keeps its own buffers on
-//! uniform buffer binding points 0 and 1 and rebinds them after every callback, so a pass that uses
-//! those points must bind its buffers in each `draw`.
+//! (`Renderer.patchGroupTransform`). By default (`use_gpu_clip = false`), pass instances get neither:
+//! they are cut by the exact rectangular hardware scissor in `PassFrame.clip` and stay where they
+//! were queued. Passes that set `use_gpu_clip = true` can opt into Kiln's `ClipBlock` (binding 0)
+//! and `GroupBlock` (binding 1) UBOs using `shaders.FRAME_VERT_GLSL`, `shaders.FRAME_FRAG_GLSL`,
+//! `shaders.bindFrameBlocks()`, and `PassFrame.clip_id`/`group_id` (or `Renderer.activeFrameMeta()`).
+//! Kiln keeps its own buffers on uniform buffer binding points 0 and 1 and rebinds them after every
+//! callback, so a pass that uses those points for its own buffers must rebind them in each `draw`.
 const gl_mod = @import("gl.zig");
 const gl = gl_mod.c;
 const shaders = @import("shaders.zig");
@@ -58,6 +61,12 @@ pub const PassFrame = struct {
     /// Shared `glProgramBinary` disk cache for linking the pass's shaders.
     program_cache: *shaders.ProgramCache,
     caps: gl_mod.GlCaps,
+    /// Active GPU `ClipBlock` index (`0..255`; `0` = unclipped or hardware-scissored past the GPU
+    /// clip limit) at entry to `emit`. Always `0` during `draw`, since one `PassRun` can span
+    /// multiple GPU clips. For live values after `pushGroup`/`beginGroup`, see `Renderer.activeClipId()`.
+    clip_id: u8 = 0,
+    /// Active `GroupBlock` index (`0..255`; `0` = ungrouped) at entry to `emit`. Always `0` during `draw`.
+    group_id: u8 = 0,
 };
 
 /// One contiguous run of instances for a single `CustomPass`, already uploaded.
@@ -106,6 +115,16 @@ pub const CustomPass = struct {
     /// so nothing needs to be put back. Required whenever `instance_stride != 0`.
     draw: ?*const fn (ctx: *anyopaque, run: PassRun, frame: *const PassFrame) void = null,
     retention: Retention = .retained,
+    /// Opt into Addressable Frame shader clipping and group transforms (`ClipBlock` binding 0 and
+    /// `GroupBlock` binding 1; see `shaders.FRAME_VERT_GLSL`, `shaders.FRAME_FRAG_GLSL`, and
+    /// `shaders.bindFrameBlocks()`). Shaders opting in must apply BOTH the clip and group transform
+    /// (not clip-only), and passes that call `pushGroup()`/`beginGroup()` inside `emit` must read
+    /// `Renderer.activeFrameMeta()` (or `activeClipId()`/`activeGroupId()`) after the push. When true,
+    /// instances batch across GPU-evaluated clips without hardware `glScissor` splits, follow parent
+    /// group transforms/opacity on `replayPatched()`, and are tracked at their transformed pose by
+    /// `explain()`, `verifyPaintContracts()`, and `collectPrivateMaskRects()`. Defaults to `false`
+    /// (rectangular `glScissor`, no group motion).
+    use_gpu_clip: bool = false,
 };
 
 const AttribSpec = struct { len: gl.GLint, gl_type: gl.GLenum, normalized: gl.GLboolean };
