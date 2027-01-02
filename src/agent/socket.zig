@@ -414,6 +414,18 @@ pub const LiveSocketServer = struct {
         return std.c.poll(&set.fds, set.len, set.timeout_ms) != 0 or set.timeout_ms != timeout_ms;
     }
 
+    /// Non-blocking pump that keeps flushing pending outbound writes up to `max_rounds`
+    /// (default 16 when `max_rounds == 0`) while `hasPendingWrites()` is true.
+    pub fn pollDrain(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks, max_rounds: usize) usize {
+        const rounds = if (max_rounds == 0) 16 else max_rounds;
+        var handled = self.pollOnce(session, backend);
+        var i: usize = 1;
+        while (self.hasPendingWrites() and i < rounds) : (i += 1) {
+            handled += self.pollOnce(session, backend);
+        }
+        return handled;
+    }
+
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
     /// Returns the number of NDJSON commands processed during this poll.
     pub fn pollOnce(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks) usize {
@@ -875,6 +887,99 @@ fn readLineDeadline(allocator: std.mem.Allocator, fd: std.c.fd_t, max_line_bytes
     return try resp.toOwnedSlice(allocator);
 }
 
+pub const SocketEntry = struct {
+    path: []u8,
+    pid: i32,
+    app: []u8,
+};
+
+pub fn freeSocketList(allocator: std.mem.Allocator, list: []SocketEntry) void {
+    for (list) |entry| {
+        allocator.free(entry.path);
+        allocator.free(entry.app);
+    }
+    allocator.free(list);
+}
+
+fn socketIsListening(socket_path: []const u8) bool {
+    const fd = createNonBlockUnixSocket() catch return false;
+    defer _ = std.c.close(fd);
+    configureNoSigpipe(fd);
+    var addr = makeUnixAddr(socket_path);
+    const addr_len: std.c.socklen_t = @intCast(@sizeOf(std.c.sockaddr.un));
+    if (std.c.connect(fd, @ptrCast(&addr), addr_len) == 0) return true;
+    return switch (std.c.errno(-1)) {
+        .INPROGRESS, .AGAIN => blk: {
+            var pfd = [_]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            if (std.c.poll(&pfd, 1, 50) <= 0) break :blk false;
+            var so_err: c_int = 0;
+            var so_len: std.c.socklen_t = @sizeOf(c_int);
+            if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, &so_err, &so_len) != 0) break :blk false;
+            break :blk so_err == 0;
+        },
+        else => false,
+    };
+}
+
+/// Lists live listening sockets in the secure per-user directory, optionally filtered by app prefix.
+pub fn listSockets(allocator: std.mem.Allocator, app_prefix: ?[]const u8) ![]SocketEntry {
+    if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
+    const requested_dir = try resolveSocketDir(allocator, null);
+    defer allocator.free(requested_dir);
+    var out: std.ArrayList(SocketEntry) = .empty;
+    errdefer {
+        for (out.items) |entry| {
+            allocator.free(entry.path);
+            allocator.free(entry.app);
+        }
+        out.deinit(allocator);
+    }
+    try appendListedSockets(allocator, &out, requested_dir, app_prefix);
+    const fb = try fallbackDirAlloc(allocator);
+    defer allocator.free(fb);
+    if (!std.mem.eql(u8, fb, requested_dir)) try appendListedSockets(allocator, &out, fb, app_prefix);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn appendListedSockets(allocator: std.mem.Allocator, out: *std.ArrayList(SocketEntry), dir_path: []const u8, app_prefix: ?[]const u8) !void {
+    var vdir = openVerifiedDir(allocator, dir_path) orelse return;
+    defer vdir.close();
+    const iter_fd = openIterDirFd(vdir.fd) orelse return;
+    var iter = DirIter.init(iter_fd) orelse return;
+    defer iter.deinit();
+    const my_uid = std.c.getuid();
+    while (iter.next()) |name_z| {
+        const name = std.mem.span(name_z);
+        const parsed = parseSocketName(name) orelse continue;
+        if (app_prefix) |prefix| if (!std.mem.eql(u8, parsed.app, prefix) and !std.mem.startsWith(u8, parsed.app, prefix)) continue;
+        if (!pidIsAlive(parsed.pid)) continue;
+        const est = statAtNoFollow(iter.fd, name_z) catch continue;
+        if (!est.isSecure(std.c.S.IFSOCK, my_uid)) continue;
+        const path = try joinPathAlloc(allocator, dir_path, name);
+        errdefer allocator.free(path);
+        if (!socketIsListening(path)) {
+            allocator.free(path);
+            continue;
+        }
+        const app = try allocator.dupe(u8, parsed.app);
+        errdefer allocator.free(app);
+        try out.append(allocator, .{ .path = path, .pid = parsed.pid, .app = app });
+    }
+}
+
+fn parseSocketName(entry_name: []const u8) ?struct { app: []const u8, pid: i32 } {
+    if (!std.mem.endsWith(u8, entry_name, ".sock")) return null;
+    const stem = entry_name[0 .. entry_name.len - ".sock".len];
+    const dash = std.mem.lastIndexOfScalar(u8, stem, '-') orelse return null;
+    if (dash == 0 or dash + 1 >= stem.len) return null;
+    const pid_str = stem[dash + 1 ..];
+    if (pid_str[0] < '1' or pid_str[0] > '9') return null;
+    for (pid_str) |ch| if (ch < '0' or ch > '9') return null;
+    const pid = std.fmt.parseInt(i32, pid_str, 10) catch return null;
+    if (pid <= 0) return null;
+    return .{ .app = stem[0..dash], .pid = pid };
+}
+
 /// Discovers a live `<app_name>-<pid>.sock` inside the per-user socket directory (or its
 /// deterministic `/tmp/ka-<uid>` long-path fallback), cleaning stale entries along the way.
 pub fn discoverSocket(allocator: std.mem.Allocator, app_name: []const u8, dir_override: ?[]const u8) ![]u8 {
@@ -1221,6 +1326,10 @@ fn scanDirFdForLiveSocket(allocator: std.mem.Allocator, dir_fd: std.c.fd_t, dir_
         const est = statAtNoFollow(iter.fd, name_z) catch continue;
         if (!est.isSecure(std.c.S.IFSOCK, my_uid)) continue;
         const candidate = try joinPathAlloc(allocator, dir_path, name);
+        if (!socketIsListening(candidate)) {
+            allocator.free(candidate);
+            continue;
+        }
         if (best_name) |old| allocator.free(old);
         best_name = candidate;
         best_pid = pid;
@@ -2736,4 +2845,36 @@ test "Waker wakes once per arm on connect and on client input" {
     var arms: usize = 1;
     while (Wakes.count.load(.acquire) == 2 and arms < 100_000) : (arms += 1) stalled.arm(&srv);
     try Wakes.reach(3);
+}
+
+test "discoverSocket listen-probes and skips bound sockets that are not listening" {
+    const alloc = std.testing.allocator;
+    const dir_abs = try std.fmt.allocPrint(alloc, "/tmp/kiln-probe-{d}", .{std.c.getpid()});
+    defer alloc.free(dir_abs);
+    var vdir = try ensureSecureDir(alloc, dir_abs);
+    vdir.close();
+    const dir_z = try alloc.dupeSentinel(u8, dir_abs, 0);
+    defer alloc.free(dir_z);
+    defer _ = std.c.rmdir(dir_z);
+
+    var srv = try LiveSocketServer.init(alloc, .{ .app_name = "probeapp", .dir_override = dir_abs });
+    defer srv.deinit();
+
+    var child = try std.process.spawn(std.testing.io, .{ .argv = &.{ "sleep", "30" } });
+    defer child.kill(std.testing.io);
+    const hung_pid = child.id orelse return error.MissingChildPid;
+    const hung_name = try std.fmt.allocPrint(alloc, "probeapp-{d}.sock", .{hung_pid});
+    defer alloc.free(hung_name);
+    const hung_path = try joinPathAlloc(alloc, dir_abs, hung_name);
+    defer alloc.free(hung_path);
+    try bindAndCloseStaleSocket(hung_path);
+    const hung_z = try alloc.dupeSentinel(u8, hung_path, 0);
+    defer alloc.free(hung_z);
+    defer _ = std.c.unlink(hung_z);
+    _ = std.c.chmod(hung_z, 0o600);
+
+    const discovered = try discoverSocket(alloc, "probeapp", dir_abs);
+    defer alloc.free(discovered);
+    try std.testing.expectEqualStrings(srv.path(), discovered);
+    try std.testing.expect(!socketIsListening(hung_path));
 }

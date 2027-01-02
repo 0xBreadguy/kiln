@@ -1,4 +1,4 @@
-//! Renderer-agnostic agent protocol engine (`snapshot / act / seek / resize / export_frame`),
+//! Renderer-agnostic agent protocol engine (`snapshot / act / seek / resize / export_frame / query / wait / assert`),
 //! decoupled from EGL/GL so `HeadlessDriver`, pure-CPU `CpuDriver`, and live interactive hosts
 //! share one deterministic semantic actuation and privacy-masking contract.
 const std = @import("std");
@@ -109,6 +109,9 @@ pub const AppCallbacks = struct {
     /// with `@max(elapsed_secs, session.timeSecs())` after `pollOnce()`. Leave `null` in headless
     /// mode for 100% deterministic `VirtualClock` timing.
     now_secs: ?*const fn (ctx: *anyopaque) f64 = null,
+    /// Optional app-owned quiescence hook. When set, `settle` / `wait` treat the session as
+    /// settled only when animations have stopped AND this returns true (async decode, network, etc.).
+    is_quiescent: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 pub const ViewportInfo = struct {
@@ -174,8 +177,13 @@ pub const StepSpec = struct {
 const NodeSnap = struct {
     id: []u8,
     value: []u8,
+    label: []u8,
+    role: semantics_mod.Role,
+    bounds: semantics_mod.Bounds,
     focused: bool,
     visible: bool,
+    occluded: bool,
+    disabled: bool,
 };
 
 const SemanticDiff = struct {
@@ -193,7 +201,19 @@ const SemanticDiff = struct {
             errdefer allocator.free(id_copy);
             const val_copy = try allocator.dupe(u8, publicValue(n));
             errdefer allocator.free(val_copy);
-            try diff.before.append(allocator, .{ .id = id_copy, .value = val_copy, .focused = n.focused, .visible = n.visible });
+            const label_copy = try allocator.dupe(u8, n.label);
+            errdefer allocator.free(label_copy);
+            try diff.before.append(allocator, .{
+                .id = id_copy,
+                .value = val_copy,
+                .label = label_copy,
+                .role = n.role,
+                .bounds = n.bounds,
+                .focused = n.focused,
+                .visible = n.visible,
+                .occluded = n.occluded,
+                .disabled = n.disabled,
+            });
         }
         try diff.index.ensureTotalCapacity(allocator, @intCast(diff.before.items.len));
         for (diff.before.items, 0..) |item, i| {
@@ -210,6 +230,7 @@ const SemanticDiff = struct {
         for (self.before.items) |item| {
             self.allocator.free(item.id);
             self.allocator.free(item.value);
+            self.allocator.free(item.label);
         }
         self.before.deinit(self.allocator);
     }
@@ -251,6 +272,16 @@ fn writeChangePrefix(writer: *std.Io.Writer, first: *bool, id: []const u8) !void
     try std.json.Stringify.encodeJsonString(id, .{}, writer);
 }
 
+fn boundsDiffer(a: semantics_mod.Bounds, b: semantics_mod.Bounds) bool {
+    return a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h;
+}
+
+fn nodeSnapChanged(n: semantics_mod.ResolvedNode, prev: NodeSnap, cur_val: []const u8) bool {
+    return !std.mem.eql(u8, prev.value, cur_val) or prev.focused != n.focused or prev.visible != n.visible or
+        prev.occluded != n.occluded or prev.disabled != n.disabled or prev.role != n.role or
+        !std.mem.eql(u8, prev.label, n.label) or boundsDiffer(prev.bounds, n.bounds);
+}
+
 fn writeModifiedChange(
     writer: *std.Io.Writer,
     first: *bool,
@@ -258,17 +289,24 @@ fn writeModifiedChange(
     prev: NodeSnap,
     cur_val: []const u8,
 ) !void {
-    const val_changed = !std.mem.eql(u8, prev.value, cur_val);
-    const foc_changed = prev.focused != n.focused;
-    const vis_changed = prev.visible != n.visible;
-    if (!val_changed and !foc_changed and !vis_changed) return;
+    if (!nodeSnapChanged(n, prev, cur_val)) return;
     try writeChangePrefix(writer, first, n.id);
-    if (val_changed) {
+    if (!std.mem.eql(u8, prev.value, cur_val)) {
         try writer.writeAll(",\"value\":");
         try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
     }
-    if (foc_changed) try writer.print(",\"focused\":{}", .{n.focused});
-    if (vis_changed) try writer.print(",\"visible\":{}", .{n.visible});
+    if (prev.focused != n.focused) try writer.print(",\"focused\":{}", .{n.focused});
+    if (prev.visible != n.visible) try writer.print(",\"visible\":{}", .{n.visible});
+    if (boundsDiffer(prev.bounds, n.bounds)) {
+        try writer.print(",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}]", .{ n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h });
+    }
+    if (prev.occluded != n.occluded) try writer.print(",\"occluded\":{}", .{n.occluded});
+    if (prev.disabled != n.disabled) try writer.print(",\"disabled\":{}", .{n.disabled});
+    if (!std.mem.eql(u8, prev.label, n.label)) {
+        try writer.writeAll(",\"label\":");
+        try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
+    }
+    if (prev.role != n.role) try writer.print(",\"role\":\"{s}\"", .{n.role.name()});
     try writer.writeByte('}');
 }
 
@@ -432,7 +470,8 @@ const TargetCheck = union(enum) {
 const BuiltinAction = enum { click, drag, wheel, key, text, focus, adjust };
 /// Pointer steps; `hover` is the action-less `move_to` form, so every custom action name stays app-owned.
 const PointerAction = enum { click, drag, wheel, hover };
-const Op = enum { snapshot, seek, resize, export_frame, act };
+const Op = enum { snapshot, seek, resize, export_frame, act, query, wait, assert };
+const WaitUntil = enum { settled, exists, gone, value, visible };
 
 const CommandReq = struct {
     op: ?Op = null,
@@ -451,9 +490,22 @@ const CommandReq = struct {
     width: ?i32 = null,
     height: ?i32 = null,
     dpr: f32,
+    role: ?[]u8 = null,
+    id_prefix: ?[]u8 = null,
+    visible: ?bool = null,
+    occluded: ?bool = null,
+    disabled: ?bool = null,
+    focused: ?bool = null,
+    limit: u32 = 20,
+    until: ?WaitUntil = null,
+    exists: ?bool = null,
+    label: ?[]u8 = null,
 
     fn deinit(r: *CommandReq, a: std.mem.Allocator) void {
         if (r.png_path) |p| a.free(p);
+        if (r.role) |p| a.free(p);
+        if (r.id_prefix) |p| a.free(p);
+        if (r.label) |p| a.free(p);
         r.probes.deinit(a);
         r.single.deinit(a);
         for (r.batch.items) |*s| s.deinit(a);
@@ -586,7 +638,8 @@ pub const AgentSession = struct {
 
     fn stepOneUnsynced(self: *AgentSession, backend: BackendHooks) void {
         const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), self.clock.frame_index);
-        self.settled = !moving;
+        const quiescent = self.app.is_quiescent == null or self.app.is_quiescent.?(self.app.ctx);
+        self.settled = !moving and quiescent;
         self.renderCurrent(backend);
         if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
         self.clock.step(1);
@@ -742,12 +795,21 @@ pub const AgentSession = struct {
         return switch (field) {
             .op => true,
             .png => op == .snapshot or op == .export_frame,
-            .include_hidden => op == .snapshot or op == .act,
+            .include_hidden => op == .snapshot or op == .act or op == .query,
             .probe, .probes => op == .snapshot,
             .include_snapshot => op == .act,
-            .frames, .max_frames, .settle => op == .seek,
+            .frames, .settle => op == .seek,
+            .max_frames => op == .seek or op == .wait,
             .time_ms => op == .seek or op == .export_frame,
             .width, .height, .dpr => op == .resize or op == .export_frame,
+            .role => op == .query or op == .assert,
+            .id_prefix, .limit => op == .query,
+            .visible, .occluded, .disabled, .focused => op == .query or op == .assert,
+            .until => op == .wait,
+            .exists, .label => op == .assert,
+            .target, .ref => op == .act or op == .wait or op == .assert,
+            .value => op == .act or op == .wait or op == .assert,
+            .text => op == .act or op == .query,
             else => op == .act,
         };
     }
@@ -1226,6 +1288,16 @@ pub const AgentSession = struct {
             steps,
             from,
             move_to,
+            role,
+            id_prefix,
+            visible,
+            occluded,
+            disabled,
+            focused,
+            limit,
+            until,
+            exists,
+            label,
         };
         var req = CommandReq{ .dpr = default_dpr };
         errdefer req.deinit(self.allocator);
@@ -1234,28 +1306,7 @@ pub const AgentSession = struct {
 
         while (try cur.field(ReqField, &obj)) |f| {
             markSeen(&req, f);
-            switch (f) {
-                .op => {
-                    var buf: [32]u8 = undefined;
-                    const name = try cur.text();
-                    req.op = std.meta.stringToEnum(Op, name.view(&buf) catch "");
-                },
-                .png => req.png_path = try cur.optString(),
-                .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
-                .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
-                .probe, .probes => try self.parseProbesArray(cur, &req.probes),
-                .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
-                .time_ms => req.time_ms = try cur.real(),
-                .settle => req.do_settle = (try cur.boolean()) orelse false,
-                .max_frames => req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
-                .width => req.width = try cur.signed(i32),
-                .height => req.height = try cur.signed(i32),
-                .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
-                .steps => try self.parseStepsField(cur, &req),
-                inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
-                    try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
-                },
-            }
+            try self.parseReqField(cur, &req, f);
         }
         if (hasUnknownFields(&obj)) return error.UnknownField;
         const probe_bit = @as(u64, 1) << @backingInt(ReqField.probe);
@@ -1263,6 +1314,45 @@ pub const AgentSession = struct {
         if ((req.seen & probe_bit) != 0 and (req.seen & probes_bit) != 0) return error.DuplicateField;
         if (req.op) |op| try rejectDisallowedFields(ReqField, &req, op);
         return req;
+    }
+
+    fn parseReqField(self: *AgentSession, cur: *cursor_mod.Cursor, req: *CommandReq, f: anytype) !void {
+        switch (f) {
+            .op => {
+                var buf: [32]u8 = undefined;
+                const name = try cur.text();
+                req.op = std.meta.stringToEnum(Op, name.view(&buf) catch "");
+            },
+            .png => req.png_path = try cur.optString(),
+            .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
+            .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
+            .probe, .probes => try self.parseProbesArray(cur, &req.probes),
+            .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
+            .time_ms => req.time_ms = try cur.real(),
+            .settle => req.do_settle = (try cur.boolean()) orelse false,
+            .max_frames => req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
+            .width => req.width = try cur.signed(i32),
+            .height => req.height = try cur.signed(i32),
+            .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
+            .steps => try self.parseStepsField(cur, req),
+            .role => req.role = try cur.optString(),
+            .id_prefix => req.id_prefix = try cur.optString(),
+            .visible => req.visible = try cur.boolean(),
+            .occluded => req.occluded = try cur.boolean(),
+            .disabled => req.disabled = try cur.boolean(),
+            .focused => req.focused = try cur.boolean(),
+            .limit => req.limit = (try cur.uint(u32, 256)) orelse 20,
+            .until => {
+                var buf: [16]u8 = undefined;
+                const name = try cur.text();
+                req.until = std.meta.stringToEnum(WaitUntil, name.view(&buf) catch "");
+            },
+            .exists => req.exists = try cur.boolean(),
+            .label => req.label = try cur.optString(),
+            inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
+                try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
+            },
+        }
     }
 
     fn parseProbesArray(self: *AgentSession, cur: *cursor_mod.Cursor, out: *std.ArrayList([2]i32)) !void {
@@ -1293,7 +1383,7 @@ pub const AgentSession = struct {
         }
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`)
     /// and writes the single-line JSON response to `writer`.
     pub fn handleCommandJson(self: *AgentSession, backend: BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
@@ -1314,6 +1404,9 @@ pub const AgentSession = struct {
             .resize => try self.execResize(backend, &req, writer),
             .export_frame => try self.execExportFrame(backend, &req, writer),
             .act => try self.execAct(backend, &req, writer),
+            .query => try self.execQuery(backend, &req, writer),
+            .wait => try self.execWait(backend, &req, writer),
+            .assert => try self.execAssert(backend, &req, writer),
         }
     }
 
@@ -1514,6 +1607,165 @@ pub const AgentSession = struct {
             try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, null, writer);
         }
         try writer.writeAll("}\n");
+    }
+
+    fn ensureObserved(self: *AgentSession, backend: BackendHooks) void {
+        if (self.clock.frame_index == 0) self.stepOne(backend);
+    }
+
+    fn queryNodeVisible(n: semantics_mod.ResolvedNode, include_hidden: bool) bool {
+        if (n.privacy == .hidden) return include_hidden;
+        return include_hidden or n.visible;
+    }
+
+    fn queryNodeMatches(req: *const CommandReq, n: semantics_mod.ResolvedNode) bool {
+        if (!queryNodeVisible(n, req.include_hidden)) return false;
+        if (req.role) |role| if (!std.mem.eql(u8, n.role.name(), role)) return false;
+        if (req.id_prefix) |prefix| if (!std.mem.startsWith(u8, n.id, prefix)) return false;
+        if (req.visible) |v| if (n.visible != v) return false;
+        if (req.occluded) |v| if (n.occluded != v) return false;
+        if (req.disabled) |v| if (n.disabled != v) return false;
+        if (req.focused) |v| if (n.focused != v) return false;
+        if (req.single.text) |text| {
+            const val = publicValue(n);
+            if (std.mem.find(u8, n.id, text) == null and std.mem.find(u8, n.label, text) == null and std.mem.find(u8, val, text) == null) return false;
+        }
+        return true;
+    }
+
+    fn writeQueryNodeJson(writer: *std.Io.Writer, n: semantics_mod.ResolvedNode) !void {
+        try writer.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+        try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
+        try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
+        try writer.writeAll(",\"value\":");
+        try std.json.Stringify.encodeJsonString(publicValue(n), .{}, writer);
+        try writer.print(
+            ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible_bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible\":{},\"clipped\":{},\"occluded\":{},\"focused\":{},\"disabled\":{}",
+            .{ n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h, n.visible_bounds.x, n.visible_bounds.y, n.visible_bounds.w, n.visible_bounds.h, n.visible, n.clipped, n.occluded, n.focused, n.disabled },
+        );
+        if (n.modal) try writer.writeAll(",\"modal\":true");
+        if (n.privacy == .secret) try writer.writeAll(",\"privacy\":\"secret\"");
+        try writer.writeAll(",\"actions\":[");
+        var afirst = true;
+        inline for (.{ "click", "adjust", "drag", "focus", "text" }) |act| {
+            if (@field(n.actions, act)) {
+                if (!afirst) try writer.writeByte(',');
+                afirst = false;
+                try writer.writeAll("\"" ++ act ++ "\"");
+            }
+        }
+        try writer.writeByte(']');
+        if (n.privacy != .secret) {
+            if (n.meta_json) |m| if (m.len > 0) {
+                try writer.writeAll(",\"meta\":");
+                try writer.writeAll(m);
+            };
+        }
+        try writer.writeByte('}');
+    }
+
+    fn execQuery(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        self.ensureObserved(backend);
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"count\":", .{self.clock.frame_index});
+        var count: u32 = 0;
+        var nodes_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer nodes_buf.deinit();
+        try nodes_buf.writer.writeByte('[');
+        var first = true;
+        for (self.semantics.nodes.items) |n| {
+            if (count >= req.limit) break;
+            if (!queryNodeMatches(req, n)) continue;
+            if (!first) try nodes_buf.writer.writeByte(',');
+            first = false;
+            try writeQueryNodeJson(&nodes_buf.writer, n);
+            count += 1;
+        }
+        try nodes_buf.writer.writeByte(']');
+        try writer.print("{d},\"nodes\":{s}}}\n", .{ count, nodes_buf.written() });
+    }
+
+    fn resolveWaitTarget(self: *const AgentSession, target: ?[]const u8) ?*const semantics_mod.ResolvedNode {
+        const q = target orelse return null;
+        return switch (self.semantics.resolveTarget(q)) {
+            .found => |n| n,
+            else => null,
+        };
+    }
+
+    fn waitHolds(self: *const AgentSession, req: *const CommandReq) bool {
+        const until = req.until orelse return false;
+        return switch (until) {
+            .settled => self.settled,
+            .exists => self.resolveWaitTarget(req.single.target) != null,
+            .gone => self.resolveWaitTarget(req.single.target) == null,
+            .visible => if (self.resolveWaitTarget(req.single.target)) |n| n.visible else false,
+            .value => blk: {
+                const n = self.resolveWaitTarget(req.single.target) orelse break :blk false;
+                const want = req.single.value orelse break :blk false;
+                break :blk std.mem.eql(u8, publicValue(n.*), want);
+            },
+        };
+    }
+
+    fn execWait(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const until = req.until orelse return writeErr(writer, "missing_until");
+        if (until != .settled and req.single.target == null) return writeErr(writer, "missing_target");
+        if (until == .value and req.single.value == null) return writeErr(writer, "missing_value");
+        self.beginTickBudget();
+        defer self.endTickBudget();
+        var steps_taken: u64 = 0;
+        if (self.clock.frame_index == 0 or until == .settled) {
+            if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
+            steps_taken = 1;
+        }
+        while (!self.waitHolds(req) and steps_taken < req.max_frames) {
+            if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
+            steps_taken += 1;
+        }
+        if (!self.waitHolds(req)) {
+            try writer.print("{{\"ok\":false,\"error\":\"wait_timeout\",\"steps_taken\":{d}}}\n", .{steps_taken});
+            return;
+        }
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}}}\n", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
+    }
+
+    fn appendMismatch(writer: *std.Io.Writer, first: *bool, name: []const u8) !void {
+        if (!first.*) try writer.writeByte(',');
+        first.* = false;
+        try std.json.Stringify.encodeJsonString(name, .{}, writer);
+    }
+
+    fn execAssert(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const target = req.single.target orelse return writeErr(writer, "missing_target");
+        self.ensureObserved(backend);
+        const want_exists = req.exists orelse true;
+        const found = self.resolveWaitTarget(target);
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        try buf.writer.writeByte('[');
+        var first = true;
+        if (want_exists != (found != null)) try appendMismatch(&buf.writer, &first, "exists");
+        if (found) |n| try self.collectAssertMismatches(req, n.*, &buf.writer, &first);
+        try buf.writer.writeByte(']');
+        if (!first) {
+            try writer.writeAll("{\"ok\":false,\"error\":\"assertion_failed\",\"mismatches\":");
+            try writer.writeAll(buf.written());
+            try writer.writeAll("}\n");
+            return;
+        }
+        try writer.print("{{\"ok\":true,\"frame\":{d}}}\n", .{self.clock.frame_index});
+    }
+
+    fn collectAssertMismatches(self: *const AgentSession, req: *const CommandReq, n: semantics_mod.ResolvedNode, writer: *std.Io.Writer, first: *bool) !void {
+        _ = self;
+        if (req.visible) |v| if (n.visible != v) try appendMismatch(writer, first, "visible");
+        if (req.occluded) |v| if (n.occluded != v) try appendMismatch(writer, first, "occluded");
+        if (req.disabled) |v| if (n.disabled != v) try appendMismatch(writer, first, "disabled");
+        if (req.focused) |v| if (n.focused != v) try appendMismatch(writer, first, "focused");
+        if (req.role) |role| if (!std.mem.eql(u8, n.role.name(), role)) try appendMismatch(writer, first, "role");
+        if (req.label) |label| if (!std.mem.eql(u8, n.label, label)) try appendMismatch(writer, first, "label");
+        if (req.single.value) |value| if (!std.mem.eql(u8, publicValue(n), value)) try appendMismatch(writer, first, "value");
     }
 };
 
@@ -3477,4 +3729,122 @@ test "injectEvent preserves x1/x2 side buttons, tick budget rejects before event
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"a\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"removed\":true") == null);
+}
+
+test "AgentSession query/wait/assert, app quiescence, and wider semantic changes" {
+    const App = struct {
+        clicks: u32 = 0,
+        busy: bool = false,
+        secret: []const u8 = "s3cr3t-value",
+        show_secret: bool = true,
+        hide_btn: bool = false,
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn quiescent(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return !self.busy;
+        }
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            if (!self.hide_btn) {
+                const btn = clay_mod.id("nav.save");
+                clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+                sem.annotate(btn, .{ .id = "nav.save", .role = .button, .label = "Save", .value = "go", .actions = .{ .click = true } });
+                clay_mod.closeElement();
+            }
+            if (self.show_secret) {
+                const sec = clay_mod.id("api.token");
+                clay_mod.openElement(.{ .id = sec, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+                sem.annotate(sec, .{ .id = "api.token", .role = .input, .label = "Token", .value = self.secret, .privacy = .secret });
+                clay_mod.closeElement();
+            }
+            const hid = clay_mod.id("internal.flag");
+            clay_mod.openElement(.{ .id = hid, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+            sem.annotate(hid, .{ .id = "internal.flag", .role = .text, .label = "Flag", .value = "hidden-secret", .privacy = .hidden });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev != .pointer_down) return;
+            self.clicks += 1;
+            self.hide_btn = true;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 160, .height = 80, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 160, .height = 80 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = App{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = App.update,
+        .layout = App.layout,
+        .on_event = App.onEvent,
+        .is_quiescent = App.quiescent,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"role\":\"button\",\"text\":\"Save\",\"id_prefix\":\"nav.\",\"visible\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"nav.save\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"role\":\"input\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "[redacted]") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"include_hidden\":true,\"limit\":20}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"nope\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"target\":\"Save\",\"exists\":true,\"role\":\"button\",\"label\":\"Save\",\"visible\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"target\":\"Save\",\"focused\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "assertion_failed") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "focused") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"extra\":1,\"target\":\"Save\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    app.busy = true;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"settled\",\"max_frames\":3}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "wait_timeout") != null);
+
+    app.busy = false;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"exists\",\"target\":\"Save\",\"max_frames\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"settled\",\"foo\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"Save\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"removed\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"nav.save\",\"max_frames\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
 }

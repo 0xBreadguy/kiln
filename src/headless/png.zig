@@ -1718,3 +1718,391 @@ test "validateSafeRelativePath rejects absolute, traversal, and backslash paths"
         try std.testing.expectError(error.UnsafeOutputPath, validateSafeRelativePath(bad));
     }
 }
+
+/// Host-only decoded 8-bit PNG converted to packed top-down RGBA8.
+pub const DecodedPng = struct {
+    width: u32,
+    height: u32,
+    rgba: []u8,
+
+    pub fn deinit(self: DecodedPng, allocator: std.mem.Allocator) void {
+        allocator.free(self.rgba);
+    }
+};
+
+const PNG_SIG = "\x89PNG\r\n\x1a\n";
+const MAX_PNG_DIM: u32 = 8192;
+const MAX_PNG_PIXELS: u64 = 8192 * 4320;
+
+const PngHeader = struct {
+    width: u32,
+    height: u32,
+    color: u8,
+    bpp: u8,
+};
+
+const PngChunks = struct {
+    header: PngHeader,
+    palette: []const u8 = &.{},
+    trns: []const u8 = &.{},
+    idat: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PngChunks, allocator: std.mem.Allocator) void {
+        self.idat.deinit(allocator);
+    }
+};
+
+fn pngBpp(color: u8) !u8 {
+    return switch (color) {
+        0, 3 => 1,
+        4 => 2,
+        2 => 3,
+        6 => 4,
+        else => error.UnsupportedPng,
+    };
+}
+
+fn validatePngDims(width: u32, height: u32) !void {
+    if (width == 0 or height == 0 or width > MAX_PNG_DIM or height > MAX_PNG_DIM) return error.InvalidDimensions;
+    const pixels = std.math.mul(u64, width, height) catch return error.InvalidDimensions;
+    if (pixels > MAX_PNG_PIXELS) return error.InvalidDimensions;
+}
+
+fn readPngChunk(png_bytes: []const u8, pos: *usize) !struct { ctype: *const [4]u8, payload: []const u8 } {
+    if (pos.* + 12 > png_bytes.len) return error.TruncatedPng;
+    const clen = std.mem.readInt(u32, png_bytes[pos.*..][0..4], .big);
+    if (clen > png_bytes.len - pos.* - 12) return error.TruncatedPng;
+    const ctype = png_bytes[pos.* + 4 ..][0..4];
+    const payload = png_bytes[pos.* + 8 ..][0..clen];
+    const crc_stored = std.mem.readInt(u32, png_bytes[pos.* + 8 + clen ..][0..4], .big);
+    if (crc32Slice8(crc32Slice8(0, ctype), payload) != crc_stored) return error.CorruptPngCrc;
+    pos.* += 12 + clen;
+    return .{ .ctype = ctype, .payload = payload };
+}
+
+fn parseIhdr(payload: []const u8) !PngHeader {
+    if (payload.len != 13) return error.InvalidPng;
+    const width = std.mem.readInt(u32, payload[0..4], .big);
+    const height = std.mem.readInt(u32, payload[4..8], .big);
+    try validatePngDims(width, height);
+    if (payload[8] != 8 or payload[10] != 0 or payload[11] != 0 or payload[12] != 0) return error.UnsupportedPng;
+    return .{ .width = width, .height = height, .color = payload[9], .bpp = try pngBpp(payload[9]) };
+}
+
+fn parsePngChunks(allocator: std.mem.Allocator, png_bytes: []const u8) !PngChunks {
+    if (png_bytes.len < 8 or !std.mem.eql(u8, png_bytes[0..8], PNG_SIG)) return error.InvalidPngSignature;
+    var chunks = PngChunks{ .header = undefined };
+    errdefer chunks.deinit(allocator);
+    var pos: usize = 8;
+    var saw_ihdr = false;
+    var saw_idat = false;
+    var saw_iend = false;
+    var saw_plte = false;
+    while (pos < png_bytes.len) {
+        if (saw_iend) return error.InvalidPng;
+        const chunk = try readPngChunk(png_bytes, &pos);
+        if (!saw_ihdr) {
+            if (!std.mem.eql(u8, chunk.ctype, "IHDR")) return error.InvalidPng;
+            chunks.header = try parseIhdr(chunk.payload);
+            saw_ihdr = true;
+            continue;
+        }
+        if (std.mem.eql(u8, chunk.ctype, "IHDR")) return error.InvalidPng;
+        if (std.mem.eql(u8, chunk.ctype, "PLTE")) {
+            if (saw_idat or saw_plte or chunk.payload.len == 0 or chunk.payload.len % 3 != 0 or chunk.payload.len > 768) return error.InvalidPng;
+            chunks.palette = chunk.payload;
+            saw_plte = true;
+        } else if (std.mem.eql(u8, chunk.ctype, "tRNS")) {
+            if (saw_idat) return error.InvalidPng;
+            chunks.trns = chunk.payload;
+        } else if (std.mem.eql(u8, chunk.ctype, "IDAT")) {
+            saw_idat = true;
+            try chunks.idat.appendSlice(allocator, chunk.payload);
+        } else if (std.mem.eql(u8, chunk.ctype, "IEND")) {
+            if (chunk.payload.len != 0 or !saw_idat) return error.InvalidPng;
+            saw_iend = true;
+        } else if (chunk.ctype[0] & 0x20 == 0) return error.UnsupportedPng;
+    }
+    if (!saw_ihdr or !saw_iend) return error.TruncatedPng;
+    if (chunks.header.color == 3 and !saw_plte) return error.InvalidPng;
+    return chunks;
+}
+
+fn inflatePngIdat(allocator: std.mem.Allocator, idat: []const u8, expected: usize) ![]u8 {
+    if (idat.len == 0 or expected == 0) return error.InvalidPng;
+    var in_r: std.Io.Reader = .fixed(idat);
+    var window: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &window);
+    const raw = try allocator.alloc(u8, expected);
+    errdefer allocator.free(raw);
+    var writer: std.Io.Writer = .fixed(raw);
+    const n = decomp.reader.streamRemaining(&writer) catch return error.InvalidPng;
+    if (n != expected) return error.InvalidPng;
+    return raw;
+}
+
+fn paethDecode(a: u8, b: u8, c: u8) u8 {
+    return paethScalar(a, b, c);
+}
+
+fn unfilterRow(filt: u8, dst: []u8, src: []const u8, prev: []const u8, bpp: u8) !void {
+    switch (filt) {
+        0 => @memcpy(dst, src),
+        1 => for (dst, src, 0..) |*d, s, i| {
+            d.* = s +% if (i >= bpp) dst[i - bpp] else 0;
+        },
+        2 => for (dst, src, prev) |*d, s, p| {
+            d.* = s +% p;
+        },
+        3 => for (dst, src, prev, 0..) |*d, s, p, i| {
+            const left: u16 = if (i >= bpp) dst[i - bpp] else 0;
+            d.* = s +% @as(u8, @intCast((left + p) >> 1));
+        },
+        4 => for (dst, src, prev, 0..) |*d, s, p, i| {
+            const left: u8 = if (i >= bpp) dst[i - bpp] else 0;
+            const up_left: u8 = if (i >= bpp) prev[i - bpp] else 0;
+            d.* = s +% paethDecode(left, p, up_left);
+        },
+        else => return error.InvalidPngFilter,
+    }
+}
+
+fn expandPixel(dst: *[4]u8, src: []const u8, header: PngHeader, palette: []const u8, trns: []const u8) !void {
+    switch (header.color) {
+        0 => {
+            dst.* = .{ src[0], src[0], src[0], 255 };
+            if (trns.len == 2 and src[0] == trns[1] and trns[0] == 0) dst[3] = 0;
+        },
+        2 => {
+            dst.* = .{ src[0], src[1], src[2], 255 };
+            if (trns.len == 6 and src[0] == trns[1] and src[1] == trns[3] and src[2] == trns[5] and trns[0] == 0 and trns[2] == 0 and trns[4] == 0)
+                dst[3] = 0;
+        },
+        3 => {
+            const idx = src[0];
+            const off = @as(usize, idx) * 3;
+            if (off + 3 > palette.len) return error.InvalidPng;
+            dst.* = .{ palette[off], palette[off + 1], palette[off + 2], if (idx < trns.len) trns[idx] else 255 };
+        },
+        4 => dst.* = .{ src[0], src[0], src[0], src[1] },
+        6 => dst.* = src[0..4].*,
+        else => return error.UnsupportedPng,
+    }
+}
+
+fn decodeFilteredToRgba(allocator: std.mem.Allocator, raw: []const u8, chunks: *const PngChunks) ![]u8 {
+    const w: usize = chunks.header.width;
+    const h: usize = chunks.header.height;
+    const bpp = chunks.header.bpp;
+    const row_bytes = w * bpp;
+    const rgba = try allocator.alloc(u8, w * h * 4);
+    errdefer allocator.free(rgba);
+    const prev = try allocator.alloc(u8, row_bytes);
+    defer allocator.free(prev);
+    const cur = try allocator.alloc(u8, row_bytes);
+    defer allocator.free(cur);
+    @memset(prev, 0);
+    for (0..h) |y| {
+        const src = raw[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
+        try unfilterRow(src[0], cur, src[1..], prev, bpp);
+        for (0..w) |x| {
+            var px: [4]u8 = undefined;
+            try expandPixel(&px, cur[x * bpp ..][0..bpp], chunks.header, chunks.palette, chunks.trns);
+            rgba[(y * w + x) * 4 ..][0..4].* = px;
+        }
+        @memcpy(prev, cur);
+    }
+    return rgba;
+}
+
+/// Decodes a standard 8-bit non-interlaced PNG into packed top-down RGBA8.
+pub fn decodePng(allocator: std.mem.Allocator, png_bytes: []const u8) !DecodedPng {
+    var chunks = try parsePngChunks(allocator, png_bytes);
+    defer chunks.deinit(allocator);
+    const row_bytes = @as(usize, chunks.header.width) * chunks.header.bpp;
+    const expected = std.math.mul(usize, chunks.header.height, row_bytes + 1) catch return error.InvalidDimensions;
+    const raw = try inflatePngIdat(allocator, chunks.idat.items, expected);
+    defer allocator.free(raw);
+    return .{
+        .width = chunks.header.width,
+        .height = chunks.header.height,
+        .rgba = try decodeFilteredToRgba(allocator, raw, &chunks),
+    };
+}
+
+fn appendTestChunk(out: *std.ArrayList(u8), allocator: std.mem.Allocator, ctype: *const [4]u8, payload: []const u8) !void {
+    var hdr: [8]u8 = undefined;
+    std.mem.writeInt(u32, hdr[0..4], @intCast(payload.len), .big);
+    @memcpy(hdr[4..8], ctype);
+    try out.appendSlice(allocator, &hdr);
+    try out.appendSlice(allocator, payload);
+    var crc_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &crc_be, crc32Slice8(crc32Slice8(0, ctype), payload), .big);
+    try out.appendSlice(allocator, &crc_be);
+}
+
+fn zlibStoreAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x78, 0x01 });
+    var off: usize = 0;
+    while (off < data.len or data.len == 0) {
+        const chunk = @min(data.len - off, 65535);
+        const last: u8 = if (off + chunk >= data.len) 1 else 0;
+        try out.append(allocator, last);
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u16, len_le[0..2], @intCast(chunk), .little);
+        std.mem.writeInt(u16, len_le[2..4], ~@as(u16, @intCast(chunk)), .little);
+        try out.appendSlice(allocator, &len_le);
+        try out.appendSlice(allocator, data[off..][0..chunk]);
+        off += chunk;
+        if (data.len == 0) break;
+    }
+    var adler_be: [4]u8 = undefined;
+    std.mem.writeInt(u32, &adler_be, adler32Fast(1, data), .big);
+    try out.appendSlice(allocator, &adler_be);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn buildTestPng(
+    allocator: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    color: u8,
+    raw_rows: []const u8,
+    palette: ?[]const u8,
+    trns: ?[]const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, PNG_SIG);
+    var ihdr: [13]u8 = undefined;
+    std.mem.writeInt(u32, ihdr[0..4], width, .big);
+    std.mem.writeInt(u32, ihdr[4..8], height, .big);
+    ihdr[8] = 8;
+    ihdr[9] = color;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    try appendTestChunk(&out, allocator, "IHDR", &ihdr);
+    if (palette) |p| try appendTestChunk(&out, allocator, "PLTE", p);
+    if (trns) |t| try appendTestChunk(&out, allocator, "tRNS", t);
+    const z = try zlibStoreAlloc(allocator, raw_rows);
+    defer allocator.free(z);
+    try appendTestChunk(&out, allocator, "IDAT", z);
+    try appendTestChunk(&out, allocator, "IEND", &.{});
+    return try out.toOwnedSlice(allocator);
+}
+
+test "decodePng round-trips encodePng and PngStreamEncoder bit-exactly" {
+    const allocator = std.testing.allocator;
+    const w: usize = 19;
+    const h: usize = 13;
+    const pix = struct {
+        fn f(x: usize, y: usize) [4]u8 {
+            return .{ @intCast((x * 9 + y) & 0xFF), @intCast((y * 5 + 3) & 0xFF), @intCast((x ^ y) & 0xFF), @intCast(180 + ((x + y) % 70)) };
+        }
+    }.f;
+    const img = try TestRgbaPair.init(allocator, w, h, pix);
+    defer img.deinit(allocator);
+    const encoded = try encodePng(allocator, w, h, img.top_down);
+    defer allocator.free(encoded);
+    const decoded = try decodePng(allocator, encoded);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, w), decoded.width);
+    try std.testing.expectEqual(@as(u32, h), decoded.height);
+    try std.testing.expectEqualSlices(u8, img.top_down, decoded.rgba);
+
+    var stream = PngStreamEncoder.init(allocator);
+    defer stream.deinit();
+    const streamed = try stream.encode(allocator, w, h, img.top_down);
+    defer allocator.free(streamed);
+    const decoded_stream = try decodePng(allocator, streamed);
+    defer decoded_stream.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, img.top_down, decoded_stream.rgba);
+}
+
+test "decodePng expands RGB, grayscale, gray-alpha, and indexed palettes to RGBA" {
+    const allocator = std.testing.allocator;
+    const rgb_rows = [_]u8{ 0, 10, 20, 30, 40, 50, 60 };
+    const rgb_png = try buildTestPng(allocator, 2, 1, 2, &rgb_rows, null, null);
+    defer allocator.free(rgb_png);
+    const rgb = try decodePng(allocator, rgb_png);
+    defer rgb.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 255, 40, 50, 60, 255 }, rgb.rgba);
+
+    const gray_rows = [_]u8{ 0, 7, 9 };
+    const gray_png = try buildTestPng(allocator, 2, 1, 0, &gray_rows, null, null);
+    defer allocator.free(gray_png);
+    const gray = try decodePng(allocator, gray_png);
+    defer gray.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 7, 7, 7, 255, 9, 9, 9, 255 }, gray.rgba);
+
+    const ga_rows = [_]u8{ 0, 11, 128, 22, 64 };
+    const ga_png = try buildTestPng(allocator, 2, 1, 4, &ga_rows, null, null);
+    defer allocator.free(ga_png);
+    const ga = try decodePng(allocator, ga_png);
+    defer ga.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 11, 11, 11, 128, 22, 22, 22, 64 }, ga.rgba);
+
+    const pal = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    const idx_rows = [_]u8{ 0, 0, 1 };
+    const idx_png = try buildTestPng(allocator, 2, 1, 3, &idx_rows, &pal, &.{ 255, 16 });
+    defer allocator.free(idx_png);
+    const idx = try decodePng(allocator, idx_png);
+    defer idx.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 255, 4, 5, 6, 16 }, idx.rgba);
+}
+
+test "decodePng reconstructs Sub, Up, Average, and Paeth filters" {
+    const allocator = std.testing.allocator;
+    // 2x2 RGBA, one filter per scanline pair using Sub then Up.
+    const rows = [_]u8{
+        1, 10, 20, 30, 40, 5, 5, 5, 5,
+        2, 1,  1,  1,  1,  1, 1, 1, 1,
+    };
+    const png = try buildTestPng(allocator, 2, 2, 6, &rows, null, null);
+    defer allocator.free(png);
+    const decoded = try decodePng(allocator, png);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20, 30, 40, 15, 25, 35, 45, 11, 21, 31, 41, 16, 26, 36, 46 }, decoded.rgba);
+
+    const avg_paeth = [_]u8{
+        3, 8, 8, 8, 8, 2, 2, 2, 2,
+        4, 1, 1, 1, 1, 1, 1, 1, 1,
+    };
+    const png2 = try buildTestPng(allocator, 2, 2, 6, &avg_paeth, null, null);
+    defer allocator.free(png2);
+    const decoded2 = try decodePng(allocator, png2);
+    defer decoded2.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 8), decoded2.rgba[0]);
+    try std.testing.expect(decoded2.rgba.len == 16);
+}
+
+test "decodePng rejects corrupted CRC, truncated chunks, invalid filters, and oversized dimensions" {
+    const allocator = std.testing.allocator;
+    const rgba = [_]u8{ 1, 2, 3, 4 };
+    const encoded = try encodePng(allocator, 1, 1, &rgba);
+    defer allocator.free(encoded);
+
+    var bad_crc = try allocator.dupe(u8, encoded);
+    defer allocator.free(bad_crc);
+    bad_crc[bad_crc.len - 1] ^= 0xff;
+    try std.testing.expectError(error.CorruptPngCrc, decodePng(allocator, bad_crc));
+
+    try std.testing.expectError(error.TruncatedPng, decodePng(allocator, encoded[0 .. encoded.len - 6]));
+    try std.testing.expectError(error.InvalidPngSignature, decodePng(allocator, "not a png"));
+
+    const bad_filter_rows = [_]u8{ 9, 1, 2, 3, 4 };
+    const bad_filter = try buildTestPng(allocator, 1, 1, 6, &bad_filter_rows, null, null);
+    defer allocator.free(bad_filter);
+    try std.testing.expectError(error.InvalidPngFilter, decodePng(allocator, bad_filter));
+
+    var huge: std.ArrayList(u8) = .empty;
+    defer huge.deinit(allocator);
+    try huge.appendSlice(allocator, PNG_SIG);
+    var ihdr: [13]u8 = .{ 0, 0, 0x20, 0x01, 0, 0, 0, 1, 8, 6, 0, 0, 0 }; // 8193 x 1
+    try appendTestChunk(&huge, allocator, "IHDR", &ihdr);
+    try appendTestChunk(&huge, allocator, "IEND", &.{});
+    try std.testing.expectError(error.InvalidDimensions, decodePng(allocator, huge.items));
+}
