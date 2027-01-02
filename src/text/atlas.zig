@@ -17,6 +17,7 @@ const tmp_name = @import("../tmp_name.zig");
 pub const DEFAULT_ATLAS_W: usize = 2048;
 pub const MAX_ATLAS_DIM: usize = 4096;
 pub const MAX_FONTS: usize = 64;
+pub const MAX_EXTRA_CODEPOINTS: usize = 4096;
 
 // -----------------------------------------------------------------------------
 // Font-id tracking encoding (passes through Clay untouched)
@@ -116,6 +117,7 @@ const LATIN_EXT_A_FOLD = "AaAaAaCcCcCcCcDd" ++ "DdEeEeEeEeEeGgGg" ++ "GgGgHhHhIi
 
 pub fn kernClass(gi: usize) ?usize {
     if (gi < ASCII_COUNT) return gi;
+    if (gi >= GLYPHS_PER_FACE) return null;
     const cp = codepointForIndex(gi);
     const base: u8 = if (cp >= 0xC0 and cp <= 0xFF)
         LATIN1_FOLD[cp - 0xC0]
@@ -154,9 +156,26 @@ pub const BakedFace = struct {
     /// Non-negative when all printable ASCII glyphs (32..126) share identical `xadvance`.
     mono_advance: f32 = -1.0,
     glyphs: [GLYPHS_PER_FACE]GlyphMetric = @splat(.{}),
+    /// Atlas-wide sorted Unicode scalars and this face's corresponding metrics.
+    extra_codepoints: []const u32 = &.{},
+    extra_glyphs: []const GlyphMetric = &.{},
     /// Glyphs this face really rasterized; the rest (subset exclusions, codepoints missing from the
     /// font) alias the '?' fallback. Derived at load time, not stored in `KLA1`.
     coverage: GlyphSet = .full,
+
+    inline fn metric(face: *const BakedFace, index: usize) *const GlyphMetric {
+        return if (index < GLYPHS_PER_FACE) &face.glyphs[index] else &face.extra_glyphs[index - GLYPHS_PER_FACE];
+    }
+
+    fn findExtra(face: *const BakedFace, cp: u21) usize {
+        const index = std.sort.binarySearch(u32, face.extra_codepoints, @as(u32, cp), codepointOrder) orelse return FALLBACK_INDEX;
+        if (std.meta.eql(face.extra_glyphs[index], face.glyphs[FALLBACK_INDEX])) return FALLBACK_INDEX;
+        return GLYPHS_PER_FACE + index;
+    }
+
+    fn codepointOrder(a: u32, b: u32) std.math.Order {
+        return std.math.order(a, b);
+    }
 
     fn bakedCoverage(face: *const BakedFace) GlyphSet {
         var set: GlyphSet = .full;
@@ -174,6 +193,17 @@ pub const BakedFace = struct {
 pub const ATLAS_MAGIC = "KLA1";
 pub const FACE_RECORD_LEN: usize = 2 + 5 * 4 + GLYPHS_PER_FACE * 10;
 
+// Legacy headers have no flags word. Bit 31 of the encoded width announces a
+// trailing u32 count, and forces legacy readers to reject the extended width.
+// The metadata then starts with count little-endian u32 scalars, followed by
+// the usual face records with count additional metrics per face, then kerning.
+pub const ATLAS_FLAG_EXTRA_CODEPOINTS: u32 = 1;
+const extended_width_bit: u32 = 1 << 31;
+const legacy_header_fields = .{
+    "atlas_w",        "atlas_h",                 "used_rows",             "font_count", "face_count", "overflow_glyphs",
+    "missing_glyphs", "compressed_metadata_len", "compressed_bitmap_len",
+};
+
 pub const AtlasHeader = struct {
     atlas_w: u32,
     atlas_h: u32,
@@ -184,10 +214,21 @@ pub const AtlasHeader = struct {
     missing_glyphs: u32,
     compressed_metadata_len: u32 = 0,
     compressed_bitmap_len: u32,
+    flags: u32 = 0,
+    extra_codepoint_count: u32 = 0,
 };
 
 pub fn metadataByteLen(font_count: usize, face_count: usize) usize {
     return face_count * FACE_RECORD_LEN + font_count * KERN_N * KERN_N * 2;
+}
+
+fn extendedMetadataByteLen(font_count: usize, face_count: usize, extra_count: usize) usize {
+    return metadataByteLen(font_count, face_count) + extra_count * (4 + face_count * 10);
+}
+
+fn validateExtraCodepoint(cp: u32, previous: ?u32) !void {
+    if ((previous != null and cp <= previous.?) or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) or
+        glyphIndexForCodepoint(@intCast(cp)) != null) return error.BadTextAtlas;
 }
 
 fn packInt(comptime T: type, value: f32) !T {
@@ -198,27 +239,26 @@ fn packInt(comptime T: type, value: f32) !T {
 }
 
 pub fn writeAtlasPrefix(allocator: std.mem.Allocator, writer: *std.Io.Writer, geometry: AtlasHeader, faces: []const BakedFace, kern: []const [KERN_N * KERN_N]i16) !void {
-    const meta_len = metadataByteLen(kern.len, faces.len);
+    const codepoints = if (faces.len == 0) &.{} else faces[0].extra_codepoints;
+    if (codepoints.len > MAX_EXTRA_CODEPOINTS) return error.BadTextAtlas;
+    const meta_len = extendedMetadataByteLen(kern.len, faces.len, codepoints.len);
     const metadata = try allocator.alloc(u8, meta_len);
     defer allocator.free(metadata);
     var out: std.Io.Writer = .fixed(metadata);
     const aw: f32 = @floatFromInt(geometry.atlas_w);
     const ah: f32 = @floatFromInt(geometry.atlas_h);
+    var previous: ?u32 = null;
+    for (codepoints) |cp| {
+        try validateExtraCodepoint(cp, previous);
+        try out.writeInt(u32, cp, .little);
+        previous = cp;
+    }
     for (faces) |*face| {
+        if (!std.mem.eql(u32, face.extra_codepoints, codepoints) or face.extra_glyphs.len != codepoints.len) return error.BadTextAtlas;
         try out.writeInt(u16, face.font_id, .little);
         for ([_]f32{ face.px, face.unit_scale, face.ascent, face.descent, face.line_gap }) |v| try out.writeInt(u32, @bitCast(v), .little);
-        for (&face.glyphs) |*g| {
-            const advance = try packInt(i16, g.xadvance / face.unit_scale);
-            if (@as(u32, @bitCast(@as(f32, @floatFromInt(advance)) * face.unit_scale)) != @as(u32, @bitCast(g.xadvance)))
-                return error.AtlasMetricNotExact;
-            try out.writeInt(u16, try packInt(u16, g.u0 * aw), .little);
-            try out.writeInt(u16, try packInt(u16, g.v0 * ah), .little);
-            try out.writeInt(u8, try packInt(u8, g.w), .little);
-            try out.writeInt(u8, try packInt(u8, g.h), .little);
-            try out.writeInt(i8, try packInt(i8, g.xoff), .little);
-            try out.writeInt(i8, try packInt(i8, g.yoff), .little);
-            try out.writeInt(i16, advance, .little);
-        }
+        for (&face.glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah);
+        for (face.extra_glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah);
     }
     for (kern) |*table| for (table) |k| try out.writeInt(i16, k, .little);
     if (out.end != meta_len) return error.BadTextAtlas;
@@ -229,9 +269,24 @@ pub fn writeAtlasPrefix(allocator: std.mem.Allocator, writer: *std.Io.Writer, ge
     hdr.font_count = @intCast(kern.len);
     hdr.face_count = @intCast(faces.len);
     hdr.compressed_metadata_len = @intCast(compressed.items.len);
+    if (codepoints.len != 0) hdr.atlas_w |= extended_width_bit;
     try writer.writeAll(ATLAS_MAGIC);
-    inline for (@typeInfo(AtlasHeader).@"struct".field_names) |field_name| try writer.writeInt(u32, @field(hdr, field_name), .little);
+    inline for (legacy_header_fields) |field_name| try writer.writeInt(u32, @field(hdr, field_name), .little);
+    if (codepoints.len != 0) try writer.writeInt(u32, @intCast(codepoints.len), .little);
     try writer.writeAll(compressed.items);
+}
+
+fn writeMetric(out: *std.Io.Writer, g: *const GlyphMetric, unit_scale: f32, aw: f32, ah: f32) !void {
+    const advance = try packInt(i16, g.xadvance / unit_scale);
+    if (@as(u32, @bitCast(@as(f32, @floatFromInt(advance)) * unit_scale)) != @as(u32, @bitCast(g.xadvance)))
+        return error.AtlasMetricNotExact;
+    try out.writeInt(u16, try packInt(u16, g.u0 * aw), .little);
+    try out.writeInt(u16, try packInt(u16, g.v0 * ah), .little);
+    try out.writeInt(u8, try packInt(u8, g.w), .little);
+    try out.writeInt(u8, try packInt(u8, g.h), .little);
+    try out.writeInt(i8, try packInt(i8, g.xoff), .little);
+    try out.writeInt(i8, try packInt(i8, g.yoff), .little);
+    try out.writeInt(i16, advance, .little);
 }
 
 const BlobReader = struct {
@@ -262,7 +317,15 @@ pub fn parseAtlasBlob(blob: []const u8) !ParsedAtlas {
     var r = BlobReader{ .bytes = blob };
     if (!std.mem.eql(u8, try r.take(4), ATLAS_MAGIC)) return error.BadTextAtlas;
     var hdr: AtlasHeader = undefined;
-    inline for (@typeInfo(AtlasHeader).@"struct".field_names) |field_name| @field(hdr, field_name) = try r.int(u32);
+    inline for (legacy_header_fields) |field_name| @field(hdr, field_name) = try r.int(u32);
+    hdr.flags = 0;
+    hdr.extra_codepoint_count = 0;
+    if (hdr.atlas_w & extended_width_bit != 0) {
+        hdr.atlas_w &= ~extended_width_bit;
+        hdr.flags = ATLAS_FLAG_EXTRA_CODEPOINTS;
+        hdr.extra_codepoint_count = try r.int(u32);
+        if (hdr.extra_codepoint_count == 0 or hdr.extra_codepoint_count > MAX_EXTRA_CODEPOINTS) return error.BadTextAtlas;
+    }
     if (hdr.atlas_w == 0 or hdr.atlas_w > MAX_ATLAS_DIM or hdr.atlas_w % 4 != 0 or
         hdr.atlas_h == 0 or hdr.atlas_h > MAX_ATLAS_DIM or hdr.atlas_h % 8 != 0 or
         hdr.used_rows >= hdr.atlas_h or
@@ -281,48 +344,83 @@ fn inRange(v: f32, lo: f32, hi: f32) bool {
 }
 
 pub fn decodeAtlasMetadata(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16) !void {
-    if (faces.len != parsed.header.face_count or kern.len != parsed.header.font_count) return error.BadTextAtlas;
-    const meta_len = metadataByteLen(kern.len, faces.len);
+    try decodeAtlasMetadataWithExtras(allocator, parsed, faces, kern, &.{}, &.{});
+}
+
+/// The extra buffers must outlive `faces`. Allocate count codepoints and
+/// count * face_count metrics using the validated header's extra_codepoint_count.
+pub fn decodeAtlasMetadataWithExtras(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16, codepoints: []u32, extra_metrics: []GlyphMetric) !void {
+    const header = parsed.header;
+    if (faces.len != header.face_count or faces.len > 256 or kern.len != header.font_count or kern.len > MAX_FONTS or
+        codepoints.len != header.extra_codepoint_count or codepoints.len > MAX_EXTRA_CODEPOINTS or
+        extra_metrics.len != codepoints.len * faces.len) return error.BadTextAtlas;
+    const meta_len = extendedMetadataByteLen(kern.len, faces.len, codepoints.len);
     const metadata = try allocator.alloc(u8, meta_len);
     defer allocator.free(metadata);
     try lz4.decompress(parsed.metadata, metadata);
     var r = BlobReader{ .bytes = metadata };
-    const aw: f32 = @floatFromInt(parsed.header.atlas_w);
-    const ah: f32 = @floatFromInt(parsed.header.atlas_h);
-    for (faces) |*face| {
-        const font_id = try r.int(u16);
-        if (font_id >= parsed.header.font_count) return error.BadTextAtlas;
-        const px = try r.float();
-        const unit_scale = try r.float();
-        const ascent = try r.float();
-        const descent = try r.float();
-        const line_gap = try r.float();
-        if (!inRange(px, 1.0, 512.0) or !(unit_scale > 0.0 and unit_scale <= 10.0) or
-            !inRange(ascent, -2048.0, 2048.0) or !inRange(descent, -2048.0, 2048.0) or
-            !inRange(line_gap, -2048.0, 2048.0) or ascent < descent) return error.BadTextAtlas;
-        face.* = .{ .font_id = font_id, .px = px, .unit_scale = unit_scale, .ascent = ascent, .descent = descent, .line_gap = line_gap, .glyphs = undefined };
-        for (&face.glyphs) |*g| {
-            const x: usize = try r.int(u16);
-            const y: usize = try r.int(u16);
-            const w: usize = try r.int(u8);
-            const h: usize = try r.int(u8);
-            const xoff: f32 = @floatFromInt(try r.int(i8));
-            const yoff: f32 = @floatFromInt(try r.int(i8));
-            const xadv = @as(f32, @floatFromInt(try r.int(i16))) * face.unit_scale;
-            if (!std.math.isFinite(xadv) or xadv < 0.0) return error.BadTextAtlas;
-            g.* = .{ .xoff = xoff, .yoff = yoff, .w = @floatFromInt(w), .h = @floatFromInt(h), .xadvance = xadv };
-            if (w != 0 and h != 0) {
-                if (x + w > parsed.header.atlas_w or y + h > parsed.header.used_rows) return error.BadTextAtlas;
-                g.u0 = @as(f32, @floatFromInt(x)) / aw;
-                g.v0 = @as(f32, @floatFromInt(y)) / ah;
-                g.u1 = @as(f32, @floatFromInt(x + w)) / aw;
-                g.v1 = @as(f32, @floatFromInt(y + h)) / ah;
-            }
-        }
+    var previous: ?u32 = null;
+    for (codepoints) |*cp| {
+        cp.* = try r.int(u32);
+        try validateExtraCodepoint(cp.*, previous);
+        previous = cp.*;
+    }
+    for (faces, 0..) |*face, i| {
+        const metrics = extra_metrics[i * codepoints.len ..][0..codepoints.len];
+        face.* = try readFace(&r, header, codepoints, metrics);
     }
     for (kern) |*table| for (table) |*k| {
         k.* = try r.int(i16);
     };
+}
+
+fn readFace(r: *BlobReader, header: AtlasHeader, codepoints: []const u32, extra_metrics: []GlyphMetric) !BakedFace {
+    const font_id = try r.int(u16);
+    if (font_id >= header.font_count) return error.BadTextAtlas;
+    const px = try r.float();
+    const unit_scale = try r.float();
+    const ascent = try r.float();
+    const descent = try r.float();
+    const line_gap = try r.float();
+    if (!inRange(px, 1.0, 512.0) or !(unit_scale > 0.0 and unit_scale <= 10.0) or
+        !inRange(ascent, -2048.0, 2048.0) or !inRange(descent, -2048.0, 2048.0) or
+        !inRange(line_gap, -2048.0, 2048.0) or ascent < descent) return error.BadTextAtlas;
+    var face = BakedFace{
+        .font_id = font_id,
+        .px = px,
+        .unit_scale = unit_scale,
+        .ascent = ascent,
+        .descent = descent,
+        .line_gap = line_gap,
+        .glyphs = undefined,
+        .extra_codepoints = codepoints,
+        .extra_glyphs = extra_metrics,
+    };
+    for (&face.glyphs) |*g| g.* = try readMetric(r, header, unit_scale);
+    for (extra_metrics) |*g| g.* = try readMetric(r, header, unit_scale);
+    return face;
+}
+
+fn readMetric(r: *BlobReader, header: AtlasHeader, unit_scale: f32) !GlyphMetric {
+    const x: usize = try r.int(u16);
+    const y: usize = try r.int(u16);
+    const w: usize = try r.int(u8);
+    const h: usize = try r.int(u8);
+    const xoff: f32 = @floatFromInt(try r.int(i8));
+    const yoff: f32 = @floatFromInt(try r.int(i8));
+    const xadv = @as(f32, @floatFromInt(try r.int(i16))) * unit_scale;
+    if (!std.math.isFinite(xadv) or xadv < 0.0) return error.BadTextAtlas;
+    var g: GlyphMetric = .{ .xoff = xoff, .yoff = yoff, .w = @floatFromInt(w), .h = @floatFromInt(h), .xadvance = xadv };
+    if (w != 0 and h != 0) {
+        if (x + w > header.atlas_w or y + h > header.used_rows) return error.BadTextAtlas;
+        const aw: f32 = @floatFromInt(header.atlas_w);
+        const ah: f32 = @floatFromInt(header.atlas_h);
+        g.u0 = @as(f32, @floatFromInt(x)) / aw;
+        g.v0 = @as(f32, @floatFromInt(y)) / ah;
+        g.u1 = @as(f32, @floatFromInt(x + w)) / aw;
+        g.v1 = @as(f32, @floatFromInt(y + h)) / ah;
+    }
+    return g;
 }
 
 pub fn inflateAtlasEac(allocator: std.mem.Allocator, parsed: ParsedAtlas) ![]u8 {
@@ -414,6 +512,8 @@ pub const TextAtlas = struct {
     font_count: usize,
     has_kerning: [MAX_FONTS]bool = @splat(false),
     faces: []BakedFace,
+    extra_codepoints: []const u32 = &.{},
+    extra_glyphs: []const GlyphMetric = &.{},
     kern: [][KERN_N * KERN_N]i16,
     lookup_stride: usize,
     face_indices: []u8,
@@ -447,7 +547,11 @@ pub const TextAtlas = struct {
         const kern = try allocator.alloc([KERN_N * KERN_N]i16, parsed.header.font_count);
         errdefer allocator.free(kern);
 
-        try decodeAtlasMetadata(allocator, parsed, faces, kern);
+        const codepoints = try allocator.alloc(u32, parsed.header.extra_codepoint_count);
+        errdefer allocator.free(codepoints);
+        const metrics = try allocator.alloc(GlyphMetric, codepoints.len * faces.len);
+        errdefer allocator.free(metrics);
+        try decodeAtlasMetadataWithExtras(allocator, parsed, faces, kern, codepoints, metrics);
 
         var max_px: usize = 64;
         for (faces) |*f| max_px = @max(max_px, @as(usize, @intFromFloat(@ceil(f.px))));
@@ -460,6 +564,8 @@ pub const TextAtlas = struct {
             .source_blob = blob,
             .font_count = parsed.header.font_count,
             .faces = faces,
+            .extra_codepoints = codepoints,
+            .extra_glyphs = metrics,
             .kern = kern,
             .lookup_stride = stride,
             .face_indices = face_indices,
@@ -563,6 +669,8 @@ pub const TextAtlas = struct {
         self.allocator.free(self.face_indices);
         self.allocator.free(self.kern);
         self.allocator.free(self.faces);
+        self.allocator.free(self.extra_glyphs);
+        self.allocator.free(self.extra_codepoints);
         self.allocator.destroy(self);
     }
 
@@ -658,19 +766,16 @@ pub const TextAtlas = struct {
         return cp;
     }
 
-    fn glyphIndex(cp: u21) usize {
-        return glyphIndexForCodepoint(cp) orelse FALLBACK_INDEX;
-    }
-
     const no_kern_row: [KERN_N]i16 = @splat(0);
 
-    inline fn nextGlyph(bytes: []const u8, idx: *usize) usize {
+    inline fn nextGlyph(face: *const BakedFace, bytes: []const u8, idx: *usize) usize {
         const ascii = bytes[idx.*] -% @as(u8, ASCII_FIRST);
         if (ascii < ASCII_COUNT) {
             idx.* += 1;
             return ascii;
         }
-        return glyphIndex(nextCodepointSafe(bytes, idx).?);
+        const cp = nextCodepointSafe(bytes, idx).?;
+        return glyphIndexForCodepoint(cp) orelse face.findExtra(cp);
     }
 
     inline fn stepKern(table: *const [KERN_N * KERN_N]i16, row: **const [KERN_N]i16, gi: usize, kern_scale: f32) f32 {
@@ -695,7 +800,11 @@ pub const TextAtlas = struct {
         mono_glyphs: usize = 0,
         mono_rest: f32 = 0,
 
-        inline fn scan(line: *LineMeasure, bytes: []const u8, comptime unscaled: bool) void {
+        inline fn incomplete(bytes: []const u8, index: usize) bool {
+            return (std.unicode.utf8ByteSequenceLength(bytes[index]) catch 1) > bytes.len - index;
+        }
+
+        inline fn scan(line: *LineMeasure, bytes: []const u8, comptime unscaled: bool, comptime hold_incomplete: bool) usize {
             const face = line.picked.face;
             const scale = line.picked.scale;
             const kern_scale = if (unscaled) face.unit_scale else face.unit_scale * scale;
@@ -706,43 +815,64 @@ pub const TextAtlas = struct {
             var last: usize = 0;
             while (i < bytes.len) {
                 last = i;
-                const gi = nextGlyph(bytes, &i);
+                const gi = nextGlyph(face, bytes, &i);
+                if (hold_incomplete and i == bytes.len and incomplete(bytes, last)) {
+                    i = last;
+                    break;
+                }
                 if (has_kern) pen += stepKern(line.table, &row, gi, kern_scale);
-                const adv = face.glyphs[gi].xadvance;
+                const adv = face.metric(gi).xadvance;
                 pen += (if (unscaled) adv else adv * scale) + line.spacing;
             }
             line.advance = pen;
             line.row = row;
-            if (bytes.len != 0) line.truncated = (std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1) > bytes.len - last;
+            if (bytes.len != 0) line.truncated = !hold_incomplete and incomplete(bytes, last);
+            return i;
         }
 
-        fn extendMono(line: *LineMeasure, bytes: []const u8) void {
+        fn extendMono(line: *LineMeasure, bytes: []const u8, comptime hold_incomplete: bool) usize {
             const face = line.picked.face;
+            var i: usize = 0;
             var all_ascii = true;
             for (bytes) |b| if (b < 32 or b > 126) {
                 all_ascii = false;
                 break;
             };
             if (all_ascii) {
+                i = bytes.len;
                 line.mono_glyphs += bytes.len;
                 if (bytes.len != 0) line.truncated = false;
             } else {
-                var i: usize = 0;
                 var last: usize = 0;
                 while (i < bytes.len) {
                     last = i;
-                    const gi = nextGlyph(bytes, &i);
-                    if (gi < ASCII_COUNT) line.mono_glyphs += 1 else line.mono_rest += face.glyphs[gi].xadvance + line.spacing;
+                    const gi = nextGlyph(face, bytes, &i);
+                    if (hold_incomplete and i == bytes.len and incomplete(bytes, last)) {
+                        i = last;
+                        break;
+                    }
+                    if (gi < ASCII_COUNT) line.mono_glyphs += 1 else line.mono_rest += face.metric(gi).xadvance + line.spacing;
                 }
-                line.truncated = (std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1) > bytes.len - last;
+                line.truncated = !hold_incomplete and incomplete(bytes, last);
             }
             line.advance = @as(f32, @floatFromInt(line.mono_glyphs)) * (face.mono_advance + line.spacing) + line.mono_rest;
+            return i;
+        }
+
+        inline fn extendImpl(line: *LineMeasure, bytes: []const u8, comptime hold_incomplete: bool) usize {
+            const unscaled = line.picked.scale == 1.0;
+            if (!line.has_kern and unscaled and line.picked.face.mono_advance >= 0.0) return line.extendMono(bytes, hold_incomplete);
+            return if (unscaled) line.scan(bytes, true, hold_incomplete) else line.scan(bytes, false, hold_incomplete);
         }
 
         pub fn extend(line: *LineMeasure, bytes: []const u8) void {
-            const unscaled = line.picked.scale == 1.0;
-            if (!line.has_kern and unscaled and line.picked.face.mono_advance >= 0.0) return line.extendMono(bytes);
-            if (unscaled) line.scan(bytes, true) else line.scan(bytes, false);
+            _ = line.extendImpl(bytes, false);
+        }
+
+        /// Appends the chunk through the last complete glyph and returns the number
+        /// of bytes consumed. Retain a trailing incomplete sequence for the next chunk.
+        pub fn extendComplete(line: *LineMeasure, bytes: []const u8) usize {
+            return line.extendImpl(bytes, true);
         }
 
         pub fn width(line: LineMeasure) f32 {
@@ -860,9 +990,9 @@ pub const TextAtlas = struct {
         var i: usize = 0;
 
         while (i < text.len) {
-            const gi = nextGlyph(text, &i);
+            const gi = nextGlyph(face, text, &i);
             if (has_kern) pen_x += stepKern(table, &row, gi, kern_scale);
-            const g = &face.glyphs[gi];
+            const g = face.metric(gi);
             if (g.w > 0.0 and g.h > 0.0) {
                 const gx0 = snapPx(pen_x + g.xoff * scale, dpr);
                 const gy0 = snapPx(baseline_y + g.yoff * scale, dpr);
@@ -903,7 +1033,7 @@ pub const TextAtlas = struct {
             var emitted = false;
             var i: usize = 0;
             while (i < text.len) {
-                const g = &face.glyphs[nextGlyph(text, &i)];
+                const g = face.metric(nextGlyph(face, text, &i));
                 if (g.w > 0.0 and g.h > 0.0) {
                     const gx0 = @round(pen_x + g.xoff);
                     const gy0 = baseline_y + @round(g.yoff);
@@ -1063,4 +1193,55 @@ test "decodeAtlasMetadata rejects NaN, Inf, zero, and negative face floats" {
         var kern: [1][KERN_N * KERN_N]i16 = undefined;
         try std.testing.expectError(error.BadTextAtlas, decodeAtlasMetadata(allocator, parsed, &faces, &kern));
     }
+}
+
+test "KLA1 extended metadata round-trips a supplementary-plane glyph" {
+    const allocator = std.testing.allocator;
+    const bread: GlyphMetric = .{
+        .u0 = 0.125,
+        .v0 = 0.25,
+        .u1 = 0.25,
+        .v1 = 0.375,
+        .w = 8,
+        .h = 8,
+        .yoff = -8,
+        .xadvance = 12,
+    };
+    const face: BakedFace = .{
+        .font_id = 0,
+        .px = 16,
+        .unit_scale = 1,
+        .ascent = 12,
+        .descent = -4,
+        .line_gap = 0,
+        .extra_codepoints = &.{'🍞'},
+        .extra_glyphs = &.{bread},
+    };
+    var blob: std.Io.Writer.Allocating = .init(allocator);
+    defer blob.deinit();
+    try writeAtlasPrefix(allocator, &blob.writer, .{
+        .atlas_w = 64,
+        .atlas_h = 64,
+        .used_rows = 32,
+        .font_count = 1,
+        .face_count = 1,
+        .overflow_glyphs = 0,
+        .missing_glyphs = 0,
+        .compressed_bitmap_len = 0,
+    }, &.{face}, &.{@splat(0)});
+    const atlas = try TextAtlas.init(allocator, blob.written(), .{ .upload = false });
+    defer atlas.deinit();
+    try std.testing.expectEqual(@as(f32, 12), atlas.measureText("🍞", 0, 16, 0).width);
+    var insts: std.ArrayList(GlyphInstance) = .empty;
+    defer insts.deinit(allocator);
+    _ = atlas.appendGlyphInstancesBounded(allocator, &insts, "🍞", 0, 0, 16, 0, 16, 0, @splat(255));
+    try std.testing.expectEqual(@as(usize, 1), insts.items.len);
+    try std.testing.expectEqual([4]f32{ bread.u0, bread.v0, bread.u1, bread.v1 }, insts.items[0].uv);
+
+    const damaged = try allocator.dupe(u8, blob.written());
+    defer allocator.free(damaged);
+    std.mem.writeInt(u32, damaged[40..44], MAX_EXTRA_CODEPOINTS + 1, .little);
+    try std.testing.expectError(error.BadTextAtlas, parseAtlasBlob(damaged));
+    std.mem.writeInt(u32, damaged[40..44], 0, .little);
+    try std.testing.expectError(error.BadTextAtlas, parseAtlasBlob(damaged));
 }

@@ -9,6 +9,34 @@ pub const WrapResult = struct {
     widest: f32,
 };
 
+const WrappedLine = struct {
+    begin: usize,
+    end: usize,
+    stable_end: usize,
+    stable_measure: TextAtlas.LineMeasure,
+    width: f32 = 0,
+
+    fn start(empty: TextAtlas.LineMeasure, i: usize) WrappedLine {
+        return .{ .begin = i, .end = i, .stable_end = i, .stable_measure = empty };
+    }
+
+    fn extend(line: WrappedLine, str: []const u8, end: usize) WrappedLine {
+        var result = line;
+        result.end = end;
+        result.stable_end += result.stable_measure.extendComplete(str[line.stable_end..end]);
+        if (result.stable_end == end) {
+            result.width = result.stable_measure.width();
+        } else {
+            // Count the fallback if the line ends here; retain the incomplete bytes
+            // for the next word in case they decode differently with more input.
+            var measured = result.stable_measure;
+            measured.extend(str[result.stable_end..end]);
+            result.width = measured.width();
+        }
+        return result;
+    }
+};
+
 /// Linear-time incremental word wrapper using `LineMeasure.extend` (O(N), zero allocations).
 /// Every line measures at most `max_w` with `TextAtlas.measureText`, except a single word that is
 /// wider than `max_w` on its own.
@@ -23,10 +51,8 @@ pub fn wrapWords(
     var n: usize = 0;
     var overflow = false;
     var widest: f32 = 0.0;
-    var line_begin: usize = 0;
-    var line_end: usize = 0;
     const empty_line = atlas.lineMeasure(font_id, size, 0);
-    var line = empty_line;
+    var line = WrappedLine.start(empty_line, 0);
     var it: usize = 0;
     while (it < str.len) {
         while (it < str.len and str[it] == ' ') it += 1;
@@ -34,41 +60,58 @@ pub fn wrapWords(
         const ws = it;
         while (it < str.len and str[it] != ' ') it += 1;
         const we = it;
-        if (line_end == line_begin) {
-            line_begin = ws;
-            line_end = we;
-            line.extend(str[ws..we]);
+        if (line.begin == line.end) {
+            line = WrappedLine.start(empty_line, ws).extend(str, we);
             continue;
         }
-        var candidate = if (line.truncated) empty_line else line;
-        candidate.extend(str[if (line.truncated) line_begin else line_end..we]);
-        if (candidate.width() <= max_w) {
+        const candidate = line.extend(str, we);
+        if (candidate.width <= max_w) {
             line = candidate;
-            line_end = we;
         } else {
             if (n >= out.len) {
                 overflow = true;
                 break;
             }
-            out[n] = str[line_begin..line_end];
-            widest = @max(widest, line.width());
+            out[n] = str[line.begin..line.end];
+            widest = @max(widest, line.width);
             n += 1;
-            line_begin = ws;
-            line_end = we;
-            line = empty_line;
-            line.extend(str[ws..we]);
+            line = WrappedLine.start(empty_line, ws).extend(str, we);
         }
     }
-    if (!overflow and line_end > line_begin) {
+    if (!overflow and line.end > line.begin) {
         if (n >= out.len) {
             overflow = true;
         } else {
-            out[n] = str[line_begin..line_end];
-            widest = @max(widest, line.width());
+            out[n] = str[line.begin..line.end];
+            widest = @max(widest, line.width);
             n += 1;
         }
     }
     return .{ .count = n, .overflow = overflow, .widest = widest };
+}
+
+pub const ClampResult = struct { count: usize, truncated: bool, widest: f32 };
+
+/// Wraps into up to `out.len` lines, borrowing unchanged lines from `str`.
+/// When the last line hides content or is an oversized word, it is replaced by an
+/// allocator-owned ellipsized prefix. Use a frame arena, as for `fitText`.
+/// If allocation fails the last line uses a static ellipsis. An ellipsis alone
+/// may exceed a budget narrower than the ellipsis glyph.
+pub fn clampLines(allocator: std.mem.Allocator, atlas: *const TextAtlas, str: []const u8, font_id: u16, size: u16, max_w: f32, out: [][]const u8) ClampResult {
+    const wrapped = wrapWords(atlas, str, font_id, size, max_w, out);
+    if (wrapped.count == 0 or (!wrapped.overflow and wrapped.widest <= max_w)) {
+        return .{ .count = wrapped.count, .truncated = wrapped.overflow, .widest = wrapped.widest };
+    }
+    const last = &out[wrapped.count - 1];
+    const last_width = atlas.measureText(last.*, font_id, size, 0).width;
+    if (!wrapped.overflow and last_width <= max_w) {
+        return .{ .count = wrapped.count, .truncated = false, .widest = wrapped.widest };
+    }
+
+    last.* = ellipsize(allocator, atlas.lineMeasure(font_id, size, 0), last.*, max_w);
+    var widest: f32 = 0;
+    for (out[0..wrapped.count]) |line| widest = @max(widest, atlas.measureText(line, font_id, size, 0).width);
+    return .{ .count = wrapped.count, .truncated = true, .widest = widest };
 }
 
 pub fn utf8Floor(s: []const u8, max_idx: usize) usize {
@@ -161,6 +204,14 @@ fn ellipsisPrefixLen(empty: TextAtlas.LineMeasure, s: []const u8, max_w: f32) us
     return best;
 }
 
+fn ellipsize(allocator: std.mem.Allocator, empty: TextAtlas.LineMeasure, s: []const u8, max_w: f32) []const u8 {
+    const best = ellipsisPrefixLen(empty, s, max_w);
+    const out = allocator.alloc(u8, best + ELLIPSIS.len) catch return ELLIPSIS;
+    @memcpy(out[0..best], s[0..best]);
+    @memcpy(out[best..], ELLIPSIS);
+    return out;
+}
+
 /// Shrinks `size` toward `min_size` (2 px steps) until `s` fits `max_w`, then ellipsizes on a
 /// UTF-8 boundary in a single O(L) linear pass. The result never measures wider than `max_w` with
 /// `TextAtlas.measureText` unless even a lone ellipsis does.
@@ -176,11 +227,7 @@ pub fn fitText(
     const fit = largestFittingSize(atlas, s, font_id, size, min_size, max_w);
     if (fit.width <= max_w) return .{ .text = s, .size = fit.size };
 
-    const best = ellipsisPrefixLen(atlas.lineMeasure(font_id, fit.size, 0), s, max_w);
-    const out = allocator.alloc(u8, best + ELLIPSIS.len) catch return .{ .text = ELLIPSIS, .size = fit.size };
-    @memcpy(out[0..best], s[0..best]);
-    @memcpy(out[best..], ELLIPSIS);
-    return .{ .text = out, .size = fit.size };
+    return .{ .text = ellipsize(allocator, atlas.lineMeasure(font_id, fit.size, 0), s, max_w), .size = fit.size };
 }
 
 test "utf8Floor never splits multi-byte UTF-8 codepoints" {
@@ -275,4 +322,62 @@ test "fixed-pitch lines measure the same whole or extended word by word" {
             try std.testing.expect(atlas.measureText(text[begin..stop], 0, 10, 0).width > max_w);
         };
     }
+}
+
+test "clampLines borrows complete lines and only allocates the final truncated line" {
+    var faces = [_]atlas_mod.BakedFace{testFace(10, 8, true)};
+    var kern = [_][atlas_mod.KERN_N * atlas_mod.KERN_N]i16{@splat(0)};
+    var lut: [65]u8 = @splat(0);
+    const atlas = testAtlas(&faces, &kern, &lut, false);
+    var storage: [5]u8 = undefined; // exactly enough for 'é…'
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const allocator = fixed.allocator();
+
+    var lines: [2][]const u8 = undefined;
+    const complete = "  ab  é-  ";
+    try std.testing.expectEqual(ClampResult{ .count = 2, .truncated = false, .widest = 20 }, clampLines(allocator, &atlas, complete, 0, 10, 20.5, &lines));
+    try std.testing.expectEqual(complete[2..].ptr, lines[0].ptr);
+    try std.testing.expectEqual(complete[6..].ptr, lines[1].ptr);
+    try std.testing.expectEqual(@as(usize, 0), fixed.end_index);
+
+    const excess = "ab é- xy";
+    try std.testing.expectEqual(ClampResult{ .count = 2, .truncated = true, .widest = 20 }, clampLines(allocator, &atlas, excess, 0, 10, 20.5, &lines));
+    try std.testing.expectEqual(excess.ptr, lines[0].ptr);
+    try std.testing.expectEqualStrings("é…", lines[1]);
+    try std.testing.expectEqual(storage.len, fixed.end_index);
+}
+
+test "clampLines handles no slots, blank text, and a single overlong word" {
+    var faces = [_]atlas_mod.BakedFace{testFace(10, 8, false)};
+    var kern = [_][atlas_mod.KERN_N * atlas_mod.KERN_N]i16{@splat(0)};
+    kern[0][('T' - 32) * atlas_mod.KERN_N + '.' - 32] = -4;
+    var lut: [65]u8 = @splat(0);
+    const atlas = testAtlas(&faces, &kern, &lut, true);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var lines: [1][]const u8 = undefined;
+
+    try std.testing.expectEqual(ClampResult{ .count = 0, .truncated = true, .widest = 0 }, clampLines(alloc, &atlas, "ab", 0, 10, 20, &.{}));
+    for ([_][]const u8{ "", "   " }) |blank| {
+        try std.testing.expectEqual(ClampResult{ .count = 0, .truncated = false, .widest = 0 }, clampLines(alloc, &atlas, blank, 0, 10, 20, &lines));
+    }
+    const word = "éTabc";
+    try std.testing.expectEqual(ClampResult{ .count = 1, .truncated = true, .widest = 24 }, clampLines(alloc, &atlas, word, 0, 10, 24.5, &lines));
+    try std.testing.expectEqualStrings("éT…", lines[0]);
+    try std.testing.expectEqual(ClampResult{ .count = 1, .truncated = true, .widest = 8 }, clampLines(alloc, &atlas, word, 0, 10, 7, &lines));
+    try std.testing.expectEqualStrings("…", lines[0]);
+}
+
+test "wrapWords repairs incomplete UTF-8 before appending the next word" {
+    var faces = [_]atlas_mod.BakedFace{testFace(10, 8, true)};
+    var kern = [_][atlas_mod.KERN_N * atlas_mod.KERN_N]i16{@splat(0)};
+    var lut: [65]u8 = @splat(0);
+    const atlas = testAtlas(&faces, &kern, &lut, false);
+    const malformed = "a\xf0\xe2 b\xf0\x80 \xf0a\xe2\xa0 c";
+    var lines: [3][]const u8 = undefined;
+    const wrapped = wrapWords(&atlas, malformed, 0, 10, 200, &lines);
+    try std.testing.expectEqual(@as(usize, 1), wrapped.count);
+    try std.testing.expectEqualStrings(malformed, lines[0]);
+    try std.testing.expectEqual(atlas.measureText(malformed, 0, 10, 0).width, wrapped.widest);
 }

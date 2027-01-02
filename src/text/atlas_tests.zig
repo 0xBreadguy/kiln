@@ -4,6 +4,63 @@ const text = kiln.text;
 
 const DEMO_ATLAS = @embedFile("demo_atlas");
 const HIDPI_ATLAS = @embedFile("hidpi_atlas");
+const EXTRA_ATLAS = @embedFile("extra_atlas");
+
+test "baker adds sorted extra codepoints to each face and aliases unsupported glyphs" {
+    const allocator = std.testing.allocator;
+    const header = (try text.atlas.parseAtlasBlob(EXTRA_ATLAS)).header;
+    try std.testing.expectEqual(text.atlas.ATLAS_FLAG_EXTRA_CODEPOINTS, header.flags);
+    try std.testing.expectEqual(@as(u32, 5), header.extra_codepoint_count);
+    try std.testing.expectEqual(@as(u32, 0), (try text.atlas.parseAtlasBlob(DEMO_ATLAS)).header.flags);
+
+    const atlas = try text.atlas.TextAtlas.init(allocator, EXTRA_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    try std.testing.expectEqualSlices(u32, &.{ '→', '−', '⌘', '✓', '🍞' }, atlas.extra_codepoints);
+    try std.testing.expectEqual(@as(usize, 329), text.atlas.GLYPHS_PER_FACE);
+    try std.testing.expectEqual(@as(usize, 3), atlas.faces.len);
+    for (atlas.faces) |face| try std.testing.expectEqual(@as(usize, 5), face.extra_glyphs.len);
+
+    var glyphs: std.ArrayList(text.atlas.GlyphInstance) = .empty;
+    defer glyphs.deinit(allocator);
+    for ([_]f32{ 1, 2 }) |dpr| {
+        const face = atlas.pickFaceForDpr(0, 16, dpr).face;
+        try std.testing.expectEqual(16 * dpr, face.px);
+        const sample = "?→−⌘✓🍞☃";
+        glyphs.clearRetainingCapacity();
+        _ = atlas.appendGlyphInstancesBoundedDpr(allocator, &glyphs, sample, 0, 0, 16, 0, 16, 0, @splat(255), dpr);
+        try std.testing.expectEqual(@as(usize, 7), glyphs.items.len);
+        for (glyphs.items[1..4], face.extra_glyphs[0..3]) |instance, metric| {
+            try std.testing.expectEqual([4]f32{ metric.u0, metric.v0, metric.u1, metric.v1 }, instance.uv);
+            try std.testing.expect(!std.meta.eql(instance.uv, glyphs.items[0].uv));
+        }
+        // None of the bundled fonts have a checkmark or bread glyph.
+        for (glyphs.items[4..]) |instance| try std.testing.expectEqual(glyphs.items[0].uv, instance.uv);
+    }
+    try std.testing.expectEqual(atlas.measureText("????", 0, 16, 0).width, atlas.measureText("?✓🍞☃", 0, 16, 0).width);
+    const context: ?*anyopaque = atlas;
+    const rawMeasure = text.atlas.TextAtlas.measureCallback;
+    const sum = rawMeasure("A", 1, 16, 0, context).width + rawMeasure("→", 1, 16, 0, context).width + rawMeasure("V", 1, 16, 0, context).width;
+    try std.testing.expectApproxEqAbs(sum, rawMeasure("A→V", 1, 16, 0, context).width, 0.001);
+}
+
+test "clampLines wraps and ellipsizes baked glyphs at fractional widths" {
+    const allocator = std.testing.allocator;
+    const atlas = try text.atlas.TextAtlas.init(allocator, EXTRA_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    const str = "→−⌘ →−⌘, →−⌘ →−⌘";
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var lines: [2][]const u8 = undefined;
+    const width = atlas.measureText("→−⌘…", 0, 16, 0).width;
+    const clamped = text.wrap.clampLines(arena.allocator(), atlas, str, 0, 16, width + 0.25, &lines);
+    try std.testing.expectEqual(@as(usize, 2), clamped.count);
+    try std.testing.expect(clamped.truncated);
+    try std.testing.expectEqualStrings("→−⌘", lines[0]);
+    try std.testing.expectEqual(str.ptr, lines[0].ptr);
+    try std.testing.expectEqualStrings("→−⌘…", lines[1]);
+    try std.testing.expectEqual(width, clamped.widest);
+    try std.testing.expectEqual(width, atlas.measureText(lines[1], 0, 16, 0).width);
+}
 
 test "FontBakeEntry.scales bakes 1x and 2x faces picked by dpr without shifting layout" {
     const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, HIDPI_ATLAS, .{ .upload = false });

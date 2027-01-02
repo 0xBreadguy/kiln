@@ -6,7 +6,7 @@
 //! untrusted third-party fonts should still be pre-sanitized with OTS or baked inside a sandbox.
 //!
 //! Usage:
-//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+//!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] [--extra-codepoints <utf8>] \
 //!       (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
 //!       [--subset <chars>] [--subset-sizes <sizes> <chars>] [--scales <s1,s2,...>] ...
 //!
@@ -322,7 +322,7 @@ fn validateSfntBounds(blob: []const u8) !void {
 }
 
 const USAGE_FMT =
-    \\usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
+    \\usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] [--extra-codepoints <utf8>] \
     \\  (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
     \\  [--subset <chars>] [--subset-sizes <sizes> <chars>] [--scales <s1,s2,...>] ...
     \\limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256
@@ -379,6 +379,26 @@ fn checkGlyphMetrics(font_path: []const u8, px: f32, cp: u21, gw: usize, gh: usi
     }
 }
 
+fn addExtraCodepoints(allocator: std.mem.Allocator, dest: *std.ArrayList(u32), chars: []const u8) !void {
+    const view = try std.unicode.Utf8View.init(chars);
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (atlas_mod.glyphIndexForCodepoint(cp) == null) try dest.append(allocator, cp);
+    }
+}
+
+fn sortExtraCodepoints(codepoints: []u32) ![]const u32 {
+    std.mem.sort(u32, codepoints, {}, std.sort.asc(u32));
+    var count: usize = 0;
+    for (codepoints) |cp| {
+        if (count != 0 and codepoints[count - 1] == cp) continue;
+        codepoints[count] = cp;
+        count += 1;
+    }
+    if (count > atlas_mod.MAX_EXTRA_CODEPOINTS) return error.TooManyExtraCodepoints;
+    return codepoints[0..count];
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -391,6 +411,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var max_h: usize = atlas_mod.DEFAULT_ATLAS_W;
     var min_space_em: f32 = 0.27;
     var fonts: std.ArrayList(FontInput) = .empty;
+    var extra: std.ArrayList(u32) = .empty;
 
     var arg_i: usize = 1;
     while (arg_i < args.len) : (arg_i += 1) {
@@ -411,6 +432,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 std.debug.print("invalid --min-space-em: {s} (expected finite float in 0..2)\n", .{v});
                 return error.InvalidArguments;
             }
+        } else if (std.mem.eql(u8, a, "--extra-codepoints")) {
+            try addExtraCodepoints(allocator, &extra, try nextArg(args, &arg_i));
         } else if (std.mem.eql(u8, a, "--font")) {
             const spec = try nextArg(args, &arg_i);
             const colon = std.mem.findScalarLast(u8, spec, ':') orelse return error.InvalidFontSpec;
@@ -460,6 +483,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return error.InvalidArguments;
     }
 
+    const extra_codepoints = try sortExtraCodepoints(extra.items);
+    const glyph_count = GLYPHS_PER_FACE + extra_codepoints.len;
     const font_count = fonts.items.len;
     const blobs = try allocator.alloc([]u8, font_count);
     const infos = try allocator.alloc(stb.stbtt_fontinfo, font_count);
@@ -519,34 +544,42 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const Rect = struct { w: u16, h: u16, pixels: []const u8, x: u16 = 0, y: u16 = 0, parent: ?struct { index: usize, dx: u16, dy: u16 } = null };
 
     const faces = try allocator.alloc(atlas_mod.BakedFace, specs.items.len);
-    const glyph_rect = try allocator.alloc([GLYPHS_PER_FACE]?usize, specs.items.len);
+    const glyph_rect = try allocator.alloc(?usize, glyph_count * faces.len);
+    @memset(glyph_rect, null);
+    const extra_metrics = try allocator.alloc(atlas_mod.GlyphMetric, extra_codepoints.len * faces.len);
     var rects: std.ArrayList(Rect) = .empty;
     var interned = std.StringHashMap(usize).init(allocator);
     var missing_glyphs: usize = 0;
 
     for (specs.items, 0..) |spec, face_idx| {
-        glyph_rect[face_idx] = @splat(null);
+        const refs = glyph_rect[face_idx * glyph_count ..][0..glyph_count];
+        const metrics = extra_metrics[face_idx * extra_codepoints.len ..][0..extra_codepoints.len];
+        const face = &faces[face_idx];
         const info = &infos[spec.font_id];
         const scale = stb.stbtt_ScaleForMappingEmToPixels(info, spec.px);
         var vm: [3]c_int = .{ 0, 0, 0 };
         stb.stbtt_GetFontVMetrics(info, &vm[0], &vm[1], &vm[2]);
-        faces[face_idx] = .{
+        face.* = .{
             .font_id = spec.font_id,
             .px = spec.px,
             .unit_scale = scale,
             .ascent = @as(f32, @floatFromInt(vm[0])) * scale,
             .descent = @as(f32, @floatFromInt(vm[1])) * scale,
             .line_gap = @as(f32, @floatFromInt(vm[2])) * scale,
+            .extra_codepoints = extra_codepoints,
+            .extra_glyphs = metrics,
         };
-        for (0..GLYPHS_PER_FACE) |gi| {
-            if (!spec.glyphs.isSet(gi)) continue;
-            const cp = atlas_mod.codepointForIndex(gi);
+        for (0..glyph_count) |gi| {
+            const base = gi < GLYPHS_PER_FACE;
+            if (base and !spec.glyphs.isSet(gi)) continue;
+            const cp = if (base) atlas_mod.codepointForIndex(gi) else @as(u21, @intCast(extra_codepoints[gi - GLYPHS_PER_FACE]));
+            const metric = if (base) &face.glyphs[gi] else &metrics[gi - GLYPHS_PER_FACE];
             var glyph_id = try findGlyphIndexChecked(info, @intCast(cp));
             if (glyph_id == 0) {
                 if (gi == atlas_mod.FALLBACK_INDEX and spec.glyphs.count() < GLYPHS_PER_FACE) return error.MissingSubsetFallback;
                 if (cp == 0xAD) {
                     // Missing soft hyphen: emit an invisible zero-advance glyph instead of '?'.
-                    faces[face_idx].glyphs[gi] = .{};
+                    metric.* = .{};
                     continue;
                 }
                 if (cp != 0xA0) missing_glyphs += 1;
@@ -560,7 +593,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const gw: usize = @intCast(@max(0, box[2] - box[0]));
             const gh: usize = @intCast(@max(0, box[3] - box[1]));
             try checkGlyphMetrics(fonts.items[spec.font_id].path, spec.px, cp, gw, gh, box[0], box[1]);
-            faces[face_idx].glyphs[gi] = .{
+            metric.* = .{
                 .xoff = @floatFromInt(box[0]),
                 .yoff = @floatFromInt(box[1]),
                 .w = @floatFromInt(gw),
@@ -579,15 +612,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     entry.value_ptr.* = rects.items.len;
                     try rects.append(allocator, .{ .w = @intCast(gw), .h = @intCast(gh), .pixels = pixels });
                 }
-                glyph_rect[face_idx][gi] = entry.value_ptr.*;
+                refs[gi] = entry.value_ptr.*;
             }
         }
         // Alias after rasterization: even slots before '?' share its exact metrics and packed rect.
         // An excluded soft hyphen keeps its default invisible, zero-advance record.
         for (0..GLYPHS_PER_FACE) |gi| {
             if (spec.glyphs.isSet(gi) or atlas_mod.codepointForIndex(gi) == 0xAD) continue;
-            faces[face_idx].glyphs[gi] = faces[face_idx].glyphs[atlas_mod.FALLBACK_INDEX];
-            glyph_rect[face_idx][gi] = glyph_rect[face_idx][atlas_mod.FALLBACK_INDEX];
+            face.glyphs[gi] = face.glyphs[atlas_mod.FALLBACK_INDEX];
+            refs[gi] = refs[atlas_mod.FALLBACK_INDEX];
         }
     }
 
@@ -701,9 +734,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const aw: f32 = @floatFromInt(atlas_w);
     const ah: f32 = @floatFromInt(atlas_height);
-    for (faces, glyph_rect) |*face, *refs| {
-        for (&face.glyphs, refs) |*g, ref| {
+    for (faces, 0..) |*face, i| {
+        const refs = glyph_rect[i * glyph_count ..][0..glyph_count];
+        const metrics = extra_metrics[i * extra_codepoints.len ..][0..extra_codepoints.len];
+        for (refs, 0..) |ref, gi| {
             const r = rects.items[ref orelse continue];
+            const g = if (gi < GLYPHS_PER_FACE) &face.glyphs[gi] else &metrics[gi - GLYPHS_PER_FACE];
             g.u0 = @as(f32, @floatFromInt(r.x)) / aw;
             g.v0 = @as(f32, @floatFromInt(r.y)) / ah;
             g.u1 = @as(f32, @floatFromInt(@as(usize, r.x) + r.w)) / aw;
@@ -739,7 +775,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (!std.mem.eql(u8, check_eac, eac)) return error.AtlasRoundTripMismatch;
     const check_faces = try allocator.alloc(atlas_mod.BakedFace, faces.len);
     const check_kern = try allocator.alloc([KERN_N * KERN_N]i16, font_count);
-    try atlas_mod.decodeAtlasMetadata(allocator, parsed, check_faces, check_kern);
+    const check_codepoints = try allocator.alloc(u32, extra_codepoints.len);
+    const check_metrics = try allocator.alloc(atlas_mod.GlyphMetric, extra_metrics.len);
+    try atlas_mod.decodeAtlasMetadataWithExtras(allocator, parsed, check_faces, check_kern, check_codepoints, check_metrics);
+    if (!std.mem.eql(u32, check_codepoints, extra_codepoints)) return error.AtlasRoundTripMismatch;
 
     var out_file = if (std.Io.Dir.path.isAbsolute(out_path.?))
         try std.Io.Dir.createFileAbsolute(io, out_path.?, .{})

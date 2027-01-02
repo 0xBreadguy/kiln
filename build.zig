@@ -16,6 +16,9 @@ pub const FontBakeEntry = struct {
     /// Comma-separated display densities to bake every size (and subset size) for. "1,2" adds native
     /// 2x faces that the renderer picks by itself on HiDPI displays; layout still uses the 1x sizes.
     scales: []const u8 = "1",
+    /// Additional UTF-8 codepoints included in every face in this atlas. Requests from all
+    /// entries are merged. Each face falls back to '?' for scalars absent from its font.
+    extra_codepoints: ?[]const u8 = null,
 };
 
 pub const BakeAtlasOptions = struct {
@@ -50,6 +53,7 @@ pub fn addBakeAtlasStep(
         if (font.subset) |chars| run.addArgs(&.{ "--subset", chars });
         for (font.subset_sizes) |sub| run.addArgs(&.{ "--subset-sizes", sub.sizes, sub.chars });
         run.addArgs(&.{ "--scales", font.scales });
+        if (font.extra_codepoints) |chars| run.addArgs(&.{ "--extra-codepoints", chars });
     }
     return out_file;
 }
@@ -189,12 +193,16 @@ pub fn build(b: *std.Build) void {
     const mono16_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_mono16_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = mono_font, .sizes = "16" },
     } });
+    const extra_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_extra_atlas.bin", .width = 512, .fonts = &.{
+        .{ .path = mono_font, .sizes = "16", .scales = "1,2", .extra_codepoints = "→✓⌘−Aé→…" },
+        .{ .path = regular_font, .sizes = "16", .extra_codepoints = "⌘\u{1F35E}" },
+    } });
     addHostTest(b, test_step, "kiln-atlas-tests", "src/text/atlas_tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
     }, &.{
         .{ "demo_atlas", demo_atlas },     .{ "mono16_atlas", mono16_atlas },
         .{ "subset_atlas", subset_atlas }, .{ "full_atlas", full_atlas },
-        .{ "hidpi_atlas", hidpi_atlas },
+        .{ "hidpi_atlas", hidpi_atlas },   .{ "extra_atlas", extra_atlas },
     });
     addHostTest(b, test_step, "kiln-property-tests", "test/property_tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
