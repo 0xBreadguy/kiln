@@ -41,10 +41,16 @@ const SdfInstance = extern struct {
     color_top: [4]u8,
     color_bottom: [4]u8,
     border_color: [4]u8,
-    glow: [4]f32,
-    params: [2]f32,
+    /// Glow RGB + strength, each divided by its `flags` scale so values above 1.0 survive.
+    glow: [4]u8,
+    glow_offset: [2]f32,
+    params: [2]f32, // glow spread, fill fraction
     fill_accent: [4]u8,
+    flags: [4]u8, // `SdfMode`, glow strength scale, glow color scale, unused
 };
+
+/// `SdfInstance.flags[0]`: what the shared rect shader evaluates for the instance.
+const SdfMode = enum(u8) { rect = 0, scrim_vertical = 1, scrim_horizontal = 2 };
 
 comptime {
     // 88 bytes is a deliberate budget (dense UIs upload thousands of these per frame) and
@@ -102,19 +108,14 @@ const SdfStyle = struct {
     col_bot: [4]u8 = .{ 0, 0, 0, 0 },
     border_col: [4]u8 = .{ 0, 0, 0, 0 },
     border_w: f32 = 0.0,
-    glow_col: [3]f32 = .{ 0, 0, 0 },
-    glow_str: f32 = 0.0,
+    glow: [4]u8 = .{ 0, 0, 0, 0 },
+    glow_scale: [2]u8 = .{ 1, 1 }, // strength, color
     glow_spread: f32 = 0.0,
+    glow_offset: [2]f32 = .{ 0, 0 },
     radii: [4]f32 = .{ 0, 0, 0, 0 },
     fill_frac: f32 = 0.0,
     fill_accent: [4]u8 = .{ 0, 0, 0, 0 },
-};
-
-const ScrimLocs = struct {
-    uRect: gl.GLint = -1,
-    uColorA: gl.GLint = -1,
-    uColorB: gl.GLint = -1,
-    uHorizontal: gl.GLint = -1,
+    mode: SdfMode = .rect,
 };
 
 const HoleLocs = struct {
@@ -135,6 +136,7 @@ const PreparedViewport = struct {
     elem_id: u32,
     logical_clip: ?viewport_mod.LogicalRect,
     hooks: viewport_mod.ViewportHooks,
+    retention: @FieldType(viewport_mod.GpuViewport, "retention"),
     ctx: viewport_mod.ViewportContext,
     result: viewport_mod.CompositeResult,
 };
@@ -340,6 +342,30 @@ const ScissorStack = struct {
     }
 };
 
+/// Distinct textures referenced by one `PassRun`; the index is the slot handed to the consumer.
+const PassTextures = struct {
+    ids: [IMAGE_SLOTS]u32 = @splat(0),
+    count: u8 = 0,
+
+    /// Writes the slot of every `tex` to `out`, adding new textures. Returns false, leaving the set
+    /// unchanged, when they do not all fit.
+    fn assign(self: *PassTextures, tex: []const u32, out: []u8) bool {
+        var next = self.*;
+        for (tex, out[0..tex.len]) |id, *slot| {
+            if (std.mem.findScalar(u32, next.ids[0..next.count], id)) |i| {
+                slot.* = @intCast(i);
+                continue;
+            }
+            if (next.count == IMAGE_SLOTS) return false;
+            next.ids[next.count] = id;
+            slot.* = next.count;
+            next.count += 1;
+        }
+        self.* = next;
+        return true;
+    }
+};
+
 const DrawSpan = struct { first: usize, end: usize };
 
 const DrawOp = union(enum) {
@@ -347,9 +373,8 @@ const DrawOp = union(enum) {
     rects: DrawSpan,
     /// Index into `image_groups`.
     images: u32,
-    pass: struct { pass: *const pass_mod.CustomPass, byte_first: usize, count: u32 },
+    pass: struct { pass: *const pass_mod.CustomPass, byte_first: usize, count: u32, textures: PassTextures },
     clip: ?[4]i32,
-    scrim: struct { box: [4]f32, sg: custom.ScrimGradient },
     hole: [4]f32,
     viewport_idx: usize,
     app_custom: struct { box: viewport_mod.LogicalRect, cb: custom.AppCustomDraw },
@@ -369,6 +394,71 @@ pub const RenderFrameParams = struct {
     headless: bool = false,
     semantics: ?*semantics_mod.SemanticTree = null,
 };
+
+/// Parameters for `Renderer.replayStableEx()` / `replayPatchedEx()`.
+pub const ReplayParams = struct {
+    /// Ignored when the last `render()` used `transparent_clear`.
+    clear_color: [4]f32,
+    /// Live clock for `CustomPass.draw` and `GpuViewport` hooks; null keeps the previous value.
+    time_secs: ?f64 = null,
+    dt_secs: ?f32 = null,
+    frame_index: ?u64 = null,
+    /// Re-run `GpuViewport.prepare()` for `.dynamic` viewports, and for `.keyed` ones without a
+    /// matching cached texture (the same rule as `render()`).
+    rerun_viewports: bool = true,
+};
+
+/// Why the retained frame cannot be replayed, see `Renderer.replayInvalidationCause()`.
+pub const InvalidationCause = enum(u8) {
+    none,
+    /// No `render()` has completed yet.
+    never_rendered,
+    /// `invalidateRetained()`.
+    explicit,
+    /// Framebuffer or logical canvas dimensions changed.
+    resize,
+    /// `setMainFbo()` switched framebuffers.
+    main_fbo,
+    /// A `.dynamic` viewport or pass; `replayStableEx()` can still replay the geometry.
+    dynamic_content,
+    /// `textures` changed after the frame recorded texture names.
+    textures_mutated,
+    /// See `Renderer.frameTruncated()`.
+    frame_truncated,
+};
+
+/// Per-frame counters filled in while installed with `Renderer.setDiagnostics()`. Every accepted
+/// `render()` / `replay*()` resets them first, so they describe the latest frame.
+pub const Diagnostics = struct {
+    /// Draw calls issued by Kiln: rect / scrim, image, and text batches, alpha holes, viewport blits.
+    engine_draws: usize = 0,
+    /// Consumer callbacks run: `CustomPass.draw`, `AppCustomDraw.draw`, `GpuViewport` `composite`.
+    consumer_draws: usize = 0,
+    /// Instance bytes copied into the frame VBO (0 on a replay without patches).
+    uploaded_vbo_bytes: usize = 0,
+    /// Non-empty batches closed while building the frame: the `flush_*` causes below, plus one when
+    /// a batch was still open at the end of the frame. Always 0 on a replay.
+    batch_flushes: usize = 0,
+    /// A primitive had to draw above one that is pending in a later lane.
+    flush_overlap: usize = 0,
+    /// The scissor changed.
+    flush_clip: usize = 0,
+    /// An instance of a different `CustomPass` was queued.
+    flush_pass_switch: usize = 0,
+    /// A pass run would have needed more than `IMAGE_TEXTURE_SLOTS` textures. Built-in images start
+    /// another draw inside the same batch instead, which only shows up in `engine_draws`.
+    flush_texture_slots: usize = 0,
+    /// An alpha hole, viewport, or `app_custom` element.
+    flush_non_batched: usize = 0,
+    /// Out of memory while indexing pending bounds.
+    flush_layer_oom: usize = 0,
+    /// Why this frame could not be (or was not) a plain `replayStable()`: the state of
+    /// `replayInvalidationCause()` when the frame started. `none` on a `render()` means the
+    /// retained frame was still valid.
+    invalidation_cause: InvalidationCause = .none,
+};
+
+const FlushCause = enum { end_of_frame, overlap, clip, pass_switch, texture_slots, non_batched, layer_oom };
 
 pub const RendererConfig = struct {
     fb_width: i32 = 1920,
@@ -416,12 +506,10 @@ pub const Renderer = struct {
     // Built-in shader programs
     prog_sdf_rect: gl.GLuint = 0,
     prog_text: gl.GLuint = 0,
-    prog_scrim: gl.GLuint = 0,
     prog_hole: gl.GLuint = 0,
     prog_blit: gl.GLuint = 0,
     prog_image: gl.GLuint = 0,
 
-    loc_scrim: ScrimLocs = .{},
     loc_hole: HoleLocs = .{},
     loc_blit: BlitLocs = .{},
 
@@ -448,12 +536,13 @@ pub const Renderer = struct {
     image_group_batch_start: usize = 0,
     image_layer: SpatialLayer = .{},
     /// `textures.revision_counter` when the retained frame was built; any later upload, removal,
-    /// or eviction may have deleted or recycled a GL texture name recorded in `image_groups`.
+    /// or eviction may have deleted or recycled a GL texture name recorded in the retained frame.
     image_revision_snapshot: u32 = 0,
     pass_bytes: std.ArrayList(u8) = .empty,
     pass_batch_pass: ?*const pass_mod.CustomPass = null,
     pass_batch_start: usize = 0,
     pass_batch_count: u32 = 0,
+    pass_batch_textures: PassTextures = .{},
     pass_layer: SpatialLayer = .{},
     draw_list: std.ArrayList(DrawOp) = .empty,
     prepared_viewports: std.ArrayList(PreparedViewport) = .empty,
@@ -481,6 +570,9 @@ pub const Renderer = struct {
     image_draws: usize = 0,
     pass_draws: usize = 0,
     has_retained_frame: bool = false,
+    /// Why `has_retained_frame` is false (the first cause wins); meaningless while it is true.
+    lost_frame_cause: InvalidationCause = .never_rendered,
+    diagnostics: ?*Diagnostics = null,
     /// See `frameTruncated()`.
     frame_truncated: bool = false,
     has_dynamic_viewport: bool = false,
@@ -557,7 +649,6 @@ pub const Renderer = struct {
 
         self.prog_sdf_rect = try self.program_cache.link(shaders.SDF_RECT_VERT_SRC, shaders.SDF_RECT_FRAG_SRC);
         self.prog_text = try self.program_cache.link(shaders.TEXT_VERT_SRC, shaders.TEXT_FRAG_SRC);
-        self.prog_scrim = try self.program_cache.linkQuad(shaders.SCRIM_FRAG_SRC);
         self.prog_hole = try self.program_cache.linkQuad(shaders.ALPHA_HOLE_FRAG_SRC);
         self.prog_blit = try self.program_cache.linkQuad(shaders.VIEWPORT_BLIT_FRAG_SRC);
         self.prog_image = try self.program_cache.link(shaders.IMAGE_VERT_SRC, shaders.IMAGE_FRAG_SRC);
@@ -577,9 +668,9 @@ pub const Renderer = struct {
 
         // Triple-buffered frame VBO ring + instanced text, SDF rect & image VAOs
         gl.glGenBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
-        initInstanceVao(text_mod.GlyphInstance, &self.text_vao, self.caps.separate_vertex_bindings);
-        initInstanceVao(SdfInstance, &self.rect_vao, self.caps.separate_vertex_bindings);
-        initInstanceVao(ImageInstance, &self.image_vao, self.caps.separate_vertex_bindings);
+        pass_mod.initVao(text_mod.GlyphInstance, &self.text_vao, self.caps.separate_vertex_bindings);
+        pass_mod.initVao(SdfInstance, &self.rect_vao, self.caps.separate_vertex_bindings);
+        pass_mod.initVao(ImageInstance, &self.image_vao, self.caps.separate_vertex_bindings);
         gl.glBindVertexArray(0);
 
         var saved_fbo: gl.GLint = 0;
@@ -597,7 +688,7 @@ pub const Renderer = struct {
     pub fn setMainFbo(self: *Renderer, fbo: gl.GLuint) void {
         if (self.main_fbo == fbo) return;
         self.main_fbo = fbo;
-        self.invalidateRetained();
+        self.dropRetained(.main_fbo);
     }
 
     pub fn deinit(self: *Renderer) void {
@@ -611,7 +702,7 @@ pub const Renderer = struct {
         self.active_teardowns.deinit(self.allocator);
 
         if (gl_valid) {
-            for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
+            for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
             }
             if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
@@ -855,7 +946,11 @@ pub const Renderer = struct {
         if (self.busy("render")) return;
         self.in_frame = true;
         defer self.in_frame = false;
+        const retained_dims = .{ self.fb_w, self.fb_h, self.logical_w, self.logical_h };
+        const cause = self.replayInvalidationCause();
         self.resetFrameState(params);
+        const resized = !std.meta.eql(retained_dims, .{ self.fb_w, self.fb_h, self.logical_w, self.logical_h });
+        self.beginDiagnostics(if (cause == .none and resized) .resize else cause);
         // `emit` and viewport hooks may replace or evict textures that earlier draws of this frame use.
         self.textures.beginFrameDeferDeletes();
         defer self.textures.flushDeferredDeletes(true);
@@ -876,11 +971,11 @@ pub const Renderer = struct {
         self.image_revision_snapshot = self.textures.revision_counter;
         self.frame_open = true;
         self.walkClayCommands(list);
-        self.flushBatches();
+        self.flushFor(.end_of_frame);
         self.frame_open = false;
         // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
         if (self.emit_ran) self.restoreBaselineGlState();
-        self.submitFrame(true, false);
+        self.submitFrame(true, false, false);
         self.setScissor(false);
     }
 
@@ -900,6 +995,7 @@ pub const Renderer = struct {
         self.pass_batch_pass = null;
         self.pass_batch_start = 0;
         self.pass_batch_count = 0;
+        self.pass_batch_textures = .{};
         self.text_batch_start = 0;
         self.rect_batch_start = 0;
         self.pending_clip = null;
@@ -968,10 +1064,26 @@ pub const Renderer = struct {
     /// `CustomPass.draw` reruns with the same `PassRun` and `frame.replay == true`. Check
     /// `retainedFrameValid()` first: calls before the first `render()` or after
     /// `invalidateRetained()` / `resize()` / `setMainFbo()` are ignored, and if textures changed
-    /// since the frame was built, built-in image draws are skipped rather than sampling a stale GL
-    /// texture name (consumer `CustomPass.draw` callbacks still run if the gate is bypassed).
+    /// since the frame was built, draws that recorded texture names (built-in images and pass runs
+    /// from `queuePassInstanceTextured`) are skipped rather than sampling a stale GL texture name.
+    /// Other `CustomPass.draw` callbacks still run if the gate is bypassed.
     pub fn replayStable(self: *Renderer, clear_color: [4]f32) void {
-        self.replay("replayStable", clear_color, false);
+        self.replay("replayStable", .{ .clear_color = clear_color, .rerun_viewports = false }, false);
+    }
+
+    /// `replayStable()` with a live clock, for frames whose layout did not change but whose
+    /// viewports or passes animate. Re-runs `GpuViewport.prepare()` with the retained layout box
+    /// before `main_fbo` is cleared, and hands the new clock to `GpuViewport` hooks and
+    /// `CustomPass.draw`. `CustomPass.emit` and `GpuViewport.describe` do not rerun.
+    /// Gate it on `retainedGeometryValid()` instead of `retainedFrameValid()`.
+    pub fn replayStableEx(self: *Renderer, params: ReplayParams) void {
+        self.replay("replayStableEx", params, false);
+    }
+
+    /// Drops the cached result of the `.keyed` `GpuViewport` with this id, so the next `render()` or
+    /// `replay*Ex()` runs its `prepare()` again even though its key did not change.
+    pub fn invalidateViewport(self: *Renderer, id: u32) void {
+        if (self.findCachedViewport(id)) |idx| _ = self.cached_viewports.swapRemove(idx);
     }
 
     /// Marks the retained frame invalid so `retainedFrameValid()` returns `false` until the next
@@ -979,8 +1091,31 @@ pub const Renderer = struct {
     /// safe to call from inside `render()` callbacks (e.g. `CustomPass.emit` / `draw`) to mark the
     /// current frame non-replayable.
     pub fn invalidateRetained(self: *Renderer) void {
+        self.dropRetained(.explicit);
+    }
+
+    fn dropRetained(self: *Renderer, cause: InvalidationCause) void {
+        if (self.has_retained_frame) self.lost_frame_cause = cause;
         self.has_retained_frame = false;
         self.rects_dirty = false;
+    }
+
+    /// Why `retainedFrameValid()` is false between frames, or `.none` when it is true.
+    /// `.none` and `.dynamic_content` are exactly the cases where `retainedGeometryValid()` holds.
+    pub fn replayInvalidationCause(self: *const Renderer) InvalidationCause {
+        if (!self.has_retained_frame) return self.lost_frame_cause;
+        if (self.texturesStale()) return .textures_mutated;
+        return if (self.hasDynamicContent()) .dynamic_content else .none;
+    }
+
+    /// Installs (or with null removes) per-frame counters. `diag` must outlive its installation.
+    /// While null, the renderer does no diagnostic work beyond one branch per draw call or flush.
+    pub fn setDiagnostics(self: *Renderer, diag: ?*Diagnostics) void {
+        self.diagnostics = diag;
+    }
+
+    fn beginDiagnostics(self: *Renderer, cause: InvalidationCause) void {
+        if (self.diagnostics) |d| d.* = .{ .invalidation_cause = cause };
     }
 
     /// True when the last `render()` had to drop content: a per-frame buffer could not grow (out of
@@ -993,6 +1128,7 @@ pub const Renderer = struct {
     noinline fn markTruncated(self: *Renderer) void {
         @branchHint(.cold);
         self.frame_truncated = true;
+        if (self.has_retained_frame) self.lost_frame_cause = .frame_truncated;
         self.has_retained_frame = false;
     }
 
@@ -1010,7 +1146,7 @@ pub const Renderer = struct {
         if (new_fb_w == self.fb_w and new_fb_h == self.fb_h and
             new_lw == self.logical_w and new_lh == self.logical_h) return;
         self.setDimensions(new_fb_w, new_fb_h, new_lw, new_lh);
-        self.invalidateRetained();
+        self.dropRetained(.resize);
     }
 
     /// True when the retained frame contains content that must be rebuilt every frame
@@ -1026,19 +1162,25 @@ pub const Renderer = struct {
     /// `draw`-bearing `CustomPass`) and `textures` has changed since (any upload, removal, or
     /// eviction), or when it was truncated (`frameTruncated()`): call `render()` again instead.
     pub fn retainedFrameValid(self: *const Renderer) bool {
-        if (!self.has_retained_frame or self.in_frame or self.hasDynamicContent()) return false;
-        return !self.texturesStale();
+        return !self.hasDynamicContent() and self.retainedGeometryValid();
+    }
+
+    /// Looser than `retainedFrameValid()`: true while the retained layout geometry and the textures
+    /// it references are still valid, even when the frame has `.dynamic` viewports or passes. Gate
+    /// `replayStableEx()` / `replayPatchedEx()` on it. A `.dynamic` `CustomPass` replays the
+    /// instances it last emitted, so call `render()` if its `emit` itself is what changes.
+    pub fn retainedGeometryValid(self: *const Renderer) bool {
+        return self.has_retained_frame and !self.in_frame and !self.texturesStale();
     }
 
     fn texturesStale(self: *const Renderer) bool {
-        return self.has_texture_deps and self.textures.revision_counter != self.image_revision_snapshot;
+        return self.has_texture_deps and self.texturesMutated();
     }
 
-    /// Narrower than `texturesStale()`: `submitFrame` skips only Kiln-owned built-in `.images`
-    /// draws (whose raw GL texture names were recorded in `image_groups`), whereas consumer
-    /// `CustomPass.draw` callbacks still execute if a caller bypasses `retainedFrameValid()`.
-    fn imagesStale(self: *const Renderer) bool {
-        return self.image_groups.items.len != 0 and self.textures.revision_counter != self.image_revision_snapshot;
+    /// True once GL texture names recorded in the draw list may be dead: a replay then skips the
+    /// draws that name them (`.images` and textured `.pass` runs).
+    fn texturesMutated(self: *const Renderer) bool {
+        return self.textures.revision_counter != self.image_revision_snapshot;
     }
 
     /// Rejects a call that arrived while a frame is being built or submitted (for example
@@ -1100,38 +1242,100 @@ pub const Renderer = struct {
         self.drawImage(box, image, tint, radii);
     }
 
+    /// True when any part of `box` lies inside the active Clay clip and the canvas. Lets
+    /// `CustomPass.emit` skip the work for offscreen elements; the `queue*` calls cull by themselves.
+    pub fn isVisible(self: *const Renderer, box: viewport_mod.LogicalRect) bool {
+        return box.w > 0.0 and box.h > 0.0 and !self.isClipped(Bounds.fromLogical(box));
+    }
+
     /// Queues `instance` (one or more whole `pass.instance_stride`-byte instances) for `pass`.
     /// `bounds` is the logical area the instances can touch: it drives clip culling and
     /// overlap-aware batching, so it must cover everything `pass.draw` will paint for them.
     /// Instances of the same `pass` merge into one `PassRun` until paint order forces a split.
     pub fn queuePassInstance(self: *Renderer, pass: *const pass_mod.CustomPass, bounds: viewport_mod.LogicalRect, instance: []const u8) void {
-        if (!self.frameOpen("queuePassInstance")) return;
+        _ = self.queuePassInstanceChecked(pass, bounds, instance);
+    }
+
+    /// `queuePassInstance()` that reports whether the instances were accepted. False when they were
+    /// culled by the clip, dropped out of memory, or rejected as a caller error.
+    pub fn queuePassInstanceChecked(self: *Renderer, pass: *const pass_mod.CustomPass, box: viewport_mod.LogicalRect, instance_bytes: []const u8) bool {
+        const b = self.passBounds("queuePassInstance", pass, box, instance_bytes) orelse return false;
+        return self.appendPassInstance(pass, b, instance_bytes, &.{}, &.{});
+    }
+
+    /// Queues instances that sample up to 8 textures from `self.textures`. Each `tex_keys[i]` is
+    /// resolved to a slot `0..7` of the current `PassRun`, written to `out_slots[i]`; a run that
+    /// would need more than 8 distinct textures is split automatically. Kiln binds slot `n` to
+    /// texture unit `1 + n` before calling `pass.draw`.
+    ///
+    /// `out_slots` is written before `instance_bytes` is copied, so point it at the slot field of
+    /// the instance itself:
+    ///
+    ///     var inst = Instance{ .rect = ..., .slots = undefined };
+    ///     _ = r.queuePassInstanceTextured(pass, box, std.mem.asBytes(&inst), &.{ "a", "b" }, inst.slots[0..2]);
+    ///
+    /// Returns false, queueing nothing, when the box is culled, a key is unknown, memory ran out, or
+    /// the arguments are invalid (more than 8 keys, or `out_slots` shorter than `tex_keys`).
+    pub fn queuePassInstanceTextured(
+        self: *Renderer,
+        pass: *const pass_mod.CustomPass,
+        box: viewport_mod.LogicalRect,
+        instance_bytes: []const u8,
+        tex_keys: []const []const u8,
+        out_slots: []u8,
+    ) bool {
+        const b = self.passBounds("queuePassInstanceTextured", pass, box, instance_bytes) orelse return false;
+        if (tex_keys.len > IMAGE_SLOTS or out_slots.len < tex_keys.len) {
+            misuse("queuePassInstanceTextured() ignored: needs at most 8 tex_keys and one out_slots byte per key");
+            return false;
+        }
+        // Even an unresolved key is a dependency: uploading it later must invalidate the replay.
+        self.has_texture_deps = true;
+        var ids: [IMAGE_SLOTS]u32 = undefined;
+        for (tex_keys, ids[0..tex_keys.len]) |key, *id| {
+            id.* = (self.textures.lookup(key) orelse return false).tex_id;
+        }
+        return self.appendPassInstance(pass, b, instance_bytes, ids[0..tex_keys.len], out_slots);
+    }
+
+    /// Validates a pass submission. Null when it must not be queued (misuse or culled).
+    fn passBounds(self: *const Renderer, comptime what: []const u8, pass: *const pass_mod.CustomPass, box: viewport_mod.LogicalRect, bytes: []const u8) ?Bounds {
+        if (!self.frameOpen(what)) return null;
         const stride: usize = pass.instance_stride;
         if (stride == 0 or stride % 4 != 0 or pass.draw == null) {
-            misuse("queuePassInstance() ignored: pass needs a draw callback and an instance_stride that is a non-zero multiple of 4");
-            return;
+            misuse(what ++ "() ignored: pass needs a draw callback and an instance_stride that is a non-zero multiple of 4");
+            return null;
         }
-        if (instance.len == 0 or instance.len % stride != 0) {
-            misuse("queuePassInstance() ignored: instance length is not a whole number of instance_stride bytes");
-            return;
+        if (bytes.len == 0 or bytes.len % stride != 0) {
+            misuse(what ++ "() ignored: instance length is not a whole number of instance_stride bytes");
+            return null;
         }
-        if (bounds.w <= 0.0 or bounds.h <= 0.0) return;
-        const b = Bounds.fromLogical(bounds);
-        if (self.isClipped(b)) return;
+        return if (self.isVisible(box)) Bounds.fromLogical(box) else null;
+    }
+
+    fn appendPassInstance(self: *Renderer, pass: *const pass_mod.CustomPass, b: Bounds, bytes: []const u8, tex: []const u32, out_slots: []u8) bool {
         if (pass.retention == .dynamic) self.has_dynamic_pass = true;
         self.has_texture_deps = true;
 
         // One pass pointer per batch; text already pending under this instance must draw first.
         if (self.pass_batch_pass) |active| {
-            if (active != pass) self.flushBatches();
+            if (active != pass) self.flushFor(.pass_switch);
         }
         const mask = self.boundsTileMask(b);
-        if (self.text_layer.overlaps(b, mask)) self.flushBatches();
-
-        self.pass_bytes.appendSlice(self.allocator, instance) catch return self.markTruncated();
+        if (self.text_layer.overlaps(b, mask)) self.flushFor(.overlap);
+        self.pass_bytes.ensureUnusedCapacity(self.allocator, bytes.len) catch {
+            self.markTruncated();
+            return false;
+        };
+        if (!self.pass_batch_textures.assign(tex, out_slots)) {
+            self.flushFor(.texture_slots);
+            _ = self.pass_batch_textures.assign(tex, out_slots); // at most 8 always fit an empty run
+        }
+        self.pass_bytes.appendSliceAssumeCapacity(bytes);
         self.pass_batch_pass = pass;
-        self.pass_batch_count += @intCast(instance.len / stride);
-        if (!self.pass_layer.insert(self.allocator, b, mask)) self.flushBatches();
+        self.pass_batch_count += @intCast(bytes.len / pass.instance_stride);
+        if (!self.pass_layer.insert(self.allocator, b, mask)) self.flushFor(.layer_oom);
+        return true;
     }
 
     /// Returns the retained `SdfInstance` slot index for a Clay element ID from the last `render()`,
@@ -1177,10 +1381,26 @@ pub const Renderer = struct {
     /// Clay layout and batch construction) and replays the retained GPU draw list, preserving
     /// `transparent_clear` from the last `render()`.
     pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
-        self.replay("replayPatched", clear_color, true);
+        self.replay("replayPatched", .{ .clear_color = clear_color, .rerun_viewports = false }, true);
     }
 
-    fn replay(self: *Renderer, comptime what: []const u8, clear_color: [4]f32, comptime patch: bool) void {
+    /// `replayPatched()` with a live clock and viewport reruns, see `replayStableEx()`.
+    pub fn replayPatchedEx(self: *Renderer, params: ReplayParams) void {
+        self.replay("replayPatchedEx", params, true);
+    }
+
+    /// Moves the retained viewports to the current frame clock and, when asked, runs the `prepare()`
+    /// of those without a reusable result. Their layout boxes cannot have changed since `render()`.
+    fn refreshViewports(self: *Renderer, rerun: bool) void {
+        for (self.prepared_viewports.items) |*vp| {
+            vp.ctx.time_secs = self.frame_time_secs;
+            vp.ctx.dt_secs = self.frame_dt_secs;
+            vp.ctx.frame_index = self.frame_index;
+            if (rerun) vp.result = self.resolveViewportComposite(.{ .id = vp.id, .hooks = vp.hooks, .retention = vp.retention }, vp.ctx);
+        }
+    }
+
+    fn replay(self: *Renderer, comptime what: []const u8, params: ReplayParams, comptime patch: bool) void {
         if (self.busy(what)) return;
         if (!self.has_retained_frame) {
             misuse(what ++ "() ignored: no valid retained frame; call render() first");
@@ -1188,8 +1408,18 @@ pub const Renderer = struct {
         }
         self.in_frame = true;
         defer self.in_frame = false;
+        self.beginDiagnostics(self.replayInvalidationCause());
+        if (params.time_secs) |t| self.frame_time_secs = t;
+        if (params.dt_secs) |dt| self.frame_dt_secs = dt;
+        if (params.frame_index) |i| self.frame_index = i;
+        // Viewport hooks and `CustomPass.draw` may replace textures that retained draws still name:
+        // those stay alive until this replay ends, so only earlier changes make the names stale.
+        self.textures.beginFrameDeferDeletes();
+        defer self.textures.flushDeferredDeletes(true);
+        const skip_textured = self.texturesMutated();
         // The host may have run any GL between frames (texture uploads, its own scissor, ...).
         self.restoreBaselineGlState();
+        self.refreshViewports(params.rerun_viewports);
         const reupload = patch and self.rects_dirty and self.rect_instances.items.len > 0;
         if (reupload) {
             // Rotate the ring when no CustomPass depends on the prior PassRun.vbo name;
@@ -1200,12 +1430,9 @@ pub const Renderer = struct {
             }
             self.rects_dirty = false;
         }
-        self.clear(clear_color, self.last_transparent_clear);
+        self.clear(params.clear_color, self.last_transparent_clear);
         self.setBlend(true);
-        // `CustomPass.draw` reruns here and may replace textures that later retained draws still name.
-        self.textures.beginFrameDeferDeletes();
-        defer self.textures.flushDeferredDeletes(true);
-        self.submitFrame(reupload, true);
+        self.submitFrame(reupload, true, skip_textured);
         self.setScissor(false);
     }
 
@@ -1277,6 +1504,7 @@ pub const Renderer = struct {
             .elem_id = elem_id,
             .logical_clip = logical_clip,
             .hooks = gv.hooks,
+            .retention = gv.retention,
             .ctx = vp_ctx,
             .result = result,
         }) catch self.markTruncated();
@@ -1375,7 +1603,7 @@ pub const Renderer = struct {
     fn queueCustom(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, elem: *const custom.CustomElement, next_vp_idx: *usize) void {
         switch (elem.kind) {
             .sdf_rect => self.drawSdfRect(bb, elem_id, sdfStyleFromCustom(elem.payload.sdf_rect)),
-            .scrim => self.queueDraw(.{ .scrim = .{ .box = .{ bb.x, bb.y, bb.width, bb.height }, .sg = elem.payload.scrim } }),
+            .scrim => self.drawScrim(bb, elem_id, elem.payload.scrim),
             .alpha_hole => if (elem.payload.alpha_hole.active) self.queueDraw(.{ .hole = .{ bb.x, bb.y, bb.width, bb.height } }),
             .gpu_viewport => {
                 // Same paint order as `prepareViewports()`, minus any entry it had to drop.
@@ -1436,7 +1664,7 @@ pub const Renderer = struct {
     }
 
     fn queueDraw(self: *Renderer, op: DrawOp) void {
-        self.flushBatches();
+        self.flushFor(if (op == .clip) .clip else .non_batched);
         self.appendDrawOp(op);
     }
 
@@ -1450,14 +1678,14 @@ pub const Renderer = struct {
             const mask = self.boundsTileMask(bounds);
             const hollow = self.text_layer.extent != null and s.col_top[3] == 0 and
                 s.col_bot[3] == 0 and
-                s.glow_str <= 0.001 and
+                s.glow[3] == 0 and
                 s.fill_frac <= 0.001 and
                 s.border_w > 0.0;
             const hits_text = if (hollow)
                 self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds, mask)
             else
                 self.text_layer.overlaps(bounds, mask);
-            if (hits_text or self.image_layer.overlaps(bounds, mask) or self.pass_layer.overlaps(bounds, mask)) self.flushBatches();
+            if (hits_text or self.image_layer.overlaps(bounds, mask) or self.pass_layer.overlaps(bounds, mask)) self.flushFor(.overlap);
         }
 
         if (self.rect_instances.items.len == self.rect_instances.capacity) {
@@ -1473,9 +1701,11 @@ pub const Renderer = struct {
             .color_top = s.col_top,
             .color_bottom = s.col_bot,
             .border_color = s.border_col,
-            .glow = .{ s.glow_col[0], s.glow_col[1], s.glow_col[2], s.glow_str },
+            .glow = s.glow,
+            .glow_offset = s.glow_offset,
             .params = .{ s.glow_spread, s.fill_frac },
             .fill_accent = s.fill_accent,
+            .flags = .{ @backingInt(s.mode), s.glow_scale[0], s.glow_scale[1], 0 },
         });
         self.rect_elem_ids.appendAssumeCapacity(elem_id);
     }
@@ -1557,11 +1787,27 @@ pub const Renderer = struct {
     }
 
     fn drawSdfRect(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, s: SdfStyle) void {
-        const margin: f32 = if (s.glow_str > 0.001) @max(s.glow_spread, 4.0) else 1.5;
-        const rect = [4]f32{ bb.x - margin, bb.y - margin, bb.width + margin * 2.0, bb.height + margin * 2.0 };
+        var margin: f32 = 1.5;
+        if (s.glow[3] != 0) {
+            margin = @max(s.glow_spread, 4.0);
+            // The falloff reaches zero at 1.15x the spread. A centred glow keeps its tighter quad.
+            if (s.glow_offset[0] != 0.0 or s.glow_offset[1] != 0.0) margin *= 1.15;
+        }
+        const rect = sdfQuad(bb, margin, s.glow_offset);
         const bounds = Bounds.fromRect(rect);
         if (self.isClipped(bounds)) return;
         self.pushSdfInstance(rect, bounds, bb, elem_id, margin, s);
+    }
+
+    /// Scrims share the rect lane: one more `SdfInstance` with hard edges and no margin.
+    fn drawScrim(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, sg: custom.ScrimGradient) void {
+        if (!self.isVisible(boxRect(bb))) return;
+        const rect = [4]f32{ bb.x, bb.y, bb.width, bb.height };
+        self.pushSdfInstance(rect, Bounds.fromRect(rect), bb, elem_id, 0.0, .{
+            .col_top = floatColorU8(sg.color_top),
+            .col_bot = floatColorU8(sg.color_bottom),
+            .mode = if (sg.horizontal) .scrim_horizontal else .scrim_vertical,
+        });
     }
 
     fn drawText(self: *Renderer, str: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, color: [4]u8) void {
@@ -1580,7 +1826,7 @@ pub const Renderer = struct {
             self.text_instances.shrinkRetainingCapacity(first);
             return;
         }
-        if (!self.text_layer.insert(self.allocator, ink, self.boundsTileMask(ink))) self.flushBatches();
+        if (!self.text_layer.insert(self.allocator, ink, self.boundsTileMask(ink))) self.flushFor(.layer_oom);
     }
 
     fn drawImage(self: *Renderer, box: viewport_mod.LogicalRect, image: custom.Image, tint: [4]u8, radii: [4]f32) void {
@@ -1595,7 +1841,7 @@ pub const Renderer = struct {
         // Images are the second lane: pending pass instances or text under this image draw first.
         const mask = self.boundsTileMask(bounds);
         if (self.pass_layer.overlaps(bounds, mask) or self.text_layer.overlaps(bounds, mask)) {
-            self.flushBatches();
+            self.flushFor(.overlap);
         }
 
         const inst_idx: u32 = @intCast(self.image_instances.items.len);
@@ -1627,7 +1873,7 @@ pub const Renderer = struct {
             .aux = .{ slot.?, if (image.premultiplied) 255 else 0, 0, 0 },
         }) catch return self.markTruncated();
         self.image_groups.items[self.image_groups.items.len - 1].end = inst_idx + 1;
-        if (!self.image_layer.insert(self.allocator, bounds, mask)) self.flushBatches();
+        if (!self.image_layer.insert(self.allocator, bounds, mask)) self.flushFor(.layer_oom);
     }
 
     inline fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
@@ -1682,6 +1928,30 @@ pub const Renderer = struct {
         return self.text_layer.layerAnyMatch(outer, mask, &q, BorderQuery.touchesInk);
     }
 
+    /// `flushBatches()` that attributes the flush, when it closes anything, to `cause`.
+    fn flushFor(self: *Renderer, cause: FlushCause) void {
+        if (self.diagnostics) |d| if (self.batchPending()) {
+            d.batch_flushes += 1;
+            switch (cause) {
+                .end_of_frame => {},
+                .overlap => d.flush_overlap += 1,
+                .clip => d.flush_clip += 1,
+                .pass_switch => d.flush_pass_switch += 1,
+                .texture_slots => d.flush_texture_slots += 1,
+                .non_batched => d.flush_non_batched += 1,
+                .layer_oom => d.flush_layer_oom += 1,
+            }
+        };
+        self.flushBatches();
+    }
+
+    fn batchPending(self: *const Renderer) bool {
+        return self.rect_batch_start != self.rect_instances.items.len or
+            self.image_group_batch_start != self.image_groups.items.len or
+            self.pass_batch_pass != null or
+            self.text_batch_start != self.text_instances.items.len;
+    }
+
     /// Closes the open batch, emitting its lanes in draw order: rects, images, custom pass, text.
     fn flushBatches(self: *Renderer) void {
         const rect_end = self.rect_instances.items.len;
@@ -1702,8 +1972,10 @@ pub const Renderer = struct {
                 .pass = pass,
                 .byte_first = self.pass_batch_start,
                 .count = self.pass_batch_count,
+                .textures = self.pass_batch_textures,
             } });
             self.pass_batch_pass = null;
+            self.pass_batch_textures = .{};
             self.pass_batch_start = self.pass_bytes.items.len;
             self.pass_batch_count = 0;
             self.pass_layer.clear();
@@ -1721,6 +1993,12 @@ pub const Renderer = struct {
         self.setClip(active_clip);
         if (vbo != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
         self.draws += 1;
+        if (self.diagnostics) |d| d.consumer_draws += 1;
+    }
+
+    fn countEngineDraw(self: *Renderer) void {
+        self.draws += 1;
+        if (self.diagnostics) |d| d.engine_draws += 1;
     }
 
     const FrameVboLayout = struct {
@@ -1748,6 +2026,7 @@ pub const Renderer = struct {
 
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
         if (!upload) return layout;
+        if (self.diagnostics) |d| d.uploaded_vbo_bytes += text_bytes.len + rect_bytes.len + image_bytes.len + pass_bytes.len;
 
         const cap = &self.frame_vbo_caps[slot];
         if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
@@ -1767,18 +2046,17 @@ pub const Renderer = struct {
         return layout;
     }
 
-    fn submitFrame(self: *Renderer, upload: bool, is_replay: bool) void {
+    /// `skip_textured` drops the draws that name cached textures, for a replay after those changed.
+    fn submitFrame(self: *Renderer, upload: bool, is_replay: bool, skip_textured: bool) void {
         const lay = self.uploadFrameVbo(upload);
-        // A replay after the texture cache changed must not bind names recorded in the retained frame.
-        const skip_images = is_replay and self.imagesStale();
         var active_clip: ?[4]i32 = null;
         for (self.draw_list.items) |op| {
-            self.execDrawOp(op, lay, is_replay, skip_images, &active_clip);
+            self.execDrawOp(op, lay, is_replay, skip_textured, &active_clip);
         }
         self.setPremulBlend(false); // hosts see Kiln's straight-alpha baseline between frames
     }
 
-    inline fn execDrawOp(self: *Renderer, op: DrawOp, lay: FrameVboLayout, is_replay: bool, skip_images: bool, active_clip: *?[4]i32) void {
+    inline fn execDrawOp(self: *Renderer, op: DrawOp, lay: FrameVboLayout, is_replay: bool, skip_textured: bool, active_clip: *?[4]i32) void {
         const rebind_vbo: gl.GLuint = if (lay.byte_count != 0) lay.vbo else 0;
         // The rect and image shaders write premultiplied RGBA; everything else, consumer callbacks
         // included, starts from straight alpha.
@@ -1790,26 +2068,26 @@ pub const Renderer = struct {
         switch (op) {
             .text => |s| self.submitText(s.first, s.end),
             .rects => |s| self.drawInstanced(SdfInstance, self.prog_sdf_rect, self.rect_vao, lay.rect_base + s.first * @sizeOf(SdfInstance), s.end - s.first),
-            .images => |gi| if (!skip_images) self.submitImages(lay.image_base, self.image_groups.items[gi]),
+            .images => |gi| if (!skip_textured) self.submitImages(lay.image_base, self.image_groups.items[gi]),
             .pass => |p| {
                 const draw_fn = p.pass.draw orelse return;
+                if (skip_textured and p.textures.count != 0) return;
+                self.bindImageUnits(p.textures.ids[0..p.textures.count]);
                 gl.glBindVertexArray(0);
                 const frame = self.passFrame(active_clip.*, is_replay);
-                draw_fn(p.pass.ctx, .{ .vbo = lay.vbo, .byte_offset = lay.pass_base + p.byte_first, .instance_count = p.count }, &frame);
+                draw_fn(p.pass.ctx, .{
+                    .vbo = lay.vbo,
+                    .byte_offset = lay.pass_base + p.byte_first,
+                    .instance_count = p.count,
+                    .textures = p.textures.ids,
+                    .texture_count = p.textures.count,
+                }, &frame);
                 self.restoreAfterCallback(active_clip.*, lay.vbo);
                 self.pass_draws += 1;
             },
             .clip => |r| {
                 active_clip.* = r;
                 self.setClip(r);
-            },
-            .scrim => |sc| {
-                self.useProgram(self.prog_scrim);
-                setLoc(self.loc_scrim.uRect, sc.box);
-                setLoc(self.loc_scrim.uColorA, sc.sg.color_top);
-                setLoc(self.loc_scrim.uColorB, sc.sg.color_bottom);
-                setLoc(self.loc_scrim.uHorizontal, @as(f32, if (sc.sg.horizontal) 1.0 else 0.0));
-                self.drawQuad();
             },
             .hole => |box| {
                 self.setBlend(false);
@@ -1860,24 +2138,29 @@ pub const Renderer = struct {
     fn drawQuad(self: *Renderer) void {
         self.bindVao(self.quad_vao);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
-        self.draws += 1;
+        self.countEngineDraw();
     }
 
     fn drawInstanced(self: *Renderer, comptime Instance: type, prog: gl.GLuint, vao: gl.GLuint, offset: usize, count: usize) void {
         self.useProgram(prog);
         self.bindVao(vao);
-        bindInstanceBuffer(Instance, self.frame_vbos[self.frame_ring_idx], offset, self.caps.separate_vertex_bindings);
+        pass_mod.bindInstanceBuffer(Instance, self.frame_vbos[self.frame_ring_idx], offset, self.caps.separate_vertex_bindings);
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(count));
-        self.draws += 1;
+        self.countEngineDraw();
     }
 
     fn submitImages(self: *Renderer, byte_base: usize, group: ImageGroup) void {
         if (group.end == group.first) return;
-        for (group.tex[0..group.tex_count], 1..) |tex, unit| self.bindTextureUnit(unit, tex);
-        // Leave unit 0 active so texture uploads and the atlas never land on an image slot.
-        self.setActiveUnit(0);
+        self.bindImageUnits(group.tex[0..group.tex_count]);
         self.drawInstanced(ImageInstance, self.prog_image, self.image_vao, byte_base + @as(usize, group.first) * @sizeOf(ImageInstance), group.end - group.first);
         self.image_draws += 1;
+    }
+
+    /// Binds `tex[i]` to unit `1 + i`, then leaves unit 0 active so texture uploads and the atlas
+    /// never land on an image slot.
+    fn bindImageUnits(self: *Renderer, tex: []const gl.GLuint) void {
+        for (tex, 1..) |id, unit| self.bindTextureUnit(unit, id);
+        self.setActiveUnit(0);
     }
 
     fn submitText(self: *Renderer, first: usize, end: usize) void {
@@ -1941,7 +2224,6 @@ pub const Renderer = struct {
     }
 
     fn cacheUniformLocations(self: *Renderer) void {
-        self.loc_scrim = resolveLocs(ScrimLocs, self.prog_scrim);
         self.loc_hole = resolveLocs(HoleLocs, self.prog_hole);
         self.loc_blit = resolveLocs(BlitLocs, self.prog_blit);
         gl.glUseProgram(self.prog_text);
@@ -1961,7 +2243,7 @@ pub const Renderer = struct {
 
     /// Uploads `uVirtualRes` and `uPxScale` to every built-in program that declares them.
     fn uploadCanvasUniforms(self: *Renderer) void {
-        for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_scrim, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
+        for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_hole, self.prog_blit, self.prog_image }) |p| {
             gl.glUseProgram(p);
             setLoc(gl.glGetUniformLocation(p, "uVirtualRes"), [2]f32{ self.logical_w, self.logical_h });
             setLoc(gl.glGetUniformLocation(p, "uPxScale"), self.px_scale);
@@ -1993,44 +2275,14 @@ fn borderStripsTiled(bb: clay.Clay_BoundingBox, width: clay.Clay_BorderWidth, ex
     };
 }
 
-fn fieldAttribSpec(comptime FieldType: type) struct { len: gl.GLint, gl_type: gl.GLenum, normalized: gl.GLboolean } {
-    const info = @typeInfo(FieldType).array;
-    return switch (info.child) {
-        f32 => .{ .len = info.len, .gl_type = gl.GL_FLOAT, .normalized = gl.GL_FALSE },
-        u8 => .{ .len = info.len, .gl_type = gl.GL_UNSIGNED_BYTE, .normalized = gl.GL_TRUE },
-        else => @compileError("unsupported instance attribute field type"),
-    };
-}
-
-fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
-    const info = @typeInfo(Instance).@"struct";
-    gl.glGenVertexArrays(1, vao);
-    gl.glBindVertexArray(vao.*);
-    inline for (info.field_names, info.field_types, 0..) |name, FieldType, attr| {
-        const spec = comptime fieldAttribSpec(FieldType);
-        gl.glEnableVertexAttribArray(attr);
-        if ((comptime !gl_mod.is_macos) and separate_bindings) {
-            gl.glVertexAttribFormat(attr, spec.len, spec.gl_type, spec.normalized, @offsetOf(Instance, name));
-            gl.glVertexAttribBinding(attr, 0);
-        } else {
-            gl.glVertexAttribDivisor(attr, 1);
-        }
-    }
-    if ((comptime !gl_mod.is_macos) and separate_bindings) gl.glVertexBindingDivisor(0, 1);
-}
-
-fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, separate_bindings: bool) void {
-    const stride = @sizeOf(Instance);
-    if (comptime !gl_mod.is_macos) if (separate_bindings) {
-        gl.glBindVertexBuffer(0, vbo, @intCast(offset), stride);
-        return;
-    };
-    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
-    const info = @typeInfo(Instance).@"struct";
-    inline for (info.field_names, info.field_types, 0..) |name, FieldType, attr| {
-        const spec = comptime fieldAttribSpec(FieldType);
-        gl.glVertexAttribPointer(attr, spec.len, spec.gl_type, spec.normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, name)));
-    }
+/// Quad `{ x, y, w, h }` covering `bb` grown by the 1.5 px AA fringe plus its glow: `bb` shifted by
+/// `offset` and grown by `margin`. The vertex shader rederives the same left and top extents.
+fn sdfQuad(bb: clay.Clay_BoundingBox, margin: f32, offset: [2]f32) [4]f32 {
+    const left = @max(margin - offset[0], 1.5);
+    const top = @max(margin - offset[1], 1.5);
+    const right = @max(margin + offset[0], 1.5);
+    const bottom = @max(margin + offset[1], 1.5);
+    return .{ bb.x - left, bb.y - top, bb.width + left + right, bb.height + top + bottom };
 }
 
 /// Runtime caller errors are reported in Debug builds and otherwise ignored safely; they never
@@ -2050,14 +2302,23 @@ fn clipToPixelRect(clip: ?[4]i32) ?viewport_mod.PixelRect {
 
 /// Shared by the Clay `sdf_rect` custom element and `Renderer.queueSdfRect`.
 fn sdfStyleFromCustom(p: custom.SdfRect) SdfStyle {
+    const has_glow = p.glow_strength >= 0.002; // weaker glows round to zero in 8 bits
+    const color_scale = unormScale(@max(p.glow_color[0], p.glow_color[1], p.glow_color[2]));
+    const strength_scale = unormScale(p.glow_strength);
     return .{
         .col_top = floatColorU8(p.fill_top),
         .col_bot = floatColorU8(p.fill_bottom),
         .border_col = floatColorU8(p.border_color),
         .border_w = p.border_width,
-        .glow_col = p.glow_color,
-        .glow_str = p.glow_strength,
+        .glow = if (has_glow) floatColorU8(.{
+            p.glow_color[0] / color_scale,
+            p.glow_color[1] / color_scale,
+            p.glow_color[2] / color_scale,
+            p.glow_strength / strength_scale,
+        }) else @splat(0),
+        .glow_scale = .{ @intFromFloat(strength_scale), @intFromFloat(color_scale) },
         .glow_spread = p.glow_spread,
+        .glow_offset = if (has_glow) p.glow_offset else .{ 0, 0 },
         .radii = p.corner_radii,
         .fill_frac = p.fill_fraction,
         .fill_accent = floatColorU8(p.fill_accent),
@@ -2068,6 +2329,11 @@ inline fn quantizeColor(c: [4]f32, comptime max_in: f32, comptime scale: f32) [4
     var out: [4]u8 = undefined;
     inline for (0..4) |i| out[i] = @intFromFloat(@round(std.math.clamp(c[i], 0.0, max_in) * scale));
     return out;
+}
+
+/// Smallest whole factor (1..255) that brings `v` into `0..1` for an 8-bit normalized attribute.
+fn unormScale(v: f32) f32 {
+    return @ceil(std.math.clamp(v, 1.0, 255.0));
 }
 
 fn clayColorU8(c: clay.Clay_Color) [4]u8 {

@@ -1569,3 +1569,529 @@ test "clipped cards render with zero bleed outside clip bounds" {
     const card_px = rig.px(20, 24);
     try expectNearU8(255, card_px[0], 2);
 }
+
+// -----------------------------------------------------------------------------
+// Textured passes, instanced scrims, offset glows, live-clock replay, diagnostics.
+// -----------------------------------------------------------------------------
+
+const custom_mod = kiln.layout.custom;
+const clay_c = kiln.layout.clay.c;
+const Renderer = kiln.gfx.renderer.Renderer;
+const LogicalRect = kiln.gfx.viewport.LogicalRect;
+const PassFrame = kiln.gfx.pass.PassFrame;
+const PassRun = kiln.gfx.pass.PassRun;
+
+fn testCustomCmd(x: f32, y: f32, w: f32, h: f32, elem: *custom_mod.CustomElement) clay_c.Clay_RenderCommand {
+    var k = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_CUSTOM, x, y, w, h);
+    k.renderData = .{ .custom = .{ .customData = elem } };
+    return k;
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) f32 {
+    const t = std.math.clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+/// Solid-colour textured quads whose instance mixes every supported attribute shape.
+const TexturedQuads = struct {
+    const COUNT = 10;
+    const Instance = extern struct { pos: [2]f32, size: [3]f32, gain: f32, tint: [4]u8, slots: [4]u8 };
+    const VERT =
+        \\#version 300 es
+        \\precision highp float;
+        \\layout(location = 0) in vec2 aPos;
+        \\layout(location = 1) in vec3 aSize;
+        \\layout(location = 2) in float aGain;
+        \\layout(location = 3) in vec4 aTint;
+        \\layout(location = 4) in vec4 aSlots;
+        \\uniform vec2 uVirtualRes;
+        \\flat out vec4 vMul;
+        \\flat out int vSlot;
+        \\void main() {
+        \\    vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5);
+        \\    vec2 px = aPos + c * aSize.xy * aSize.z;
+        \\    gl_Position = vec4(px.x / uVirtualRes.x * 2.0 - 1.0, 1.0 - px.y / uVirtualRes.y * 2.0, 0.0, 1.0);
+        \\    vMul = vec4(aTint.rgb * aGain, aTint.a);
+        \\    vSlot = int(aSlots.x * 255.0 + 0.5);
+        \\}
+    ;
+    const FRAG =
+        \\#version 300 es
+        \\precision highp float;
+        \\uniform sampler2D uTex[8];
+        \\flat in vec4 vMul;
+        \\flat in int vSlot;
+        \\out vec4 fragColor;
+        \\void main() {
+        \\    vec4 t;
+        \\    switch (vSlot) {
+        \\        case 0: t = textureLod(uTex[0], vec2(0.5), 0.0); break;
+        \\        case 1: t = textureLod(uTex[1], vec2(0.5), 0.0); break;
+        \\        case 2: t = textureLod(uTex[2], vec2(0.5), 0.0); break;
+        \\        case 3: t = textureLod(uTex[3], vec2(0.5), 0.0); break;
+        \\        case 4: t = textureLod(uTex[4], vec2(0.5), 0.0); break;
+        \\        case 5: t = textureLod(uTex[5], vec2(0.5), 0.0); break;
+        \\        case 6: t = textureLod(uTex[6], vec2(0.5), 0.0); break;
+        \\        default: t = textureLod(uTex[7], vec2(0.5), 0.0); break;
+        \\    }
+        \\    fragColor = t * vMul;
+        \\}
+    ;
+
+    pass: kiln.gfx.pass.CustomPass = undefined,
+    separate: bool,
+    prog: gl.GLuint = 0,
+    vao: gl.GLuint = 0,
+    accepted: [COUNT]bool = @splat(false),
+    slots: [COUNT]u8 = @splat(0xff),
+    rejects_ok: bool = false,
+    runs: [8]PassRun = undefined,
+    run_count: usize = 0,
+    units_ok: bool = true,
+
+    fn key(buf: []u8, i: usize) []const u8 {
+        return std.fmt.bufPrint(buf, "tq/{d}", .{i}) catch unreachable;
+    }
+
+    fn color(i: usize) [4]u8 {
+        return .{ @intCast(10 + i * 24), @intCast(250 - i * 21), @intCast(40 + i * 13), 255 };
+    }
+
+    fn box(i: usize) LogicalRect {
+        return .{ .x = @as(f32, @floatFromInt(i)) * 12.0 + 2.0, .y = 4, .w = 8, .h = 8 };
+    }
+
+    fn queue(self: *@This(), r: *Renderer, b: LogicalRect, name: []const u8, slot: *u8) bool {
+        var inst = Instance{ .pos = .{ b.x, b.y }, .size = .{ b.w / 2, b.h / 2, 2 }, .gain = 1, .tint = @splat(255), .slots = @splat(0xff) };
+        defer slot.* = inst.slots[0];
+        return r.queuePassInstanceTextured(&self.pass, b, std.mem.asBytes(&inst), &.{name}, inst.slots[0..1]);
+    }
+
+    fn emit(raw: *anyopaque, r: *Renderer, _: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        var buf: [16]u8 = undefined;
+        for (0..COUNT) |i| self.accepted[i] = r.isVisible(box(i)) and self.queue(r, box(i), key(&buf, i), &self.slots[i]);
+
+        var slot: u8 = 0;
+        const off = LogicalRect{ .x = -50, .y = 4, .w = 8, .h = 8 };
+        const empty = LogicalRect{ .x = 4, .y = 4, .w = 0, .h = 8 };
+        const bytes: [@sizeOf(Instance)]u8 = @splat(0);
+        const nine: [9][]const u8 = @splat("tq/0");
+        var out: [9]u8 = undefined;
+        self.rejects_ok = !r.isVisible(off) and !r.isVisible(empty) and
+            !self.queue(r, off, "tq/0", &slot) and
+            !self.queue(r, box(0), "tq/missing", &slot) and
+            !r.queuePassInstanceChecked(&self.pass, off, &bytes) and
+            !r.queuePassInstanceTextured(&self.pass, box(0), &bytes, &nine, &out) and
+            !r.queuePassInstanceTextured(&self.pass, box(0), &bytes, nine[0..2], out[0..1]);
+    }
+
+    fn draw(raw: *anyopaque, run: PassRun, frame: *const PassFrame) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.prog == 0) {
+            self.prog = frame.program_cache.link(VERT, FRAG) catch return;
+            kiln.gfx.pass.initVao(Instance, &self.vao, self.separate);
+            gl.glUseProgram(self.prog);
+            const units = [8]gl.GLint{ 1, 2, 3, 4, 5, 6, 7, 8 };
+            gl.glUniform1iv(gl.glGetUniformLocation(self.prog, "uTex"), 8, &units);
+        }
+        for (run.textures[0..run.texture_count], 1..) |want, unit| {
+            var got: gl.GLint = 0;
+            gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
+            gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &got);
+            self.units_ok = self.units_ok and got == @as(gl.GLint, @intCast(want));
+        }
+        gl.glUseProgram(self.prog);
+        gl.glUniform2f(gl.glGetUniformLocation(self.prog, "uVirtualRes"), frame.logical_w, frame.logical_h);
+        kiln.gfx.pass.bindRun(Instance, self.vao, run, self.separate);
+        gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(run.instance_count));
+        self.runs[self.run_count] = run;
+        self.run_count += 1;
+    }
+
+    fn expectPixels(rig: *PixelRig) !void {
+        for (0..COUNT) |i| {
+            const x: i32 = @intFromFloat(box(i).x);
+            for ([_][2]i32{ .{ x, 4 }, .{ x + 7, 11 } }) |p| try std.testing.expectEqual(color(i), rig.px(p[0], p[1]));
+            try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(x + 8, 8));
+        }
+    }
+};
+
+test "textured CustomPass splits past 8 textures, binds units 1..8, and is invalidated by texture changes" {
+    for ([_]bool{ true, false }) |separate| {
+        var rig = try PixelRig.init(128, 16, 1.0, null);
+        defer rig.deinit();
+        const r = rig.r;
+        // `false` is the GLES 3.0 / macOS GL 4.1 attribute-pointer path; it works on every context.
+        var tq = TexturedQuads{ .separate = separate and r.caps.separate_vertex_bindings };
+        tq.pass = .{ .ctx = &tq, .instance_stride = @sizeOf(TexturedQuads.Instance), .emit = TexturedQuads.emit, .draw = TexturedQuads.draw };
+        defer {
+            gl.glDeleteProgram(tq.prog);
+            gl.glDeleteVertexArrays(1, &tq.vao);
+        }
+        var buf: [16]u8 = undefined;
+        for (0..TexturedQuads.COUNT) |i| {
+            _ = try r.textures.uploadRgba(TexturedQuads.key(&buf, i), 1, 1, &TexturedQuads.color(i), .{ .mipmaps = false });
+        }
+        var elem = custom_mod.CustomElement.customPass(&tq.pass, null);
+        var k = [_]clay_c.Clay_RenderCommand{testCustomCmd(0, 0, 128, 16, &elem)};
+        var diag = kiln.gfx.renderer.Diagnostics{};
+        r.setDiagnostics(&diag);
+        rig.draw(&k, 1.0);
+
+        try std.testing.expectEqual(@as([10]bool, @splat(true)), tq.accepted);
+        try std.testing.expect(tq.rejects_ok and tq.units_ok);
+        try std.testing.expectEqual([10]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1 }, tq.slots);
+        try std.testing.expectEqual(@as(usize, 2), tq.run_count);
+        try std.testing.expectEqual([2]u8{ 8, 2 }, .{ tq.runs[0].texture_count, tq.runs[1].texture_count });
+        try std.testing.expectEqual([2]u32{ 8, 2 }, .{ tq.runs[0].instance_count, tq.runs[1].instance_count });
+        try std.testing.expectEqual(@as(usize, 1), diag.flush_texture_slots);
+        try TexturedQuads.expectPixels(&rig);
+
+        // A retained replay binds the same textures without re-running emit.
+        try std.testing.expect(r.retainedFrameValid());
+        r.replayStable(.{ 20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 1 });
+        try std.testing.expectEqual(@as(usize, 4), tq.run_count);
+        try std.testing.expect(tq.units_ok and std.meta.eql(tq.runs[0..2].*, tq.runs[2..4].*));
+        try TexturedQuads.expectPixels(&rig);
+
+        // Replacing a texture kills its recorded name: an ungated replay skips the runs.
+        _ = try r.textures.uploadRgba("tq/3", 1, 1, &.{ 1, 2, 3, 255 }, .{ .mipmaps = false });
+        try std.testing.expect(!r.retainedFrameValid() and !r.retainedGeometryValid());
+        try std.testing.expectEqual(.textures_mutated, r.replayInvalidationCause());
+        r.replayStable(.{ 0, 0, 0, 1 });
+        try std.testing.expectEqual(@as(usize, 4), tq.run_count);
+        try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, rig.px(5, 8));
+        rig.draw(&k, 1.0);
+        try std.testing.expectEqual([4]u8{ 1, 2, 3, 255 }, rig.px(@as(i32, @intFromFloat(TexturedQuads.box(3).x)) + 4, 8));
+        try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+    }
+}
+
+test "scrims batch with SDF rects in one draw and match the standalone scrim shader" {
+    var rig = try PixelRig.init(160, 64, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    const boxes = [2][4]f32{ .{ 8, 8, 40, 48 }, .{ 64, 8, 80, 48 } };
+    const top = [4]f32{ 1, 0, 0, 1 };
+    const bottom = [4]f32{ 0, 0, 1, 51.0 / 255.0 };
+
+    var elems: [2]custom_mod.CustomElement = undefined;
+    var k: [4]clay_c.Clay_RenderCommand = undefined;
+    k[0] = testRectCmd(0, 0, 4, 4, .{ 255, 255, 255, 255 });
+    for (boxes, 0..) |b, i| {
+        elems[i] = .scrim(.{ .color_top = top, .color_bottom = bottom, .horizontal = i == 1 });
+        k[1 + i] = testCustomCmd(b[0], b[1], b[2], b[3], &elems[i]);
+    }
+    k[3] = testRectCmd(156, 60, 4, 4, .{ 255, 255, 255, 255 });
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(@as(usize, 1), r.draws);
+    for ([_][2]i32{ .{ 1, 1 }, .{ 158, 62 } }) |p| try expectNearU8(255, rig.px(p[0], p[1])[0], 1);
+
+    var got: [2][80 * 48][4]u8 = undefined;
+    for (boxes, 0..) |b, i| {
+        const w: usize = @intFromFloat(b[2]);
+        for (0..48) |y| for (0..w) |x| {
+            const p = rig.px(@as(i32, @intFromFloat(b[0])) + @as(i32, @intCast(x)), 8 + @as(i32, @intCast(y)));
+            got[i][y * 80 + x] = p;
+            const t = smoothstep(0, 1, if (i == 1) (@as(f32, @floatFromInt(x)) + 0.5) / b[2] else (@as(f32, @floatFromInt(y)) + 0.5) / b[3]);
+            const a = top[3] + (bottom[3] - top[3]) * t;
+            for (0..3) |c| {
+                const straight = top[c] + (bottom[c] - top[c]) * t;
+                try expectNearU8(@intFromFloat(@round(255.0 * straight * a + 20.0 * (1.0 - a))), p[c], 2);
+            }
+        };
+        // Hard edges: the neighbours just outside the box are untouched.
+        const x0: i32 = @intFromFloat(b[0]);
+        for ([_][2]i32{ .{ x0 - 1, 30 }, .{ x0 + @as(i32, @intCast(w)), 30 }, .{ x0 + 4, 7 }, .{ x0 + 4, 56 } }) |p| {
+            try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(p[0], p[1]));
+        }
+    }
+
+    // `SCRIM_FRAG_SRC` is no longer linked by the renderer: draw it by hand as the reference.
+    const prog = try r.program_cache.linkQuad(kiln.gfx.shaders.SCRIM_FRAG_SRC);
+    defer gl.glDeleteProgram(prog);
+    rig.draw(k[0..0], 1.0);
+    gl.glUseProgram(prog);
+    gl.glBindVertexArray(r.quad_vao);
+    gl.glUniform2f(gl.glGetUniformLocation(prog, "uVirtualRes"), 160, 64);
+    gl.glUniform4f(gl.glGetUniformLocation(prog, "uColorA"), top[0], top[1], top[2], top[3]);
+    gl.glUniform4f(gl.glGetUniformLocation(prog, "uColorB"), bottom[0], bottom[1], bottom[2], bottom[3]);
+    for (boxes, 0..) |b, i| {
+        gl.glUniform4f(gl.glGetUniformLocation(prog, "uRect"), b[0], b[1], b[2], b[3]);
+        gl.glUniform1f(gl.glGetUniformLocation(prog, "uHorizontal"), @floatFromInt(i));
+        gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
+        for (0..48) |y| for (0..@as(usize, @intFromFloat(b[2]))) |x| {
+            const want = rig.px(@as(i32, @intFromFloat(b[0])) + @as(i32, @intCast(x)), 8 + @as(i32, @intCast(y)));
+            // Both are dithered, but the straight-alpha path rounds before blending, this one after.
+            for (want, got[i][y * 80 + x]) |wc, gc| try expectNearU8(wc, gc, 2);
+        };
+    }
+}
+
+test "SDF glow_offset draws an unclipped drop shadow and glow strength above 1 survives packing" {
+    const Case = struct { offset: [2]f32, strength: f32 = 1, spread: f32 = 12 };
+    var rig = try PixelRig.init(112, 112, 1.0, null);
+    defer rig.deinit();
+    for ([_]Case{
+        .{ .offset = .{ 8, 10 } },
+        .{ .offset = .{ -20, 3 }, .strength = 0.6 },
+        .{ .offset = .{ 0, 0 }, .strength = 1.75 },
+    }) |case| {
+        var elem = custom_mod.CustomElement.sdfRect(.{
+            .fill_top = .{ 0, 1, 0, 1 },
+            .fill_bottom = .{ 0, 1, 0, 1 },
+            .glow_color = .{ 1, 1, 1 },
+            .glow_strength = case.strength,
+            .glow_spread = case.spread,
+            .glow_offset = case.offset,
+        });
+        var k = [_]clay_c.Clay_RenderCommand{testCustomCmd(40, 40, 32, 32, &elem)};
+        rig.draw(&k, 1.0);
+        const centred = case.offset[0] == 0 and case.offset[1] == 0;
+        for (0..112) |y| for (0..112) |x| {
+            const px = @as(f32, @floatFromInt(x)) + 0.5;
+            const py = @as(f32, @floatFromInt(y)) + 0.5;
+            const got = rig.px(@intCast(x), @intCast(y));
+            if (@max(@abs(px - 56), @abs(py - 56)) < 16) {
+                try expectNearU8(255, got[1], 3); // edge pixels carry the AA band
+                try expectNearU8(0, got[0], 4);
+                continue;
+            }
+            const qx = @max(@abs(px - 56 - case.offset[0]) - 16, 0);
+            const qy = @max(@abs(py - 56 - case.offset[1]) - 16, 0);
+            const d = @sqrt(qx * qx + qy * qy);
+            // A centred glow keeps its historical quad, which ends at `spread`.
+            const cut = centred and @max(qx, qy) > case.spread;
+            const glow = if (cut) 0 else @exp(-d / (case.spread * 0.42)) * (1 - smoothstep(case.spread * 0.55, case.spread * 1.15, d));
+            const a = @min(glow * case.strength, 1);
+            try expectNearU8(@intFromFloat(@round(255 * a + 20 * (1 - a))), got[0], 3);
+        };
+        if (case.offset[0] == 8) {
+            try std.testing.expect(rig.px(76, 78)[0] > 240); // down-right: under the shadow box
+            try std.testing.expectEqual([4]u8{ 20, 20, 20, 255 }, rig.px(33, 33)); // up-left: untouched
+        }
+    }
+}
+
+/// Consumer-owned 1x1 render target whose colour follows the clock; leaks GL state on purpose.
+const ClockViewport = struct {
+    fbo: gl.GLuint = 0,
+    tex: gl.GLuint = 0,
+    prepares: usize = 0,
+    last: ?kiln.gfx.viewport.ViewportContext = null,
+    /// Replaced from inside `prepare()` when set.
+    mutate: ?*Renderer = null,
+
+    fn init(self: *ClockViewport) void {
+        gl.glGenTextures(1, &self.tex);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, self.tex);
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 1, 1, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+        gl.glGenFramebuffers(1, &self.fbo);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo);
+        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.tex, 0);
+    }
+
+    fn deinit(self: *ClockViewport) void {
+        gl.glDeleteFramebuffers(1, &self.fbo);
+        gl.glDeleteTextures(1, &self.tex);
+    }
+
+    fn prepare(raw: *anyopaque, vp: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+        const self: *ClockViewport = @ptrCast(@alignCast(raw));
+        self.prepares += 1;
+        self.last = vp;
+        if (self.mutate) |r| _ = r.textures.uploadRgba("img", 1, 1, &.{ 0, 0, 255, 255 }, .{ .mipmaps = false }) catch unreachable;
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo);
+        gl.glClearColor(@floatCast(vp.time_secs), 0, 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        gl.glEnable(gl.GL_SCISSOR_TEST);
+        gl.glScissor(0, 0, 1, 1);
+        gl.glColorMask(gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE, gl.GL_FALSE);
+        return .{ .texture = .{ .tex_id = self.tex } };
+    }
+
+    fn element(self: *ClockViewport, id: u32, retention: @FieldType(kiln.gfx.viewport.GpuViewport, "retention")) custom_mod.CustomElement {
+        return .gpuViewport(.{ .id = id, .hooks = .{ .ctx = self, .prepare = prepare }, .retention = retention });
+    }
+};
+
+/// Fills its clip with green = `frame.time_secs`.
+const ClockPass = struct {
+    emits: usize = 0,
+    last: ?PassFrame = null,
+    pass: kiln.gfx.pass.CustomPass = undefined,
+
+    fn emit(raw: *anyopaque, r: *Renderer, box: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+        const self: *ClockPass = @ptrCast(@alignCast(raw));
+        self.emits += 1;
+        r.queuePassInstance(&self.pass, box, std.mem.asBytes(&[4]f32{ box.x, box.y, box.w, box.h }));
+    }
+
+    fn draw(raw: *anyopaque, _: PassRun, frame: *const PassFrame) void {
+        const self: *ClockPass = @ptrCast(@alignCast(raw));
+        self.last = frame.*;
+        gl.glEnable(gl.GL_SCISSOR_TEST);
+        gl.glScissor(16, 0, 16, 16);
+        gl.glClearColor(0, @floatCast(frame.time_secs), 0, 1);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    }
+};
+
+test "replayStableEx and replayPatchedEx rerun viewports with a live clock and no relayout" {
+    var rig = try PixelRig.init(80, 16, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    var live = ClockViewport{};
+    live.init();
+    defer live.deinit();
+    var keyed = ClockViewport{};
+    keyed.init();
+    defer keyed.deinit();
+    var cp = ClockPass{};
+    cp.pass = .{ .ctx = &cp, .instance_stride = 16, .emit = ClockPass.emit, .draw = ClockPass.draw, .retention = .dynamic };
+    _ = try r.textures.uploadRgba("img", 1, 1, &.{ 9, 99, 199, 255 }, .{ .mipmaps = false });
+    var image = custom_mod.Image{ .key = "img" };
+
+    var elems = [_]custom_mod.CustomElement{ live.element(1, .dynamic), .customPass(&cp.pass, null), keyed.element(2, .{ .keyed = 7 }) };
+    var k: [5]clay_c.Clay_RenderCommand = undefined;
+    for (&elems, 0..) |*e, i| k[i] = testCustomCmd(@floatFromInt(i * 16), 0, 16, 16, e);
+    k[3] = testRectCmd(48, 0, 16, 16, .{ 255, 255, 255, 255 });
+    k[3].id = 77;
+    k[4] = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_IMAGE, 64, 0, 16, 16);
+    k[4].renderData = .{ .image = .{ .imageData = &image } };
+    rig.draw(&k, 1.0); // time 0
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, rig.px(8, 8));
+    try std.testing.expect(!r.retainedFrameValid() and r.retainedGeometryValid());
+    try std.testing.expectEqual(.dynamic_content, r.replayInvalidationCause());
+
+    const clear = [4]f32{ 0, 0, 0, 1 };
+    r.replayStableEx(.{ .clear_color = clear, .time_secs = 0.4, .dt_secs = 0.25, .frame_index = 12 });
+    try std.testing.expectEqual([4]u8{ 102, 0, 0, 255 }, rig.px(8, 8));
+    try std.testing.expectEqual([4]u8{ 0, 102, 0, 255 }, rig.px(24, 8));
+    try std.testing.expectEqual([4]u8{ 9, 99, 199, 255 }, rig.px(72, 8));
+    try std.testing.expectEqual([3]usize{ 2, 1, 1 }, .{ live.prepares, keyed.prepares, cp.emits });
+    try std.testing.expectEqual(@as(u64, 12), live.last.?.frame_index);
+    try std.testing.expectEqual(@as(f32, 0.25), live.last.?.dt_secs);
+    try std.testing.expect(cp.last.?.replay and cp.last.?.frame_index == 12 and cp.last.?.dt_secs == 0.25);
+
+    r.patchRectColor(r.findRectSlot(77).?, .{ 0, 0, 255, 255 }, .{ 0, 0, 255, 255 });
+    r.replayPatchedEx(.{ .clear_color = clear, .time_secs = 0.8 });
+    try std.testing.expectEqual([4]u8{ 204, 0, 0, 255 }, rig.px(8, 8));
+    try std.testing.expectEqual([4]u8{ 0, 204, 0, 255 }, rig.px(24, 8));
+    try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, rig.px(56, 8));
+    try std.testing.expectEqual(@as(u64, 12), live.last.?.frame_index); // null keeps the last value
+
+    // Opting out moves the clock but leaves the viewport alone, and so do the plain replays.
+    r.replayStableEx(.{ .clear_color = clear, .time_secs = 0.2, .rerun_viewports = false });
+    try std.testing.expectEqual([4]u8{ 204, 0, 0, 255 }, rig.px(8, 8));
+    try std.testing.expectEqual([4]u8{ 0, 51, 0, 255 }, rig.px(24, 8));
+    r.replayStable(clear);
+    try std.testing.expectEqual([4]u8{ 0, 51, 0, 255 }, rig.px(24, 8));
+    try std.testing.expectEqual([3]usize{ 3, 1, 1 }, .{ live.prepares, keyed.prepares, cp.emits });
+
+    // A keyed viewport only reruns once invalidated.
+    r.invalidateViewport(2);
+    for (0..2) |_| r.replayStableEx(.{ .clear_color = clear, .time_secs = 0.6 });
+    try std.testing.expectEqual([2]usize{ 5, 2 }, .{ live.prepares, keyed.prepares });
+    try std.testing.expectEqual([4]u8{ 153, 0, 0, 255 }, rig.px(40, 8));
+
+    // A hook that replaces a texture mid-replay cannot break the draws that still name the old one.
+    live.mutate = r;
+    r.replayStableEx(.{ .clear_color = clear, .time_secs = 1 });
+    try std.testing.expectEqual([4]u8{ 9, 99, 199, 255 }, rig.px(72, 8));
+    try std.testing.expect(!r.retainedGeometryValid());
+    try std.testing.expectEqual(.textures_mutated, r.replayInvalidationCause());
+    try std.testing.expectEqual(@as(gl.GLenum, gl.GL_NO_ERROR), gl.glGetError());
+}
+
+test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exactly" {
+    const Scene = struct {
+        a: kiln.gfx.pass.CustomPass = undefined,
+        b: kiln.gfx.pass.CustomPass = undefined,
+
+        fn emit(raw: *anyopaque, r: *Renderer, _: LogicalRect, _: u32, _: ?*const anyopaque, _: *const PassFrame) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const box = LogicalRect{ .x = 4, .y = 4, .w = 8, .h = 8 };
+            const inst: [16]u8 = @splat(0);
+            r.queueSdfRect(box, 5, .{ .fill_top = @splat(1), .fill_bottom = @splat(1) });
+            r.queueImage(box, .{ .key = "img" }, @splat(255), @splat(0));
+            r.queueSdfRect(box, 0, .{ .fill_top = @splat(1), .fill_bottom = @splat(1) }); // overlap
+            r.queuePassInstance(&self.a, box, &inst);
+            r.queuePassInstance(&self.b, box, &inst); // pass switch
+        }
+        fn draw(_: *anyopaque, _: PassRun, _: *const PassFrame) void {}
+        fn appDraw(_: *anyopaque, _: LogicalRect) void {}
+    };
+    var rig = try PixelRig.init(64, 64, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    try std.testing.expectEqual(.never_rendered, r.replayInvalidationCause());
+    _ = try r.textures.uploadRgba("img", 1, 1, &@as([4]u8, @splat(255)), .{ .mipmaps = false });
+
+    var scene = Scene{};
+    scene.a = .{ .ctx = &scene, .instance_stride = 16, .emit = Scene.emit, .draw = Scene.draw };
+    scene.b = scene.a;
+    var elems = [_]custom_mod.CustomElement{ .customPass(&scene.a, null), .appCustom(.{ .ctx = &scene, .draw = Scene.appDraw }) };
+    var k = [_]clay_c.Clay_RenderCommand{
+        testCustomCmd(0, 0, 64, 64, &elems[0]),
+        testCustomCmd(0, 0, 8, 8, &elems[1]), // non-batched
+        testRectCmd(20, 20, 8, 8, @splat(255)),
+        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, 0, 0, 40, 40), // clip
+        testRectCmd(20, 20, 8, 8, @splat(255)),
+        testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END, 0, 0, 0, 0), // clip
+        testRectCmd(20, 20, 8, 8, @splat(255)),
+    };
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    r.setDiagnostics(&diag);
+    rig.draw(&k, 1.0);
+    const built = kiln.gfx.renderer.Diagnostics{
+        .engine_draws = 6, // 5 rect batches + 1 image
+        .consumer_draws = 3,
+        .uploaded_vbo_bytes = 5 * 88 + 56 + 2 * 16,
+        .batch_flushes = 6, // the causes below + the batch left open at the end
+        .flush_overlap = 1,
+        .flush_clip = 2,
+        .flush_pass_switch = 1,
+        .flush_non_batched = 1,
+        .invalidation_cause = .never_rendered,
+    };
+    try std.testing.expectEqual(built, diag);
+    try std.testing.expectEqual(r.draws, diag.engine_draws + diag.consumer_draws);
+    try std.testing.expectEqual(.none, r.replayInvalidationCause());
+
+    r.replayStable(@splat(0));
+    try std.testing.expectEqual(kiln.gfx.renderer.Diagnostics{ .engine_draws = 6, .consumer_draws = 3 }, diag);
+    r.patchRectColor(r.findRectSlot(5).?, @splat(9), @splat(9));
+    r.replayPatched(@splat(0));
+    try std.testing.expectEqual(built.uploaded_vbo_bytes, diag.uploaded_vbo_bytes);
+
+    // Every way of losing the frame is named, both by the query and by the render() that follows.
+    const Cause = kiln.gfx.renderer.InvalidationCause;
+    for ([_]Cause{ .explicit, .resize, .main_fbo, .textures_mutated }) |cause| {
+        switch (cause) {
+            .explicit => r.invalidateRetained(),
+            .resize => r.resize(32, 64, 32, 64),
+            .main_fbo => {
+                r.setMainFbo(0);
+                r.setMainFbo(rig.egl.fbo);
+                r.invalidateRetained(); // the first cause wins
+            },
+            else => _ = try r.textures.uploadRgba("img", 1, 1, &@as([4]u8, @splat(7)), .{ .mipmaps = false }),
+        }
+        try std.testing.expectEqual(cause, r.replayInvalidationCause());
+        try std.testing.expect(!r.retainedGeometryValid());
+        rig.draw(&k, 1.0);
+        try std.testing.expectEqual(cause, diag.invalidation_cause);
+    }
+    var deep: [65]clay_c.Clay_RenderCommand = @splat(k[3]);
+    rig.draw(&deep, 1.0);
+    try std.testing.expectEqual(.frame_truncated, r.replayInvalidationCause());
+
+    r.setDiagnostics(null);
+    const before = diag;
+    rig.draw(&k, 1.0);
+    try std.testing.expectEqual(before, diag);
+}
