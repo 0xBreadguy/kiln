@@ -58,8 +58,8 @@ fn runMcp(allocator: std.mem.Allocator) !void {
     var server = agent.mcp.McpServer.init(allocator, .{
         .transport = .{ .unix_socket = .{ .socket_path = path } },
         .capture_dir = capture_dir,
-        .capabilities = .{ .explain = false, .verify_paint = false },
-        .instructions = "Attach to the live Kiln window with kiln_snapshot, kiln_query, kiln_act, kiln_wait, and kiln_assert.",
+        .capabilities = .{ .explain = false, .verify_paint = true },
+        .instructions = "Attach to the live Kiln window with kiln_snapshot, kiln_query, kiln_act, kiln_wait, kiln_assert, and kiln_verify_paint.",
     });
     try server.runStdio();
 }
@@ -116,7 +116,7 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
             self.layout.setDimensions(logical_w, logical_h);
             self.renderer.resize(width, height, logical_w, logical_h);
         }
-        fn render(raw: *anyopaque, cmds: clay.c.Clay_RenderCommandArray, _: *semantics.SemanticTree) void {
+        fn render(raw: *anyopaque, cmds: clay.c.Clay_RenderCommandArray, sem: *semantics.SemanticTree) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.capture.ensureSize(self.fb_w, self.fb_h) catch return;
             self.renderer.setMainFbo(self.capture.fbo);
@@ -127,7 +127,9 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
                 .fb_w = self.fb_w,
                 .fb_h = self.fb_h,
                 .dpr = self.dpr,
+                .semantics = sem,
             });
+            if (self.renderer.frameTruncated()) sem.truncated = true;
             self.capture.blitToDefault(self.win.fb_w, self.win.fb_h);
         }
         fn vp(raw: *anyopaque) kiln.headless.session.ViewportInfo {
@@ -142,6 +144,10 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.capture.captureMaskedPngWithRenderer(self.allocator, self.renderer, rel_path, self.output_dir, sem, self.dpr, .{ 0, 0, 0, 1 });
         }
+        fn verifyPaint(raw: *anyopaque, sem: *const semantics.SemanticTree, params: kiln.headless.session.VerifyPaintParams, writer: *std.Io.Writer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.capture.verifyPaintWithOptions(self.allocator, self.renderer, sem, self.dpr, .{ 0, 0, 0, 1 }, params, writer);
+        }
         fn hooks(self: *@This()) kiln.headless.session.BackendHooks {
             return .{
                 .ctx = self,
@@ -149,6 +155,7 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
                 .viewport_info = vp,
                 .resize = resize,
                 .capture_png = capturePng,
+                .verify_paint_with_options = verifyPaint,
             };
         }
     };

@@ -4,6 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const kiln = @import("kiln");
+const kiln_agent = @import("kiln-agent");
 const gl_mod = kiln.gfx.gl;
 const gl = gl_mod.c;
 const DEMO_ATLAS = @embedFile("demo_atlas");
@@ -3525,4 +3526,101 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     c.end();
     try std.testing.expect(c.rig.px(25, 25)[0] > 200);
     for (bg, c.rig.px(60, 25)) |want, got| try expectNearU8(want, got, 1);
+}
+
+test "LiveCaptureFbo.verifyPaintWithOptions masks group-moved secrets and honors thresholds" {
+    const cl = kiln.layout.clay;
+    const clear = [4]f32{ 0.08, 0.08, 0.08, 1.0 };
+    var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = 240, .height = 120, .format = .rgba8 });
+    defer egl.deinit();
+    const r = try kiln.gfx.renderer.Renderer.init(std.testing.allocator, .{
+        .fb_width = 240,
+        .fb_height = 120,
+        .logical_width = 240,
+        .logical_height = 120,
+    }, DEMO_ATLAS);
+    defer r.deinit();
+    const layout = try cl.LayoutContext.init(std.testing.allocator, .{ .width = 240, .height = 120 }, kiln.text.atlas.TextAtlas.measureCallback, r.text_atlas);
+    defer layout.deinit();
+    var sem = kiln.layout.semantics.SemanticTree.init(std.testing.allocator);
+    defer sem.deinit();
+
+    var fbo = kiln_agent.live_host.LiveCaptureFbo(gl){};
+    defer fbo.deinit();
+
+    // Uninitialized FBO fails cleanly with InvalidDimensions.
+    var uninit_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer uninit_out.deinit();
+    try std.testing.expectError(error.InvalidDimensions, fbo.verifyPaintWithOptions(
+        std.testing.allocator,
+        r,
+        &sem,
+        1.0,
+        clear,
+        .{},
+        &uninit_out.writer,
+    ));
+
+    try fbo.ensureSize(240, 120);
+    const secret_id = cl.id("live.secret");
+    const body_id = cl.id("live.body");
+    try r.setElementGroup(secret_id.id, 1);
+
+    layout.beginLayout();
+    sem.reset();
+    cl.openElement(.{
+        .id = cl.id("live.root"),
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(240), .height = cl.sizingFixed(120) }, .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM, .childGap = 8, .padding = cl.paddingAll(8) },
+        .backgroundColor = cl.rgba(20, 20, 20, 255),
+    });
+    cl.openElement(.{
+        .id = secret_id,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(60), .height = cl.sizingFixed(24) } },
+        .backgroundColor = cl.rgba(240, 40, 40, 255),
+    });
+    sem.annotate(secret_id, .{ .id = "live.secret", .role = .panel, .privacy = .secret });
+    cl.closeElement();
+    cl.openElement(.{
+        .id = body_id,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(200), .height = cl.sizingFixed(24) } },
+        .backgroundColor = cl.rgba(20, 20, 20, 255),
+    });
+    // Mid-gray text on dark gray background: contrast ~3.6:1 (passes 3.0, fails 4.5).
+    cl.text("Body copy", .{ .fontId = 0, .fontSize = 14, .textColor = cl.rgba(115, 115, 115, 255) });
+    sem.annotate(body_id, .{ .id = "live.body", .role = .text, .label = "Body copy" });
+    cl.closeElement();
+    cl.closeElement();
+    const cmds = layout.endLayout();
+    sem.resolve(layout);
+
+    r.setMainFbo(fbo.fbo);
+    fbo.bind();
+    r.render(cmds, .{
+        .logical_w = 240,
+        .logical_h = 120,
+        .fb_w = 240,
+        .fb_h = 120,
+        .dpr = 1.0,
+        .clear_color = clear,
+        .semantics = &sem,
+    });
+    // Move the .secret element via group transform and replay before verifyPaintWithOptions.
+    try std.testing.expect(r.patchGroupTransform(1, 80, 0, 1, 1, 0, 0));
+    try std.testing.expect(r.retainedFrameValid());
+    fbo.bind();
+    r.replayPatched(clear);
+
+    // Default thresholds pass (contrast ~3.6 >= 3.0, and moved secret is masked so no privacy_leak).
+    var rep_default: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer rep_default.deinit();
+    try fbo.verifyPaintWithOptions(std.testing.allocator, r, &sem, 1.0, clear, .{}, &rep_default.writer);
+    try std.testing.expect(std.mem.find(u8, rep_default.written(), "\"ok\":true") != null);
+
+    // Stricter min_body_contrast=4.5 reports low_contrast while still passing privacy_leak.
+    var rep_strict: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer rep_strict.deinit();
+    try fbo.verifyPaintWithOptions(std.testing.allocator, r, &sem, 1.0, clear, .{ .min_body_contrast = 4.5 }, &rep_strict.writer);
+    try std.testing.expect(std.mem.find(u8, rep_strict.written(), "\"ok\":false") != null);
+    try std.testing.expect(std.mem.find(u8, rep_strict.written(), "\"low_contrast\"") != null);
+    try std.testing.expect(std.mem.find(u8, rep_strict.written(), "\"privacy_leak\"") == null);
 }

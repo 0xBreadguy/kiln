@@ -404,7 +404,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/headless/gpu_tests.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_mod },
+                .{ .name = "kiln-agent", .module = agent_mod },
+            },
         }),
     });
     headless_gpu_tests.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
