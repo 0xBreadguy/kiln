@@ -88,6 +88,19 @@ pub const Annotation = struct {
     actions: ActionFlags = .{},
     /// Optional domain-specific JSON fragment (e.g. `{"coc_px":1.2}`) emitted verbatim under `"meta"`.
     meta_json: ?[]const u8 = null,
+    /// Optional explicit semantic parent `id`. When `null`, `SemanticTree.resolve()` fills it with
+    /// the nearest annotated non-`.hidden` Clay ancestor, and `SemanticWriter.emit()` fills it with
+    /// the owning viewport's `id`.
+    parent_id: ?[]const u8 = null,
+    /// Numeric range and position for sliders, progress bars, and spin buttons.
+    /// Never serialized for `privacy == .secret`.
+    value_min: ?f64 = null,
+    value_max: ?f64 = null,
+    value_now: ?f64 = null,
+    /// Toggle/checkbox state (`null` = not checkable). Never serialized for `privacy == .secret`.
+    checked: ?bool = null,
+    /// Tab/list-item/option selection (`null` = not selectable). Never serialized for `privacy == .secret`.
+    selected: ?bool = null,
 };
 
 pub const Bounds = struct {
@@ -139,6 +152,13 @@ pub const ResolvedNode = struct {
     privacy: Privacy = .public,
     actions: ActionFlags,
     meta_json: ?[]const u8 = null,
+    /// `id` of the nearest annotated ancestor (`null` = top level). See `Annotation.parent_id`.
+    parent_id: ?[]const u8 = null,
+    value_min: ?f64 = null,
+    value_max: ?f64 = null,
+    value_now: ?f64 = null,
+    checked: ?bool = null,
+    selected: ?bool = null,
 
     /// Center of the visible (clipped) region, safe for pointer targeting.
     pub fn hitCenter(self: ResolvedNode) [2]f32 {
@@ -171,7 +191,58 @@ inline fn isFloatingRank(packed_rank: u32) bool {
 const NodeMeta = struct {
     clay_id: u32 = 0,
     paint_rank: u32 = 0,
+    /// True when `parent_id` came from the Clay hierarchy, which never names a `.hidden` node.
+    /// Caller-supplied parents are re-checked before serialization.
+    parent_derived: bool = false,
 };
+
+const NO_ELEMENT: u32 = std.math.maxInt(u32);
+/// Bounds the climb through caller-declared `.hidden` parents, which may form a cycle.
+const MAX_HIDDEN_PARENT_HOPS: usize = 64;
+
+/// Read-only mirrors of the `deps/clay.h` records that hold Clay's child lists and floating attach
+/// targets. Clay keeps no parent links, so `captureHierarchy()` inverts the child lists.
+/// The "parent_id" tests below fail if these layouts drift from `clay.h`.
+const ClayElementConfig = extern struct {
+    const TEXT: u8 = 6;
+    const FLOATING: u8 = 2;
+
+    kind: u8,
+    config: ?*const anyopaque,
+};
+
+const ClayElement = extern struct {
+    /// Aliases `textElementData` when the element carries a `TEXT` config.
+    children: extern struct { indices: [*c]const i32, len: u16 },
+    dimensions: clay.Clay_Dimensions,
+    min_dimensions: clay.Clay_Dimensions,
+    layout_config: ?*const anyopaque,
+    configs: extern struct { len: i32, items: [*c]const ClayElementConfig },
+    id: u32,
+    root_clip_id: u32,
+    tree_root_index: i32,
+
+    fn config(self: *const ClayElement, kind: u8) ?*const anyopaque {
+        if (self.configs.len <= 0) return null;
+        for (self.configs.items[0..@intCast(self.configs.len)]) |cfg| {
+            if (cfg.kind == kind) return cfg.config;
+        }
+        return null;
+    }
+
+    fn childIndices(self: *const ClayElement) []const i32 {
+        if (self.children.len == 0 or self.config(ClayElementConfig.TEXT) != null) return &.{};
+        return self.children.indices[0..self.children.len];
+    }
+};
+
+const ClayHashMapItem = extern struct {
+    bounding_box: clay.Clay_BoundingBox,
+    element_id: clay.Clay_ElementId,
+    element: ?[*]const ClayElement,
+};
+
+extern "c" fn Clay__GetHashMapItem(id: u32) ?*const ClayHashMapItem;
 
 const ViewportRouteScope = union(enum) {
     any,
@@ -196,16 +267,22 @@ pub const SemanticWriter = struct {
     owner_disabled: bool = false,
     emitted_count: usize = 0,
     emitted_modal_offset: ?usize = null,
+    /// Default `parent_id` for emitted nodes: the owning viewport's annotation, or the viewport's
+    /// nearest annotated ancestor when the viewport itself is unannotated or `.hidden`.
+    owner_id: ?[]const u8 = null,
 
     pub fn emit(self: *SemanticWriter, ann: Annotation, bounds: Bounds) void {
+        var owned = self.tree.dupeAnnotation(ann);
+        const derived = owned.parent_id == null;
+        if (derived) owned.parent_id = self.parentFor(owned.id);
         var resolved = buildResolvedNode(
-            self.tree.dupeAnnotation(ann),
+            owned,
             bounds,
             self.clip_bounds,
             self.occluded,
             self.owner_disabled,
         );
-        const meta = NodeMeta{ .clay_id = self.owner_clay_id, .paint_rank = self.paint_rank };
+        const meta = NodeMeta{ .clay_id = self.owner_clay_id, .paint_rank = self.paint_rank, .parent_derived = derived };
         const idx = self.insert_index orelse {
             _ = self.tree.appendWithMeta(resolved, meta);
             return;
@@ -219,6 +296,11 @@ pub const SemanticWriter = struct {
         const prev_emitted = self.emitted_count;
         self.applyDeferredState(resolved, clamped_idx, prev_emitted);
         self.emitted_count = prev_emitted + 1;
+    }
+
+    fn parentFor(self: *const SemanticWriter, node_id: []const u8) ?[]const u8 {
+        const owner = self.owner_id orelse return null;
+        return if (std.mem.eql(u8, owner, node_id)) null else owner;
     }
 
     fn applyDeferredState(self: *SemanticWriter, resolved: ResolvedNode, clamped_idx: usize, prev_emitted: usize) void {
@@ -292,6 +374,12 @@ fn buildResolvedNode(ann: Annotation, bounds: Bounds, clip: Bounds, occluded: bo
         .privacy = ann.privacy,
         .actions = ann.actions,
         .meta_json = ann.meta_json,
+        .parent_id = ann.parent_id,
+        .value_min = ann.value_min,
+        .value_max = ann.value_max,
+        .value_now = ann.value_now,
+        .checked = ann.checked,
+        .selected = ann.selected,
     };
 }
 
@@ -302,6 +390,11 @@ pub const SemanticTree = struct {
     meta: std.ArrayList(NodeMeta) = .empty,
     clay_element_ids: []u32 = &.{},
     clay_element_ranks: []u32 = &.{},
+    /// Parent element index per Clay element index (`NO_ELEMENT` = root), always lower than the
+    /// child's own index. Floating elements parent to their attach target.
+    clay_element_parents: []u32 = &.{},
+    /// 1-based `pending` index of the annotation naming each Clay element (`0` = none).
+    clay_element_owners: []u32 = &.{},
     focus_id: ?[]const u8 = null,
     focus_privacy: Privacy = .public,
     modal_barrier_index: ?usize = null,
@@ -328,6 +421,8 @@ pub const SemanticTree = struct {
         self.meta = .empty;
         self.clay_element_ids = &.{};
         self.clay_element_ranks = &.{};
+        self.clay_element_parents = &.{};
+        self.clay_element_owners = &.{};
         self.focus_id = null;
         self.focus_privacy = .public;
         self.modal_barrier_index = null;
@@ -363,6 +458,7 @@ pub const SemanticTree = struct {
         copy.label = self.dupe(ann.label);
         copy.value = self.dupe(ann.value);
         copy.meta_json = self.dupeOpt(ann.meta_json);
+        copy.parent_id = self.dupeOpt(ann.parent_id);
         return copy;
     }
 
@@ -472,7 +568,27 @@ pub const SemanticTree = struct {
             .owner_clay_id = clay_id,
             .paint_rank = vp_packed,
             .owner_disabled = owner_disabled,
+            .owner_id = self.ownerIdForClayId(clay_id),
         };
+    }
+
+    fn ownerIdForClayId(self: *const SemanticTree, clay_id: u32) ?[]const u8 {
+        if (clay_id == 0 or self.clay_element_owners.len == 0) return null;
+        const idx = std.mem.findScalar(u32, self.clay_element_ids, clay_id) orelse return null;
+        return self.nearestOwnerId(@intCast(idx), "");
+    }
+
+    /// `id` of the closest nameable annotation at or above Clay element `start`, skipping `self_id`.
+    /// Terminates because every parent index is lower than its child's.
+    fn nearestOwnerId(self: *const SemanticTree, start: u32, self_id: []const u8) ?[]const u8 {
+        var idx = start;
+        while (idx != NO_ELEMENT) : (idx = self.clay_element_parents[idx]) {
+            const owner = self.clay_element_owners[idx];
+            if (owner == 0) continue;
+            const owner_id = self.pending.items[owner - 1].ann.id;
+            if (!std.mem.eql(u8, owner_id, self_id)) return owner_id;
+        }
+        return null;
     }
 
     fn findViewportInsertIndex(self: *const SemanticTree, vp_rank: u32, last_owner_idx: ?usize) ?usize {
@@ -506,11 +622,69 @@ pub const SemanticTree = struct {
         self.clay_element_ranks = ranks[0..filled];
     }
 
+    /// Inverts Clay's child lists into `clay_element_parents` and records which annotation names
+    /// each element. Leaves both tables empty (so no parent is derived) if Clay has no usable layout.
+    fn captureHierarchy(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
+        const ids = self.clay_element_ids;
+        if (ids.len == 0 or self.pending.items.len == 0) return;
+        const root_idx = layout.elementIndex(ids[0]) orelse return;
+        if (root_idx != 0) return;
+        const root_item = Clay__GetHashMapItem(ids[0]) orelse return;
+        const elements = (root_item.element orelse return)[0..ids.len];
+
+        const a = self.arena.allocator();
+        const parents = a.alloc(u32, ids.len) catch {
+            self.truncated = true;
+            return;
+        };
+        const owners = a.alloc(u32, ids.len) catch {
+            self.truncated = true;
+            return;
+        };
+        @memset(parents, NO_ELEMENT);
+        @memset(owners, 0);
+        for (elements, ids, 0..) |*el, expected_id, i| {
+            if (el.id != expected_id) return;
+            linkElement(layout, parents, el, i);
+        }
+        for (self.pending.items, 1..) |entry, n| {
+            if (entry.ann.privacy == .hidden or entry.ann.id.len == 0) continue;
+            const idx = layout.elementIndex(entry.clay_id.id) orelse continue;
+            if (idx < owners.len) owners[idx] = @intCast(n);
+        }
+        self.clay_element_parents = parents;
+        self.clay_element_owners = owners;
+    }
+
+    fn linkElement(layout: *clay_mod.LayoutContext, parents: []u32, el: *const ClayElement, i: usize) void {
+        for (el.childIndices()) |child_raw| {
+            const child = std.math.cast(usize, child_raw) orelse continue;
+            if (child > i and child < parents.len) parents[child] = @intCast(i);
+        }
+        // Floating elements are paint-tree roots, absent from every child list.
+        const raw = el.config(ClayElementConfig.FLOATING) orelse return;
+        const floating: *const clay.Clay_FloatingElementConfig = @ptrCast(@alignCast(raw));
+        const target = layout.elementIndex(floating.parentId) orelse return;
+        if (target < i) parents[i] = @intCast(target);
+    }
+
+    fn resolvePending(self: *const SemanticTree, layout: *clay_mod.LayoutContext, entry: PendingEntry) ResolvedNode {
+        var node = resolveEntry(layout, entry);
+        if (node.parent_id != null or self.clay_element_parents.len == 0) return node;
+        const idx = layout.elementIndex(entry.clay_id.id) orelse return node;
+        if (idx < self.clay_element_parents.len) {
+            node.parent_id = self.nearestOwnerId(self.clay_element_parents[idx], node.id);
+        }
+        return node;
+    }
+
     /// Resolves all pending Clay annotations against post-layout bounding boxes, nested Clay
     /// scissor/scroll clip ancestors, and exact Clay `zIndex` + tree pre-order paint order.
+    /// Fills each node's `parent_id` from Clay's element hierarchy unless the annotation set one.
     pub fn resolve(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
         if (layout.isTruncated()) self.truncated = true;
         self.capturePaintRanks(layout);
+        self.captureHierarchy(layout);
         self.pre_resolve_len = self.nodes.items.len;
         const pending_len = self.pending.items.len;
         if (pending_len == 0) return;
@@ -534,15 +708,19 @@ pub const SemanticTree = struct {
             self.clay_element_ids = &.{};
             self.clay_element_ranks = &.{};
             for (self.pending.items) |entry| {
-                _ = self.appendWithMeta(resolveEntry(layout, entry), .{ .clay_id = entry.clay_id.id });
+                _ = self.appendWithMeta(self.resolvePending(layout, entry), .{ .clay_id = entry.clay_id.id, .parent_derived = entry.ann.parent_id == null });
             }
             return;
         };
 
         for (self.pending.items, 0..) |entry, idx| {
             items[idx] = .{
-                .node = resolveEntry(layout, entry),
-                .meta = .{ .clay_id = entry.clay_id.id, .paint_rank = self.clayPackedRank(layout, entry.clay_id.id) },
+                .node = self.resolvePending(layout, entry),
+                .meta = .{
+                    .clay_id = entry.clay_id.id,
+                    .paint_rank = self.clayPackedRank(layout, entry.clay_id.id),
+                    .parent_derived = entry.ann.parent_id == null,
+                },
                 .orig_idx = idx,
             };
         }
@@ -741,24 +919,58 @@ pub const SemanticTree = struct {
         return scope == .element or self.modal_barrier_index == null;
     }
 
+    /// `parent_id` of node `idx` with `.hidden` ancestors skipped, so a caller-supplied parent can
+    /// never disclose a hidden node's `id`.
+    fn publicParentId(self: *const SemanticTree, idx: usize) ?[]const u8 {
+        var parent = self.nodes.items[idx].parent_id orelse return null;
+        if (idx < self.meta.items.len and self.meta.items[idx].parent_derived) return parent;
+        for (0..MAX_HIDDEN_PARENT_HOPS) |_| {
+            const hidden = self.hiddenOnlyNode(parent) orelse return parent;
+            parent = hidden.parent_id orelse return null;
+        }
+        return null;
+    }
+
+    fn hiddenOnlyNode(self: *const SemanticTree, target_id: []const u8) ?*const ResolvedNode {
+        var hidden: ?*const ResolvedNode = null;
+        for (self.nodes.items) |*n| {
+            if (!std.mem.eql(u8, n.id, target_id)) continue;
+            if (n.privacy != .hidden) return null;
+            if (hidden == null) hidden = n;
+        }
+        return hidden;
+    }
+
     /// Writes semantic nodes as a JSON array.
     /// `include_clipped` includes off-screen/clipped nodes (`!visible`), while nodes marked
     /// `privacy == .hidden` are always omitted and `privacy == .secret` nodes redact `value`
-    /// and omit `meta_json`.
+    /// and omit `meta_json`, `value_min`/`value_max`/`value_now`, `checked`, and `selected`.
+    /// `parent_id` and the numeric/state fields are emitted only when set; `parent_id` may name a
+    /// node omitted from this array because it is clipped.
     pub fn writeNodesJson(self: *const SemanticTree, writer: *std.Io.Writer, include_clipped: bool) !void {
         try writer.writeByte('[');
         var first = true;
-        for (self.nodes.items) |n| {
+        for (self.nodes.items, 0..) |n, idx| {
             if (n.privacy == .hidden or (!include_clipped and !n.visible)) continue;
             if (!first) try writer.writeByte(',');
             first = false;
-            try writeSingleNodeJson(writer, n);
+            try writeSingleNodeJson(writer, n, self.publicParentId(idx));
         }
         try writer.writeByte(']');
     }
 };
 
-fn writeSingleNodeJson(writer: *std.Io.Writer, n: ResolvedNode) !void {
+fn writeStateJson(writer: *std.Io.Writer, n: ResolvedNode) !void {
+    inline for (.{ "checked", "selected" }) |field| {
+        if (@field(n, field)) |v| try writer.print(",\"" ++ field ++ "\":{}", .{v});
+    }
+    inline for (.{ "value_min", "value_max", "value_now" }) |field| {
+        // JSON has no NaN/Infinity literal.
+        if (@field(n, field)) |v| if (std.math.isFinite(v)) try writer.print(",\"" ++ field ++ "\":{d}", .{v});
+    }
+}
+
+fn writeSingleNodeJson(writer: *std.Io.Writer, n: ResolvedNode, parent_id: ?[]const u8) !void {
     try writer.writeAll("{\"id\":");
     try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
     try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
@@ -776,6 +988,11 @@ fn writeSingleNodeJson(writer: *std.Io.Writer, n: ResolvedNode) !void {
     );
     if (n.modal) try writer.writeAll(",\"modal\":true");
     if (n.privacy == .secret) try writer.writeAll(",\"privacy\":\"secret\"");
+    if (parent_id) |p| {
+        try writer.writeAll(",\"parent_id\":");
+        try std.json.Stringify.encodeJsonString(p, .{}, writer);
+    }
+    if (n.privacy != .secret) try writeStateJson(writer, n);
     try writer.writeAll(",\"actions\":[");
     var afirst = true;
     inline for (.{ "click", "adjust", "drag", "focus", "text" }) |act| {
@@ -2110,5 +2327,165 @@ test "SemanticWriter modal occlusion edge cases: direct occluded, manual modal, 
 
         try std.testing.expect(tree.find("preres.unann_obj").?.occluded);
         try std.testing.expect(tree.hitTest(40, 40) == null);
+    }
+}
+
+fn expectParent(tree: *const SemanticTree, child: []const u8, parent: ?[]const u8) !void {
+    const actual = (tree.find(child) orelse return error.NodeMissing).parent_id;
+    if (parent) |want| return std.testing.expectEqualStrings(want, actual orelse return error.ParentMissing);
+    try std.testing.expectEqual(null, actual);
+}
+
+test "resolve derives parent_id from Clay ancestry, floating attach targets, and owning viewports" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600 }, dummyMeasure, null);
+    defer layout.deinit();
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    layout.beginLayout();
+    tree.reset();
+    testOpenRoot(null);
+    const form = testFixed("form", 400, 400);
+    _ = testFixed("unannotated.wrapper", 300, 300);
+    clay_mod.text("caption", .{ .fontSize = 16 });
+    tree.annotate(testFixed("save", 80, 40), .{ .id = "save", .role = .button });
+    clay_mod.closeElement();
+    tree.annotate(testFixed("pinned", 80, 40), .{ .id = "pinned", .role = .button, .parent_id = "elsewhere" });
+    clay_mod.closeElement();
+    const secure = testFixed("secure", 80, 40);
+    tree.annotate(secure, .{ .id = "secure.hidden", .role = .panel, .privacy = .hidden });
+    tree.annotate(testFixed("under.hidden", 40, 20), .{ .id = "under.hidden", .role = .button });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    // Attached to its parent: a tooltip stays inside the form.
+    clay_mod.openElement(.{ .id = clay_mod.id("tip"), .floating = .{ .attachTo = clay.CLAY_ATTACH_TO_PARENT } });
+    tree.annotate(clay_mod.id("tip"), .{ .id = "tip", .role = .panel });
+    tree.annotate(testFixed("tip.ok", 20, 20), .{ .id = "tip.ok", .role = .button });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    // Attached to the root: a dialog declared inside the form is still top level.
+    tree.annotate(testFloat("dialog", 10, 10, 100, 100, 5), .{ .id = "dialog", .role = .dialog });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    // Annotating after the children must not change ancestry.
+    tree.annotate(form, .{ .id = "form", .role = .panel });
+    clay_mod.closeElement();
+    const vp = testFixed("vp", 100, 100);
+    tree.annotate(vp, .{ .id = "vp", .role = .viewport });
+    clay_mod.closeElement();
+    const stage = testFixed("stage", 200, 100);
+    tree.annotate(stage, .{ .id = "stage", .role = .panel });
+    const bare_vp = testFixed("vp.bare", 50, 50);
+    clay_mod.closeElement();
+    const hidden_vp = testFixed("vp.hidden", 50, 50);
+    tree.annotate(hidden_vp, .{ .id = "vp.hidden", .role = .viewport, .privacy = .hidden });
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    clay_mod.closeElement();
+    _ = layout.endLayout();
+    tree.resolve(layout);
+    try std.testing.expect(!tree.truncated);
+
+    const clip = Bounds{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    const spot = Bounds{ .x = 1, .y = 1, .w = 5, .h = 5 };
+    testEmitVp(&tree, vp.id, clip, .{ .id = "obj", .role = .viewport_object }, spot);
+    testEmitVp(&tree, vp.id, clip, .{ .id = "obj.sub", .role = .viewport_object, .parent_id = "obj" }, spot);
+    testEmitVp(&tree, bare_vp.id, clip, .{ .id = "obj.bare", .role = .viewport_object }, spot);
+    testEmitVp(&tree, hidden_vp.id, clip, .{ .id = "obj.hidden_vp", .role = .viewport_object }, spot);
+
+    try expectParent(&tree, "form", null);
+    try expectParent(&tree, "save", "form");
+    try expectParent(&tree, "pinned", "elsewhere");
+    try expectParent(&tree, "secure.hidden", "form");
+    try expectParent(&tree, "under.hidden", "form");
+    try expectParent(&tree, "tip", "form");
+    try expectParent(&tree, "tip.ok", "tip");
+    try expectParent(&tree, "dialog", null);
+    try expectParent(&tree, "obj", "vp");
+    try expectParent(&tree, "obj.sub", "obj");
+    try expectParent(&tree, "obj.bare", "stage");
+    try expectParent(&tree, "obj.hidden_vp", "stage");
+
+    const json = try testValidateJson(&tree, true);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "secure.hidden") == null);
+    try std.testing.expect(std.mem.find(u8, json, "\"vp.hidden\"") == null);
+}
+
+test "derived parent_id matches the declared nesting of random Clay trees" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 800, .height = 600, .max_elements = 512 }, dummyMeasure, null);
+    defer layout.deinit();
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    const COUNT = 100;
+    for (0..50) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        var open: [COUNT]usize = undefined;
+        var depth: usize = 0;
+        var parents: [COUNT]?usize = @splat(null);
+        var annotated: [COUNT]bool = @splat(false);
+
+        layout.beginLayout();
+        tree.reset();
+        for (0..COUNT) |i| {
+            while (depth > 0 and rand.uintLessThan(u8, 5) < 2) : (depth -= 1) clay_mod.closeElement();
+            const floating = depth > 0 and rand.uintLessThan(u8, 8) == 0;
+            const cid = clay_mod.idIndexed("n", @intCast(i));
+            clay_mod.openElement(.{ .id = cid, .floating = .{ .attachTo = if (floating) clay.CLAY_ATTACH_TO_PARENT else clay.CLAY_ATTACH_TO_NONE } });
+            if (rand.boolean()) clay_mod.text("t", .{ .fontSize = 8 });
+            for (0..depth) |up| {
+                const ancestor = open[depth - 1 - up];
+                if (!annotated[ancestor]) continue;
+                parents[i] = ancestor;
+                break;
+            }
+            annotated[i] = rand.boolean();
+            if (annotated[i]) tree.annotate(cid, .{ .id = layout.fmt("n{d}", .{i}) });
+            open[depth] = i;
+            depth += 1;
+        }
+        while (depth > 0) : (depth -= 1) clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+        try std.testing.expect(!tree.truncated);
+
+        errdefer std.debug.print("seed: {d}\n", .{seed});
+        for (annotated, parents, 0..) |present, parent, i| {
+            if (!present) continue;
+            try expectParent(&tree, layout.fmt("n{d}", .{i}), if (parent) |p| layout.fmt("n{d}", .{p}) else null);
+        }
+    }
+}
+
+test "hierarchy and state JSON is additive, finite, and never discloses private nodes" {
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+    const full = Bounds{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    var w = SemanticWriter{ .tree = &tree, .clip_bounds = full };
+
+    // No new metadata: byte-identical to the v1.1.0 encoding.
+    w.emit(.{ .id = "plain", .role = .button, .label = "Go" }, full);
+    {
+        const json = try testValidateJson(&tree, true);
+        defer std.testing.allocator.free(json);
+        try std.testing.expectEqualStrings("[{\"id\":\"plain\",\"role\":\"button\",\"label\":\"Go\",\"value\":\"\"," ++
+            "\"bounds\":[0.0,0.0,100.0,100.0],\"visible_bounds\":[0.0,0.0,100.0,100.0],\"visible\":true," ++
+            "\"clipped\":false,\"occluded\":false,\"focused\":false,\"disabled\":false,\"actions\":[]}]", json);
+    }
+
+    tree.reset();
+    w.emit(.{ .id = "panel" }, full);
+    w.emit(.{ .id = "vault", .privacy = .hidden, .parent_id = "panel", .value_now = 9.5 }, full);
+    w.emit(.{ .id = "gain", .role = .slider, .parent_id = "vault", .value_min = -1, .value_max = std.math.inf(f64), .value_now = 0.25, .checked = false, .selected = true }, full);
+    w.emit(.{ .id = "pin", .privacy = .secret, .value_min = 11, .value_max = 77, .value_now = 42, .checked = true, .selected = true }, full);
+    const json = try testValidateJson(&tree, true);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "vault") == null);
+    try std.testing.expect(std.mem.find(u8, json, ",\"parent_id\":\"panel\",\"checked\":false,\"selected\":true,\"value_min\":-1,\"value_now\":0.25,\"actions\"") != null);
+    const secret = json[std.mem.find(u8, json, "\"id\":\"pin\"").?..];
+    for ([_][]const u8{ "value_", "checked", "selected", "42", "77", "11" }) |leak| {
+        try std.testing.expect(std.mem.find(u8, secret, leak) == null);
     }
 }
