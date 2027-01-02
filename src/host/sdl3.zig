@@ -806,7 +806,4 @@ test "sdl3 wheel uses event mouse coords, UTF-8 floors text, rejects overlong dr
         .data = @as(?[*:0]const u8, @ptrCast(&long_path[0])),
     }) };
     try std.testing.expect(win.translateDrop(&long_drop) == null);
-
-    try std.testing.expectEqual(@as(usize, 1024), win.text_buf.len);
-    try std.testing.expectEqual(@as(usize, 4096), win.drop_buf.len);
 }

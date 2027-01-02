@@ -128,12 +128,28 @@ static KilnClipBounds kiln_clay_clip_bounds(Clay_Context *ctx, Clay_LayoutElemen
     KilnClipBounds clip = { 0, 0, ctx->layoutDimensions.width, ctx->layoutDimensions.height };
     Clay_LayoutElement *base = ctx->layoutElements.internalArray;
     uint32_t root_clip_id = elem->rootClipElementId;
+    const Clay__LayoutElementTreeRoot *tree_root = NULL;
+    if (elem->treeRootIndex >= 0 && elem->treeRootIndex < ctx->layoutElementTreeRoots.length) {
+        tree_root = Clay__LayoutElementTreeRootArray_Get(&ctx->layoutElementTreeRoots, elem->treeRootIndex);
+    }
     for (int depth = 0; depth < 64; ++depth) {
         if (elem < base || elem >= base + ctx->layoutElements.length) break;
         int32_t idx = (int32_t)(elem - base);
         if (idx >= ctx->layoutElementClipElementIds.length) break;
         uint32_t clip_id = (uint32_t)Clay__int32_tArray_GetValue(&ctx->layoutElementClipElementIds, idx);
         if (clip_id == 0 || clip_id == elem->id) break;
+        if (clip_id == root_clip_id && tree_root && tree_root->hasEmittedClip) {
+            Clay_BoundingBox box = tree_root->emittedClipBox;
+            if (tree_root->emittedClip.horizontal) {
+                if (box.x > clip.x0) clip.x0 = box.x;
+                if (box.x + box.width < clip.x1) clip.x1 = box.x + box.width;
+            }
+            if (tree_root->emittedClip.vertical) {
+                if (box.y > clip.y0) clip.y0 = box.y;
+                if (box.y + box.height < clip.y1) clip.y1 = box.y + box.height;
+            }
+            break;
+        }
         Clay_LayoutElementHashMapItem *item = Clay__GetHashMapItem(clip_id);
         if (!item || item == &Clay_LayoutElementHashMapItem_DEFAULT ||
             item->generation != ctx->generation + 1 || !item->layoutElement) break;

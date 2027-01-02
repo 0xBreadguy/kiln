@@ -310,15 +310,7 @@ pub const HeadlessDriver = struct {
     }
 
     fn capturePngCb(raw: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void {
-        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        if (sem.truncated) return error.SemanticTreeTruncated;
-        try png_mod.validateSafeRelativePath(rel_path);
-        const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
-        defer self.allocator.free(rgba);
-        session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
-        const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
-        defer self.allocator.free(png_bytes);
-        try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
+        return capturePngAndProbeCb(raw, rel_path, &.{}, &.{}, sem);
     }
 
     fn capturePngAndProbeCb(
@@ -435,13 +427,21 @@ pub fn processNdjsonStreamLimited(allocator: std.mem.Allocator, stdin: *std.Io.R
     while (true) {
         line_w.clearRetainingCapacity();
         var eof = false;
-        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(limit + 1))) |_| {
+        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(limit + 2))) |_| {
             _ = stdin.takeByte() catch |err| switch (err) {
                 error.EndOfStream => eof = true,
                 error.ReadFailed => return error.ReadFailed,
             };
-            if (eof and line_w.written().len == 0) break;
-            const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
+            const raw = line_w.written();
+            if (eof and raw.len == 0) break;
+            const no_cr = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+            if (no_cr.len > limit) {
+                try session_mod.writeErr(stdout, "line_too_long");
+                try stdout.flush();
+                if (eof) break;
+                continue;
+            }
+            const trimmed = std.mem.trim(u8, no_cr, " \t");
             if (trimmed.len > 0) {
                 handle(ctx, trimmed, stdout) catch |err| if (err == error.WriteFailed) return error.WriteFailed else try session_mod.writeErr(stdout, @errorName(err));
                 try stdout.flush();

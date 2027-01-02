@@ -328,7 +328,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 - `output_name` (default `"kiln_atlas.bin"`), `width` (default `2048`), `max_height` (default `2048`).
 - `min_space_em` (default `0.27`): minimum word-space (`U+0020`/`U+00A0`) advance in ems for proportional fonts to prevent small-px space collapse (`0` disables).
-- `fonts: []const FontBakeEntry`: each entry takes `path`, comma-separated `sizes`, optional per-font UTF-8 `subset` (`--subset`), and optional per-size `subset_sizes: []const FontSubset` (`--subset-sizes <sizes> <chars>`). Subsets automatically include the `'?'` fallback glyph.
+- `fonts: []const FontBakeEntry`: each entry takes `path`, comma-separated `sizes`, optional `scales` (default `"1"`, e.g. `"1,2"` for HiDPI Retina faces selected via `TextAtlas.pickFaceForDpr` with device-pixel snapping and unchanged logical layout advances), optional per-font UTF-8 `subset` (`--subset`), and optional per-size `subset_sizes: []const FontSubset` (`--subset-sizes <sizes> <chars>`). Subsets automatically include the `'?'` fallback glyph.
 
 ### `KLA1` Format & Runtime (`src/text/atlas.zig`, `src/text/eac_r11_codec.zig`)
 
@@ -367,7 +367,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 ### NDJSON Wire Contract (`src/headless/driver.zig`)
 
-`HeadlessDriver` exposes both direct Zig methods and a line-delimited JSON stdio loop (`runStdioLoop()` / `handleCommandJson()`, max line length 256 KiB).
+- **`kiln.headless` (`src/headless/driver.zig`):** `HeadlessDriver` exposes both direct Zig methods and a line-delimited JSON stdio loop (`runStdioLoop()` / `handleCommandJson()`, default max line length 1 MiB, configurable up to 16 MiB via `processNdjsonStreamLimited()`). Unknown NDJSON fields fail closed with `"unknown_field"`; `"probes"` is accepted as an alias for `"probe"` (supplying both returns `"duplicate_field"`). `AgentSession.setMaxTicksPerCommand()` enforces an aggregate tick budget per command (`"tick_budget_exceeded"`), and `setStrictDelivery(true)` fails closed on unhandled key/text events (`"events_unsupported"`) or unknown key names (`"unknown_key"`). `snapshot` exposes a `"capabilities"` object (`events`, `actions`, `capture`, `probe`, `scroll_into_view`) and reuses a single masked RGBA readback when both `png` and `probe`/`probes` are requested. `FrameRecorder` surfaces frame-size mismatches via `skipped_size_mismatch` and optional `fail_on_size_mismatch`.
 
 | Command | Request JSON | Response JSON |
 | --- | --- | --- |

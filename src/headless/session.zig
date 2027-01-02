@@ -182,6 +182,7 @@ const SemanticDiff = struct {
     allocator: std.mem.Allocator,
     before: std.ArrayList(NodeSnap) = .empty,
     index: std.StringHashMapUnmanaged(usize) = .empty,
+    seen: []bool = &.{},
 
     fn capture(allocator: std.mem.Allocator, sem: *const semantics_mod.SemanticTree) !SemanticDiff {
         var diff = SemanticDiff{ .allocator = allocator };
@@ -199,10 +200,12 @@ const SemanticDiff = struct {
             const gop = diff.index.getOrPutAssumeCapacity(item.id);
             if (!gop.found_existing) gop.value_ptr.* = i;
         }
+        diff.seen = try allocator.alloc(bool, diff.before.items.len);
         return diff;
     }
 
     fn deinit(self: *SemanticDiff) void {
+        if (self.seen.len > 0) self.allocator.free(self.seen);
         self.index.deinit(self.allocator);
         for (self.before.items) |item| {
             self.allocator.free(item.id);
@@ -212,16 +215,14 @@ const SemanticDiff = struct {
     }
 
     fn writeChangesJson(self: *const SemanticDiff, after: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) !void {
-        const seen = try self.allocator.alloc(bool, self.before.items.len);
-        defer self.allocator.free(seen);
-        @memset(seen, false);
+        @memset(self.seen, false);
         try writer.writeByte('[');
         var first = true;
         for (after.nodes.items) |n| {
             if (n.privacy == .hidden) continue;
             const cur_val = publicValue(n);
             if (self.index.get(n.id)) |idx| {
-                seen[idx] = true;
+                self.seen[idx] = true;
                 try writeModifiedChange(writer, &first, n, self.before.items[idx], cur_val);
             } else {
                 try writeChangePrefix(writer, &first, n.id);
@@ -231,7 +232,7 @@ const SemanticDiff = struct {
             }
         }
         for (self.before.items, 0..) |prev, i| {
-            if (seen[i]) continue;
+            if (self.index.get(prev.id) != i or self.seen[i]) continue;
             try writeChangePrefix(writer, &first, prev.id);
             try writer.writeAll(",\"removed\":true}");
         }
@@ -440,8 +441,6 @@ const CommandReq = struct {
     include_snapshot: bool = false,
     probes: std.ArrayList([2]i32) = .empty,
     seen: u64 = 0,
-    saw_probe: bool = false,
-    saw_probes: bool = false,
     single: StepSpec = .{},
     batch: std.ArrayList(StepSpec) = .empty,
     has_batch: bool = false,
@@ -559,6 +558,14 @@ pub const AgentSession = struct {
 
     fn endTickBudget(self: *AgentSession) void {
         self.tick_budget_active = false;
+    }
+
+    fn hasTickBudget(self: *AgentSession, need: u64) bool {
+        if (!self.tick_budget_active) return true;
+        const rem: u64 = self.max_ticks_per_command -| self.ticks_this_command;
+        if (need <= rem) return true;
+        self.tick_budget_hit = true;
+        return false;
     }
 
     fn consumeTick(self: *AgentSession) bool {
@@ -785,8 +792,8 @@ pub const AgentSession = struct {
             .{
                 self.app.on_event != null,
                 self.app.on_action != null,
-                backend.capture_png != null or backend.capture_png_and_probe != null,
-                backend.probe_pixel != null or backend.capture_png_and_probe != null,
+                backend.capture_png != null,
+                backend.probe_pixel != null,
                 self.app.scroll_into_view != null,
             },
         );
@@ -860,6 +867,7 @@ pub const AgentSession = struct {
     }
 
     fn invokeSemanticAction(self: *AgentSession, backend: BackendHooks, cb: @typeInfo(@FieldType(AppCallbacks, "on_action")).optional.child, act: SemanticAction) StepOutcome {
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         return switch (cb(self.app.ctx, act)) {
             .ok => {
                 if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
@@ -895,6 +903,14 @@ pub const AgentSession = struct {
         };
     }
 
+    fn pointerTicksNeeded(kind: PointerAction, drag_steps: u32) u64 {
+        return switch (kind) {
+            .wheel, .hover => 1,
+            .click => 2,
+            .drag => @as(u64, drag_steps) + 1,
+        };
+    }
+
     fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: PointerAction, step: *const StepSpec) StepOutcome {
         // Hover never interrupts a press; clicks and drags only replace an earlier agent press.
         if (kind != .wheel and self.pointer_capture != .none and (kind == .hover or self.press_source != .agent)) return .{ .err = "pointer_busy" };
@@ -905,6 +921,7 @@ pub const AgentSession = struct {
             else => .none,
         };
         var act = pointerAction(kind, step);
+        if (!self.hasTickBudget(pointerTicksNeeded(kind, act.drag_steps))) return .{ .err = "tick_budget_exceeded" };
         const node = switch (self.stepTarget(backend, &act, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
@@ -983,6 +1000,7 @@ pub const AgentSession = struct {
         if (self.strict_delivery and self.app.on_event == null) return .{ .err = "events_unsupported" };
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = kname, .key = chord.key, .mods = host_mod.Modifiers.merge(chord.mods, step.mods) };
         if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         if (self.app.on_event) |cb| {
             cb(self.app.ctx, .{ .key_down = .{ .key = act.key.?, .repeat = false, .mods = act.mods, .source = .agent } });
             cb(self.app.ctx, .{ .key_up = .{ .key = act.key.?, .mods = act.mods, .source = .agent } });
@@ -996,6 +1014,7 @@ pub const AgentSession = struct {
         if (self.strict_delivery and self.app.on_event == null) return .{ .err = "events_unsupported" };
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = step.text orelse step.value orelse return .{ .err = "missing_text" } };
         if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = act.value.?, .source = .agent } });
         if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
         return .{ .ok = null };
@@ -1154,7 +1173,7 @@ pub const AgentSession = struct {
             };
         }
         const cb = self.app.on_event orelse return;
-        const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
+        const btn: host_mod.MouseButton = @fromBackingInt(@min(button, @backingInt(host_mod.MouseButton.x2)));
         cb(self.app.ctx, switch (kind) {
             .pointer_move => .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } },
             .pointer_down => .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
@@ -1218,14 +1237,7 @@ pub const AgentSession = struct {
                 .png => req.png_path = try cur.optString(),
                 .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
                 .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
-                .probe => {
-                    req.saw_probe = true;
-                    try self.parseProbesArray(cur, &req.probes);
-                },
-                .probes => {
-                    req.saw_probes = true;
-                    try self.parseProbesArray(cur, &req.probes);
-                },
+                .probe, .probes => try self.parseProbesArray(cur, &req.probes),
                 .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
                 .time_ms => req.time_ms = try cur.real(),
                 .settle => req.do_settle = (try cur.boolean()) orelse false,
@@ -1240,7 +1252,9 @@ pub const AgentSession = struct {
             }
         }
         if (hasUnknownFields(&obj)) return error.UnknownField;
-        if (req.saw_probe and req.saw_probes) return error.DuplicateField;
+        const probe_bit = @as(u64, 1) << @backingInt(ReqField.probe);
+        const probes_bit = @as(u64, 1) << @backingInt(ReqField.probes);
+        if ((req.seen & probe_bit) != 0 and (req.seen & probes_bit) != 0) return error.DuplicateField;
         if (req.op) |op| try rejectDisallowedFields(ReqField, &req, op);
         return req;
     }
@@ -1346,6 +1360,7 @@ pub const AgentSession = struct {
             if (req.do_settle) steps_taken += try self.settleBudgeted(backend, req.max_frames, false, writer) orelse return;
         } else {
             if (req.frames) |n| {
+                if (!self.hasTickBudget(n)) return writeErr(writer, "tick_budget_exceeded");
                 var i: u64 = 0;
                 while (i < n) : (i += 1) {
                     if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
@@ -3358,12 +3373,13 @@ test "AgentSession enforces max_ticks_per_command and strict delivery" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
 
+    sess.stepOne(backend);
     sess.setMaxTicksPerCommand(2);
     try sess.handleCommandJson(backend, "{\"op\":\"seek\",\"frames\":8}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+    try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
 
     out.clearRetainingCapacity();
-    sess.clock.frame_index = 1;
     try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box\",\"dx\":10,\"steps\":8}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
 
@@ -3384,4 +3400,75 @@ test "AgentSession enforces max_ticks_per_command and strict delivery" {
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"not-a-key\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "unknown_key") != null);
+}
+
+test "injectEvent preserves x1/x2 side buttons, tick budget rejects before events, and duplicate IDs do not fake removals" {
+    const App = struct {
+        events: usize = 0,
+        last_btn: ?host_mod.MouseButton = null,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            const id1 = clay_mod.id("box1");
+            clay_mod.openElement(.{ .id = id1, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(id1, .{ .id = "dup", .role = .button, .label = "One", .actions = .{ .click = true, .drag = true } });
+            clay_mod.closeElement();
+            const id2 = clay_mod.id("box2");
+            clay_mod.openElement(.{ .id = id2, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(id2, .{ .id = "dup", .role = .button, .label = "Two", .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+            switch (ev) {
+                .pointer_down => |p| self.last_btn = p.button,
+                else => {},
+            }
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 100, .height = 60, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 100, .height = 60 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = App{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = App.update,
+        .layout = App.layout,
+        .on_event = App.onEvent,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    sess.stepOne(backend);
+
+    // Side mouse buttons .x1 and .x2 arrive intact (never clamped to .right).
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .x1, .mods = .{} } });
+    try std.testing.expectEqual(host_mod.MouseButton.x1, app.last_btn.?);
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_up = .{ .x = 10, .y = 10, .button = .x1, .mods = .{} } });
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .x2, .mods = .{} } });
+    try std.testing.expectEqual(host_mod.MouseButton.x2, app.last_btn.?);
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_up = .{ .x = 10, .y = 10, .button = .x2, .mods = .{} } });
+
+    // Pre-checked tick budget delivers zero events when a click (needs 2) exceeds budget 1.
+    app.events = 0;
+    sess.setMaxTicksPerCommand(1);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"One\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.events);
+
+    // Duplicate semantic IDs still on screen must not be reported as removed.
+    sess.setMaxTicksPerCommand(0);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"a\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"removed\":true") == null);
 }

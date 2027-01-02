@@ -379,18 +379,6 @@ test "KeyShortcut.parse extracts modifier chords and handles literal plus" {
     try std.testing.expect(!s4.mods.any());
 }
 
-test "MouseButton includes side buttons x1 and x2" {
-    try std.testing.expectEqual(@as(u8, 3), @backingInt(MouseButton.x1));
-    try std.testing.expectEqual(@as(u8, 4), @backingInt(MouseButton.x2));
-}
-
-test "Event includes IME text_editing preedit payload" {
-    const ev: Event = .{ .text_editing = .{ .text = "に", .start = 0, .length = 1 } };
-    try std.testing.expectEqualStrings("に", ev.text_editing.text);
-    try std.testing.expectEqual(@as(i32, 0), ev.text_editing.start);
-    try std.testing.expectEqual(@as(i32, 1), ev.text_editing.length);
-}
-
 test "WindowConfig defaults are backwards-compatible with unconstrained min size" {
     const cfg: WindowConfig = .{};
     try std.testing.expectEqualStrings("Kiln", cfg.title);

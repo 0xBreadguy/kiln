@@ -1155,6 +1155,7 @@ typedef struct {
     Clay__ElementConfigArraySlice elementConfigs;
     uint32_t id;
     uint32_t rootClipElementId; // Kiln: last scissor inherited from outside this paint tree.
+    int32_t treeRootIndex; // Kiln: paint tree root index for emitted floating-scissor parity.
 } Clay_LayoutElement;
 
 CLAY__ARRAY_DEFINE(Clay_LayoutElement, Clay_LayoutElementArray)
@@ -1233,6 +1234,9 @@ typedef struct {
     uint32_t clipElementId; // This can be zero if there is no clip element
     int16_t zIndex;
     Clay_Vector2 pointerOffset; // Only used when scroll containers are managed externally
+    Clay_BoundingBox emittedClipBox; // Kiln: exact scissor box emitted for this root.
+    Clay_ClipRenderData emittedClip; // Kiln: exact scissor axes emitted for this root.
+    bool hasEmittedClip;
 } Clay__LayoutElementTreeRoot;
 
 CLAY__ARRAY_DEFINE(Clay__LayoutElementTreeRoot, Clay__LayoutElementTreeRootArray)
@@ -2158,10 +2162,10 @@ void Clay__ConfigureOpenElementPtr(const Clay_ElementDeclaration *declaration) {
                 scrollOffset->openThisFrame = true;
             }
         }
-        if (!scrollOffset) {
+        if (!scrollOffset && context->scrollContainerDatas.length < context->scrollContainerDatas.capacity) {
             scrollOffset = Clay__ScrollContainerDataInternalArray_Add(&context->scrollContainerDatas, CLAY__INIT(Clay__ScrollContainerDataInternal){.layoutElement = openLayoutElement, .scrollOrigin = {-1,-1}, .elementId = openLayoutElement->id, .openThisFrame = true});
         }
-        if (context->externalScrollHandlingEnabled) {
+        if (scrollOffset && context->externalScrollHandlingEnabled) {
             scrollOffset->scrollPosition = Clay__QueryScrollOffset(scrollOffset->elementId, context->queryScrollOffsetUserData);
         }
     }
@@ -2743,12 +2747,16 @@ void Clay__CalculateFinalLayout(void) {
                     }
                     break;
                 }
+                Clay_ClipRenderData emittedClip = {
+                    .horizontal = !clipConfig || clipConfig->horizontal,
+                    .vertical = !clipConfig || clipConfig->vertical,
+                };
+                root->emittedClipBox = clipHashMapItem->boundingBox;
+                root->emittedClip = emittedClip;
+                root->hasEmittedClip = true;
                 Clay__AddRenderCommand(CLAY__INIT(Clay_RenderCommand) {
                     .boundingBox = clipHashMapItem->boundingBox,
-                    .renderData = { .clip = {
-                        .horizontal = !clipConfig || clipConfig->horizontal,
-                        .vertical = !clipConfig || clipConfig->vertical,
-                    }},
+                    .renderData = { .clip = emittedClip },
                     .userData = 0,
                     .id = Clay__HashNumber(rootElement->id, rootElement->childrenOrTextContent.children.length + 10).id, // TODO need a better strategy for managing derived ids
                     .zIndex = root->zIndex,
@@ -2770,6 +2778,7 @@ void Clay__CalculateFinalLayout(void) {
             if (!context->treeNodeVisited.internalArray[dfsBuffer.length - 1]) {
                 context->treeNodeVisited.internalArray[dfsBuffer.length - 1] = true;
                 currentElement->rootClipElementId = root->clipElementId;
+                currentElement->treeRootIndex = rootIndex;
 
                 Clay_BoundingBox currentElementBoundingBox = { currentElementTreeNode->position.x, currentElementTreeNode->position.y, currentElement->dimensions.width, currentElement->dimensions.height };
                 if (Clay__ElementHasConfig(currentElement, CLAY__ELEMENT_CONFIG_TYPE_FLOATING)) {
@@ -4002,7 +4011,15 @@ void Clay_SetPointerState(Clay_Vector2 position, bool isPointerDown) {
                 Clay_BoundingBox elementBox = mapItem->boundingBox;
                 elementBox.x -= root->pointerOffset.x;
                 elementBox.y -= root->pointerOffset.y;
-                if ((Clay__PointIsInsideRect(position, elementBox)) && (clipElementId == 0 || (Clay__PointIsInsideRect(position, clipItem->boundingBox)))) {
+                bool inClip = true;
+                if (clipElementId != 0 && clipItem && clipItem->layoutElement) {
+                    Clay_ClipElementConfig *clipCfg = Clay__FindElementConfigWithType(clipItem->layoutElement, CLAY__ELEMENT_CONFIG_TYPE_CLIP).clipElementConfig;
+                    bool checkH = !clipCfg || clipCfg->horizontal;
+                    bool checkV = !clipCfg || clipCfg->vertical;
+                    if (checkH && (position.x < clipItem->boundingBox.x || position.x > clipItem->boundingBox.x + clipItem->boundingBox.width)) inClip = false;
+                    if (checkV && (position.y < clipItem->boundingBox.y || position.y > clipItem->boundingBox.y + clipItem->boundingBox.height)) inClip = false;
+                }
+                if (Clay__PointIsInsideRect(position, elementBox) && inClip) {
                     if (mapItem->onHoverFunction) {
                         mapItem->onHoverFunction(mapItem->elementId, context->pointerInfo, mapItem->hoverFunctionUserData);
                     }
@@ -4231,6 +4248,27 @@ void Clay_BeginLayout(void) {
         for (int32_t i = 0; i < context->layoutElementsHashMap.capacity; ++i) {
             context->layoutElementsHashMap.internalArray[i] = -1;
         }
+    } else if (context->layoutElementsHashMapInternal.length >= (context->layoutElementsHashMapInternal.capacity * 3) / 4) {
+        // Kiln: reclaim stale IDs from older frames before churning lists can fill the persistent table.
+        for (int32_t i = 0; i < context->layoutElementsHashMap.capacity; ++i) {
+            context->layoutElementsHashMap.internalArray[i] = -1;
+        }
+        int32_t kept = 0;
+        uint32_t liveGen = context->generation + 1;
+        for (int32_t i = 0; i < context->layoutElementsHashMapInternal.length; ++i) {
+            Clay_LayoutElementHashMapItem item = context->layoutElementsHashMapInternal.internalArray[i];
+            if (item.generation != liveGen) continue;
+            Clay__DebugElementData dbg = item.debugData ? *item.debugData : CLAY__INIT(Clay__DebugElementData) CLAY__DEFAULT_STRUCT;
+            context->debugElementData.internalArray[kept] = dbg;
+            item.debugData = &context->debugElementData.internalArray[kept];
+            uint32_t bucket = item.elementId.id % context->layoutElementsHashMap.capacity;
+            item.nextIndex = context->layoutElementsHashMap.internalArray[bucket];
+            context->layoutElementsHashMapInternal.internalArray[kept] = item;
+            context->layoutElementsHashMap.internalArray[bucket] = kept;
+            kept++;
+        }
+        context->layoutElementsHashMapInternal.length = kept;
+        context->debugElementData.length = kept;
     }
     // Kiln: retire scroll/clip records not declared during the previous layout so the fixed-capacity
     // table can never fill up (the app never calls Clay_UpdateScrollContainers, which normally prunes).

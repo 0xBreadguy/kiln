@@ -1017,7 +1017,8 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
         }
     }.build);
     const pass_draws = renderer.draws;
-    if (pass.draw_calls != ext_frames or pass.last_count != 400 or renderer.pass_draws != 1 or pass_draws != 3) return error.CustomPassBatchingGateFailed;
+    const pass_pass_draws = renderer.pass_draws;
+    if (pass.draw_calls != ext_frames or pass.last_count != 400 or pass_pass_draws != 1 or pass_draws != 3) return error.CustomPassBatchingGateFailed;
     const card_bb = layout.getElementData(cl.idIndexed("pass-card", 399)).boundingBox;
     const card_px = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @trunc(card_bb.x + card_bb.width - 8), @trunc(card_bb.y + card_bb.height * 0.5));
     if (!std.mem.eql(u8, &card_px, &[4]u8{ 51, 102, 204, 255 })) return error.CustomPassPixelGateFailed;
@@ -1046,7 +1047,7 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
 
     if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
     std.debug.print("[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay_cpu={d:.1} us (flush={d:.1} us) | gate=OK\n", .{
-        pass_med.total_us, pass_med.render_us, pass_draws, renderer.pass_draws, pass_replay.cpu_us, pass_replay.flush_us,
+        pass_med.total_us, pass_med.render_us, pass_draws, pass_pass_draws, pass_replay.cpu_us, pass_replay.flush_us,
     });
     std.debug.print("[bench:clipped_cards] 40 clipped cards: median={d:.1} us/frame (render={d:.1} us) | draws={d} | dpr2_flush={d:.1} us | gate=OK\n", .{
         clip_med.total_us, clip_med.render_us, clip_draws, hidpi_us,

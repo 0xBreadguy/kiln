@@ -865,7 +865,7 @@ pub const TextAtlas = struct {
             const g = &face.glyphs[gi];
             if (g.w > 0.0 and g.h > 0.0) {
                 const gx0 = snapPx(pen_x + g.xoff * scale, dpr);
-                const gy0 = if (scale == 1.0) baseline_y + @round(g.yoff) else baseline_y + g.yoff * scale;
+                const gy0 = snapPx(baseline_y + g.yoff * scale, dpr);
                 if (!reserved) {
                     out.ensureUnusedCapacity(allocator, target.stride()) catch
                         return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;

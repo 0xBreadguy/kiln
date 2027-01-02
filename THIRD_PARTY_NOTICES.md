@@ -19,11 +19,11 @@ Kiln is licensed under the [MIT License](LICENSE). It bundles the third-party co
 
 [deps/clay.h](deps/clay.h) is an **altered source version**, not the original software. Its header marks it as such. Kiln's changes:
 
-- Raises the `scrollContainerDatas` cap from 10 to 64 and retires records left undeclared by the previous layout.
+- Raises the `scrollContainerDatas` cap from 10 to 64, retires records left undeclared by the previous layout, and skips inserting beyond capacity so >64 sibling clip containers do not trigger an internal error.
 - Guards blank lines against an out-of-bounds read during text wrapping.
 - Always emits balanced `SCISSOR_START` / `SCISSOR_END` commands.
-- Preserves the inherited scissor axes on floating roots and records each element's root clip ID for hit testing and privacy bounds.
-- Reports element and ID table overflow, skips configuration of dropped elements, and clears the ID table or text measurement cache after it overflows.
+- Preserves the inherited scissor box and axes on floating roots, applies single-axis clip checks in `Clay_SetPointerState`, and records each element's root clip ID and tree root index for hit testing and privacy bounds.
+- Reports element and ID table overflow, compacts stale IDs before the persistent table fills across frames, skips configuration of dropped elements, and clears the ID table or text measurement cache after it overflows.
 - Applies an explicit `childOffset` even when no scroll record exists.
 - Makes `Clay__currentContext` thread-local.
 - Backports upstream [`3ccfa0f`](https://github.com/nicbarker/clay/commit/3ccfa0f): clip containers exclude `childGap` from their minimum size.

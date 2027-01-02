@@ -13,6 +13,18 @@ test "FontBakeEntry.scales bakes 1x and 2x faces picked by dpr without shifting 
     try std.testing.expectEqual(@as(f32, 28.0), atlas.pickFaceForDpr(0, 14, 2.0).face.px);
     try std.testing.expectEqual(@as(f32, 32.0), atlas.pickFaceForDpr(0, 16, 2.0).face.px);
     try std.testing.expectEqual(@as(f32, 14.0 / 28.0), atlas.pickFaceForDpr(0, 14, 2.0).scale);
+
+    // At fractional DPR 1.5, both X and Y glyph origins must land on the device-pixel grid.
+    var insts: std.ArrayList(text.atlas.GlyphInstance) = .empty;
+    defer insts.deinit(std.testing.allocator);
+    _ = atlas.appendGlyphInstancesBoundedDpr(std.testing.allocator, &insts, "Hi!g", 10.3, 12.1, 24.0, 0, 16, 0, .{ 255, 255, 255, 255 }, 1.5);
+    try std.testing.expect(insts.items.len == 4);
+    for (insts.items) |g| {
+        const dx = g.pos[0] * 1.5;
+        const dy = g.pos[1] * 1.5;
+        try std.testing.expectApproxEqAbs(@round(dx), dx, 1e-4);
+        try std.testing.expectApproxEqAbs(@round(dy), dy, 1e-4);
+    }
 }
 
 test "KLA1 baked demo atlas loads, measures, kerns, wraps linearly, and decodes cleanly" {
@@ -72,9 +84,10 @@ fn fitTextReference(allocator: std.mem.Allocator, atlas: *const text.atlas.TextA
         _ = text.atlas.TextAtlas.nextCodepointSafe(s, &end);
         if ((std.unicode.utf8ByteSequenceLength(s[start]) catch 1) > s.len - start) break;
         const candidate = try std.mem.concat(allocator, u8, &.{ s[0..end], "\u{2026}" });
-        if (!(atlas.measureText(candidate, font_id, sz, 0).width <= max_w)) break;
-        const dangling = std.mem.endsWith(u8, s[0..end], "\u{00B7}") or std.mem.findScalar(u8, " ,:-", s[end - 1]) != null;
-        if (!dangling) best = candidate;
+        if (atlas.measureText(candidate, font_id, sz, 0).width <= max_w) {
+            const dangling = std.mem.endsWith(u8, s[0..end], "\u{00B7}") or std.mem.findScalar(u8, " ,:-", s[end - 1]) != null;
+            if (!dangling) best = candidate;
+        }
     }
     return .{ .text = best, .size = sz };
 }

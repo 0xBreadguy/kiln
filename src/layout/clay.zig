@@ -337,6 +337,7 @@ fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.c) void {
             c.CLAY_ERROR_TYPE_ARENA_CAPACITY_EXCEEDED,
             c.CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED,
             c.CLAY_ERROR_TYPE_TEXT_MEASUREMENT_CAPACITY_EXCEEDED,
+            c.CLAY_ERROR_TYPE_DUPLICATE_ID,
             c.CLAY_ERROR_TYPE_INTERNAL_ERROR,
             => ctx.layout_truncated = true,
             else => {},
@@ -736,7 +737,44 @@ test "attached floating trees inherit only the nearest scissor and its enabled a
             try std.testing.expect(ctx.pointHitsElement(target.id, 90, 90));
             try std.testing.expectEqual(horizontal, ctx.pointHitsElement(target.id, 90, 140));
             try std.testing.expectEqual(!horizontal, ctx.pointHitsElement(target.id, 140, 90));
+            // Clay_SetPointerState / pointerOver must match the single-axis clip too.
+            ctx.setPointerState(90, 140, false);
+            try std.testing.expectEqual(horizontal, ctx.pointerOver(target));
+            ctx.setPointerState(140, 90, false);
+            try std.testing.expectEqual(!horizontal, ctx.pointerOver(target));
         }
+    }
+}
+
+test "negative-zIndex floating root moving ancestor uses the exact emitted scissor box" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasure, null);
+    defer ctx.deinit();
+    for ([_]u16{ 10, 120 }) |pad_left| {
+        ctx.beginLayout();
+        openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .padding = .{ .left = pad_left } } });
+        openElement(.{
+            .id = id("anc"),
+            .layout = .{ .sizing = .{ .width = sizingFixed(80), .height = sizingFixed(80) } },
+            .clip = .{ .horizontal = true, .vertical = true },
+        });
+        openElement(.{
+            .id = id("neg"),
+            .layout = .{ .sizing = .{ .width = sizingFixed(160), .height = sizingFixed(40) } },
+            .floating = .{ .attachTo = c.CLAY_ATTACH_TO_PARENT, .clipTo = c.CLAY_CLIP_TO_ATTACHED_PARENT, .zIndex = -1 },
+        });
+        closeElement();
+        closeElement();
+        closeElement();
+        const cmds = ctx.endLayout();
+        var emitted_x: ?f32 = null;
+        for (cmds.internalArray[0..@intCast(cmds.length)]) |cmd| {
+            if (cmd.zIndex == -1 and cmd.commandType == c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) {
+                emitted_x = cmd.boundingBox.x;
+                break;
+            }
+        }
+        const resolved = ctx.resolveElementBox(id("neg")).?;
+        try std.testing.expectEqual(emitted_x.?, resolved.clip_x);
     }
 }
 
@@ -780,12 +818,51 @@ test "Clay render command overflow and diagnostics belong to the current layout 
     _ = other.endLayout();
     try std.testing.expect(small.isTruncated());
     try std.testing.expectEqual(c.CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED, small.lastError().?);
-    try std.testing.expect(!other.isTruncated());
+    try std.testing.expect(other.isTruncated());
     try std.testing.expectEqual(c.CLAY_ERROR_TYPE_DUPLICATE_ID, other.lastError().?);
     small.beginLayout();
     try std.testing.expect(!small.isTruncated());
     try std.testing.expectEqual(null, small.lastError());
     _ = small.endLayout();
+}
+
+test "continuous element ID churn compacts the persistent hash table without dropping frames" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 400, .max_elements = 128 }, testMeasure, null);
+    defer ctx.deinit();
+    for (0..600) |frame| {
+        ctx.beginLayout();
+        openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .layoutDirection = c.CLAY_TOP_TO_BOTTOM } });
+        for (0..20) |row| {
+            openElement(.{
+                .id = idIndexed("row", @intCast(frame + row)),
+                .layout = .{ .sizing = .{ .width = sizingFixed(100), .height = sizingFixed(10) } },
+                .backgroundColor = rgba(40, 50, 60, 255),
+            });
+            closeElement();
+        }
+        closeElement();
+        const cmds = ctx.endLayout();
+        try std.testing.expect(!ctx.isTruncated());
+        try std.testing.expect(cmds.length >= 20);
+    }
+}
+
+test "more than 64 sibling clip containers do not trigger truncation" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 400, .max_elements = 256 }, testMeasure, null);
+    defer ctx.deinit();
+    ctx.beginLayout();
+    openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() }, .layoutDirection = c.CLAY_TOP_TO_BOTTOM } });
+    for (0..70) |i| {
+        openElement(.{
+            .id = idIndexed("clip-sib", @intCast(i)),
+            .layout = .{ .sizing = .{ .width = sizingFixed(20), .height = sizingFixed(4) } },
+            .clip = .{ .horizontal = true, .vertical = true },
+        });
+        closeElement();
+    }
+    closeElement();
+    _ = ctx.endLayout();
+    try std.testing.expect(!ctx.isTruncated());
 }
 
 test "text measurement overflow clears before measuring the next valid frame" {

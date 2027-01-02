@@ -1501,9 +1501,42 @@ pub const Renderer = struct {
         }
         const shared: u16 = if (@max(radii[0], radii[1], radii[2], radii[3]) > 0.0) @min(w.left, w.right, w.top, w.bottom) else 0;
         if (shared > 0) self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(shared), .radii = radii });
+        self.drawAsymmetricCorners(bb, w, shared, radii, col);
         for (borderStrips(bb, w, shared, radii)) |strip| {
             if (strip.width > 0.0 and strip.height > 0.0) self.drawClayRect(strip, 0, col, @splat(0.0));
         }
+    }
+
+    /// Draws rounded corner arcs when unequal/partial borders leave `shared < min(adj_sides)` so a
+    /// rounded 2- or 3-sided border (e.g. a tab) never loses its corners.
+    fn drawAsymmetricCorners(self: *Renderer, bb: clay.Clay_BoundingBox, w: clay.Clay_BorderWidth, shared: u16, radii: [4]f32, col: [4]u8) void {
+        const max_r = @min(bb.width, bb.height) * 0.5;
+        const specs = [4]struct { r: f32, bw: u16, rx: f32, ry: f32 }{
+            .{ .r = @min(radii[0], max_r), .bw = @min(w.left, w.top), .rx = bb.x, .ry = bb.y },
+            .{ .r = @min(radii[1], max_r), .bw = @min(w.right, w.top), .rx = bb.x + bb.width, .ry = bb.y },
+            .{ .r = @min(radii[2], max_r), .bw = @min(w.right, w.bottom), .rx = bb.x + bb.width, .ry = bb.y + bb.height },
+            .{ .r = @min(radii[3], max_r), .bw = @min(w.left, w.bottom), .rx = bb.x, .ry = bb.y + bb.height },
+        };
+        const saved = self.pending_clip;
+        for (specs, 0..) |c, idx| {
+            if (c.r <= 0.0 or c.bw <= shared) continue;
+            const x0 = if (idx == 1 or idx == 2) c.rx - c.r else c.rx;
+            const y0 = if (idx == 2 or idx == 3) c.ry - c.r else c.ry;
+            const quad = self.scissorToPixelRect(.{ x0, y0, x0 + c.r, y0 + c.r });
+            const clipped = intersectPixelClip(saved, .{ quad.x, quad.y, quad.w, quad.h });
+            self.queueClip(clipped);
+            self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(c.bw), .radii = radii });
+            self.queueClip(saved);
+        }
+    }
+
+    fn intersectPixelClip(base: ?[4]i32, add: [4]i32) [4]i32 {
+        const b = base orelse return add;
+        const x0 = @max(b[0], add[0]);
+        const y0 = @max(b[1], add[1]);
+        const x1 = @min(b[0] + b[2], add[0] + add[2]);
+        const y1 = @min(b[1] + b[3], add[1] + add[3]);
+        return .{ x0, y0, @max(0, x1 - x0), @max(0, y1 - y0) };
     }
 
     fn drawSdfRect(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, s: SdfStyle) void {
@@ -1524,7 +1557,7 @@ pub const Renderer = struct {
         // The atlas never emits more glyphs than bytes, so a failed reserve is the only way to lose any.
         self.text_instances.ensureUnusedCapacity(self.allocator, str.len) catch self.markTruncated();
         const first = self.text_instances.items.len;
-        const raw_ink = atlas.appendGlyphInstancesBoundedDpr(self.allocator, &self.text_instances, str, x, y, box_h, font_id, font_size, letter_spacing, color, self.frame_dpr) orelse return;
+        const raw_ink = atlas.appendGlyphInstancesBoundedDpr(self.allocator, &self.text_instances, str, x, y, box_h, font_id, font_size, letter_spacing, color, self.px_scale) orelse return;
         const ink = Bounds{ .x0 = raw_ink.x0, .y0 = raw_ink.y0, .x1 = raw_ink.x1, .y1 = raw_ink.y1 };
         if (self.isClipped(ink)) {
             self.text_instances.shrinkRetainingCapacity(first);
