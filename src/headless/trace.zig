@@ -181,6 +181,8 @@ pub const TraceRecorder = struct {
     }
 
     /// Records `line` and dispatches it through `self.session.handleCommandJson` with `attach(hooks)`.
+    /// Lines rejected by `recordCommand` (malformed JSON or unknown fields) return an error without
+    /// dispatching to `self.session` so accepted commands are never missing from the trace.
     pub fn handleCommandJson(self: *TraceRecorder, hooks: session_mod.BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
         try self.recordCommand(line);
         try self.session.handleCommandJson(self.attach(hooks), line, writer);
@@ -209,17 +211,28 @@ pub const TraceRecorder = struct {
     }
 
     /// Wraps `hooks` so observed frames record trace checkpoints while forwarding to any prior
-    /// `on_frame_observed` callback already installed on `hooks`.
+    /// `on_frame_observed` callback already installed on `hooks`. No-ops if `self` is already
+    /// anywhere in the observer chain so nested re-attachment cannot cycle.
     pub fn attach(self: *TraceRecorder, hooks: session_mod.BackendHooks) session_mod.BackendHooks {
+        if (self.inObserverChain(hooks)) return hooks;
         var out = hooks;
-        const already_self = hooks.on_frame_observed == &observe and hooks.observe_ctx == @as(?*anyopaque, self);
-        if (!already_self) {
-            self.prev_on_frame_observed = hooks.on_frame_observed;
-            self.prev_observe_ctx = if (hooks.on_frame_observed != null) (hooks.observe_ctx orelse hooks.ctx) else null;
-        }
+        self.prev_on_frame_observed = hooks.on_frame_observed;
+        self.prev_observe_ctx = if (hooks.on_frame_observed != null) (hooks.observe_ctx orelse hooks.ctx) else null;
         out.on_frame_observed = observe;
         out.observe_ctx = self;
         return out;
+    }
+
+    fn inObserverChain(self: *const TraceRecorder, hooks: session_mod.BackendHooks) bool {
+        var cur_fn = hooks.on_frame_observed;
+        var cur_ctx = hooks.observe_ctx;
+        while (cur_fn == &observe) {
+            const rec: *const TraceRecorder = @ptrCast(@alignCast(cur_ctx orelse return false));
+            if (rec == self) return true;
+            cur_fn = rec.prev_on_frame_observed;
+            cur_ctx = rec.prev_observe_ctx;
+        }
+        return false;
     }
 };
 
@@ -1896,17 +1909,29 @@ test "TraceRecorder composes existing on_frame_observed hooks and records via ha
         .session = &sess,
         .header = .{ .viewport_w = 80, .viewport_h = 40, .dpr = 1 },
     };
+    var trace_buf_b: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer trace_buf_b.deinit();
+    var rec_b = TraceRecorder{
+        .allocator = std.testing.allocator,
+        .writer = &trace_buf_b.writer,
+        .session = &sess,
+        .header = .{ .viewport_w = 80, .viewport_h = 40, .dpr = 1 },
+    };
     var reply: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer reply.deinit();
 
-    // Re-attaching the already-wrapped hooks must not recurse or drop the prior observer.
-    const wrapped_twice = rec.attach(rec.attach(base_hooks));
-    try rec.handleCommandJson(wrapped_twice, "{\"op\":\"seek\",\"frames\":2}", &reply.writer);
+    // Re-attaching across two recorders (`a -> b -> a`) must not cycle or drop the prior observer.
+    const chained = rec.attach(rec_b.attach(rec.attach(base_hooks)));
+    try rec.handleCommandJson(chained, "{\"op\":\"seek\",\"frames\":2}", &reply.writer);
     try rec.finish();
+    try rec_b.finish();
 
     try std.testing.expectEqual(@as(u32, 2), prior.calls);
     try std.testing.expectEqual(@as(u64, 1), prior.last_sim);
     var parsed = try parseTrace(std.testing.allocator, trace_buf.written());
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 3), parsed.entries.len); // 1 cmd + 2 checkpoints
+    var parsed_b = try parseTrace(std.testing.allocator, trace_buf_b.written());
+    defer parsed_b.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_b.entries.len); // 2 observed checkpoints
 }

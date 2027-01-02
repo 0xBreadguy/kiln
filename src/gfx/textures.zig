@@ -102,9 +102,6 @@ pub const TextureCache = struct {
     defer_deletes: bool = false,
     /// Capacity always covers every live texture (see `prepareUpload`), so retiring one cannot fail.
     deferred_deletes: std.ArrayList(gl.GLuint) = .empty,
-    /// Incremented whenever one or more GL texture names are actually deleted so `Renderer`
-    /// invalidates its cached image-unit bindings across GL name reuse.
-    delete_epoch: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, caps: gl_mod.GlCaps) TextureCache {
         return .{
@@ -145,21 +142,13 @@ pub const TextureCache = struct {
     pub fn flushDeferredDeletes(self: *TextureCache, gl_valid: bool) void {
         self.defer_deletes = false;
         const names = self.deferred_deletes.items;
-        if (gl_valid and names.len != 0) {
-            gl.glDeleteTextures(@intCast(names.len), names.ptr);
-            self.delete_epoch +%= 1;
-        }
+        if (gl_valid and names.len != 0) gl.glDeleteTextures(@intCast(names.len), names.ptr);
         self.deferred_deletes.clearRetainingCapacity();
     }
 
     fn retireTexture(self: *TextureCache, tid: gl.GLuint) void {
         if (tid == 0) return;
-        if (self.defer_deletes) {
-            self.deferred_deletes.appendAssumeCapacity(tid);
-        } else {
-            gl.glDeleteTextures(1, &tid);
-            self.delete_epoch +%= 1;
-        }
+        if (self.defer_deletes) self.deferred_deletes.appendAssumeCapacity(tid) else gl.glDeleteTextures(1, &tid);
     }
 
     fn nextRevision(self: *TextureCache) u32 {

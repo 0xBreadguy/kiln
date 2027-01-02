@@ -180,7 +180,9 @@ pub const BackendHooks = struct {
     /// Optional paint-contract hook. When omitted, NDJSON `verify_paint` returns `verify_paint_unsupported`.
     verify_paint: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
     /// Optional paint-contract hook that honors `VerifyPaintParams` overrides (`min_contrast`,
-    /// `min_body_contrast`, `max_clipped`). Preferred over `verify_paint` when set.
+    /// `min_body_contrast`, `max_clipped`). Used when threshold overrides are supplied or when
+    /// `verify_paint` is `null`; plain `verify_paint` requests still call `verify_paint` first so
+    /// consumer overrides of `verify_paint` remain effective.
     verify_paint_with_options: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, params: VerifyPaintParams, writer: *std.Io.Writer) anyerror!void = null,
 };
 
@@ -1609,8 +1611,9 @@ pub const AgentSession = struct {
         if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
         var payload: std.Io.Writer.Allocating = .init(self.allocator);
         defer payload.deinit();
-        const res = if (backend.verify_paint_with_options) |hook_opts|
-            hook_opts(backend.ctx, &self.semantics, req.verify_paint, &payload.writer)
+        const use_opts = req.verify_paint.hasOverrides() or backend.verify_paint == null;
+        const res = if (use_opts)
+            backend.verify_paint_with_options.?(backend.ctx, &self.semantics, req.verify_paint, &payload.writer)
         else
             backend.verify_paint.?(backend.ctx, &self.semantics, &payload.writer);
         res catch |err| return writeErr(writer, @errorName(err));
@@ -4267,8 +4270,11 @@ test "AgentSession tracks present_ordinal and stages explain and verify_paint re
     try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\",\"min_body_contrast\":4.5}", &out.writer);
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"verify_paint_options_unsupported\"}\n", out.written());
 
-    // verify_paint_with_options forwards thresholds and rejects out-of-range values.
+    // verify_paint_with_options handles thresholded calls while plain verify_paint keeps legacy precedence.
     backend.verify_paint_with_options = App.verifyWithOpts;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"paint\":{\"ok\":true}}\n", out.written());
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\",\"min_contrast\":3.5,\"min_body_contrast\":4.5,\"max_clipped\":0.25}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"min_contrast\":3.5,\"min_body_contrast\":4.5,\"max_clipped\":0.25") != null);

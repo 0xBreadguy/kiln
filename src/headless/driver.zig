@@ -276,6 +276,9 @@ pub const HeadlessDriver = struct {
     }
 
     /// Hooks for attaching an external live transport to this driver and its existing session.
+    /// Keeps `verify_paint_with_options = null` so v1.3.0 callers that override or clear
+    /// `verify_paint` (or wrap `ctx`) keep exact v1.3.0 dispatch behavior; use
+    /// `backendHooksWithOptions()` when exposing thresholded `verify_paint` to external transports.
     pub fn backendHooks(self: *HeadlessDriver) session_mod.BackendHooks {
         return .{
             .ctx = self,
@@ -291,8 +294,15 @@ pub const HeadlessDriver = struct {
             .current_record_ordinal = recordOrdinalCb,
             .explain_pixel = explainPixelCb,
             .verify_paint = verifyPaintCb,
-            .verify_paint_with_options = verifyPaintWithOptionsCb,
         };
+    }
+
+    /// Like `backendHooks()`, plus `verify_paint_with_options` so NDJSON `verify_paint` honors
+    /// `min_contrast`, `min_body_contrast`, and `max_clipped`.
+    pub fn backendHooksWithOptions(self: *HeadlessDriver) session_mod.BackendHooks {
+        var hooks = self.backendHooks();
+        hooks.verify_paint_with_options = verifyPaintWithOptionsCb;
+        return hooks;
     }
 
     fn explainPixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
@@ -530,10 +540,10 @@ pub const HeadlessDriver = struct {
         self.session.dispatchPointer(self.backendHooks(), kind, x, y, delta, button, mods);
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`, `explain`, `verify_paint`)
     /// and writes the single-line JSON response to `writer`.
     pub fn handleCommandJson(self: *HeadlessDriver, line: []const u8, writer: *std.Io.Writer) !void {
-        try self.session.handleCommandJson(self.backendHooks(), line, writer);
+        try self.session.handleCommandJson(self.backendHooksWithOptions(), line, writer);
     }
 
     pub fn runStdioLoop(self: *HeadlessDriver) !void {

@@ -1052,37 +1052,12 @@ fn hasValidPngSignature(bytes: []const u8) bool {
     return bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n");
 }
 
-fn escapedAsciiLen(b: u8) usize {
-    return switch (b) {
-        '"', '\\', '\x08', '\x0c', '\n', '\r', '\t' => 2,
-        0x00...0x07, 0x0b, 0x0e...0x1f => 6,
-        else => 1,
-    };
-}
-
 /// Exact byte length written by `writeJsonStringUtf8Safe(writer, s)` (including quotes).
 fn jsonStringEncodedLenUtf8Safe(s: []const u8) usize {
-    var total: usize = 2;
-    var i: usize = 0;
-    while (i < s.len) {
-        const b = s[i];
-        if (b < 0x80) {
-            total += escapedAsciiLen(b);
-            i += 1;
-        } else if (std.unicode.utf8ByteSequenceLength(b)) |seq_len| {
-            if (i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
-                total += seq_len;
-                i += seq_len;
-            } else {
-                total += "\u{FFFD}".len;
-                i += 1;
-            }
-        } else |_| {
-            total += "\u{FFFD}".len;
-            i += 1;
-        }
-    }
-    return total;
+    var scratch: [64]u8 = undefined;
+    var disc: std.Io.Writer.Discarding = .init(&scratch);
+    writeJsonStringUtf8Safe(&disc.writer, s) catch unreachable;
+    return @intCast(disc.fullCount());
 }
 
 const IMAGE_RESULT_PREFIX_1 = "{\"jsonrpc\":\"2.0\",\"id\":";

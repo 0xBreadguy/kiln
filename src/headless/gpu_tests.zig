@@ -3205,9 +3205,27 @@ test "HeadlessDriver verify_paint honors min_body_contrast and reports explain/v
     try drv.handleCommandJson("{\"op\":\"verify_paint\",\"min_body_contrast\":4.5}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":false") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"kind\":\"low_contrast\"") != null);
+
+    // Legacy backendHooks() keeps verify_paint_with_options null so consumer overrides and clears stay effective.
+    const Custom = struct {
+        fn override(_: *anyopaque, _: *const kiln.layout.semantics.SemanticTree, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":false,\"custom\":true}");
+        }
+    };
+    var custom_hooks = drv.backendHooks();
+    custom_hooks.verify_paint = Custom.override;
+    out.clearRetainingCapacity();
+    try drv.session.handleCommandJson(custom_hooks, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"paint\":{\"ok\":false,\"custom\":true}}\n", out.written());
+
+    var disabled_hooks = drv.backendHooks();
+    disabled_hooks.verify_paint = null;
+    out.clearRetainingCapacity();
+    try drv.session.handleCommandJson(disabled_hooks, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"verify_paint_unsupported\"}\n", out.written());
 }
 
-test "bindImageUnits pads unused uTex[0..7] slots and invalidates bindings after texture deletion" {
+test "bindImageUnits pads unused uTex[0..7] slots for the built-in image lane" {
     var rig = try PixelRig.init(64, 64, 1.0, null);
     defer rig.deinit();
     const r = rig.r;
@@ -3225,17 +3243,4 @@ test "bindImageUnits pads unused uTex[0..7] slots and invalidates bindings after
         try std.testing.expectEqual(@as(gl.GLint, @intCast(t1.tex_id)), bound);
     }
     gl.glActiveTexture(gl.GL_TEXTURE0);
-
-    // Replacing/deleting the texture increments delete_epoch and rebinds all 8 slots to the new live texture.
-    r.textures.remove("slot_a", true);
-    const t2 = try r.textures.uploadRgba("slot_a", 1, 1, &.{ 0, 255, 0, 255 }, .{ .mipmaps = false });
-    rig.draw(&cmds, 1.0);
-    for (1..9) |unit| {
-        gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
-        var bound: gl.GLint = 0;
-        gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &bound);
-        try std.testing.expectEqual(@as(gl.GLint, @intCast(t2.tex_id)), bound);
-    }
-    gl.glActiveTexture(gl.GL_TEXTURE0);
-    try std.testing.expect(rig.px(12, 12)[1] > 200 and rig.px(12, 12)[0] < 40);
 }

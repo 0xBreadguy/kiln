@@ -287,24 +287,21 @@ const MacosObjc = struct {
 
 fn beginMacos(opts: AppNapGuard.Options) AppNapGuard {
     const lib = MacosDl.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1) orelse return .{};
-    const objc = MacosObjc.load(lib) orelse {
+    var keep_lib = false;
+    defer if (!keep_lib) {
         _ = MacosDl.dlclose(lib);
-        return .{};
     };
+    const objc = MacosObjc.load(lib) orelse return .{};
     const pool = objc.pushPool();
     defer objc.popPool(pool);
-    const cls = objc.get_class("NSProcessInfo") orelse return closeMacosLib(lib);
-    const info = objc.msg0(cls, objc.sel_reg("processInfo")) orelse return closeMacosLib(lib);
-    const nsstring_cls = objc.get_class("NSString") orelse return closeMacosLib(lib);
-    const reason = objc.msgStr(nsstring_cls, objc.sel_reg("stringWithUTF8String:"), opts.reason) orelse return closeMacosLib(lib);
-    const activity = objc.msgAct(info, objc.sel_reg("beginActivityWithOptions:reason:"), activityOptionsMask(opts), reason) orelse return closeMacosLib(lib);
+    const cls = objc.get_class("NSProcessInfo") orelse return .{};
+    const info = objc.msg0(cls, objc.sel_reg("processInfo")) orelse return .{};
+    const nsstring_cls = objc.get_class("NSString") orelse return .{};
+    const reason = objc.msgStr(nsstring_cls, objc.sel_reg("stringWithUTF8String:"), opts.reason) orelse return .{};
+    const activity = objc.msgAct(info, objc.sel_reg("beginActivityWithOptions:reason:"), activityOptionsMask(opts), reason) orelse return .{};
     _ = objc.msg0(activity, objc.sel_reg("retain"));
+    keep_lib = true;
     return .{ .activity = activity, .lib = lib };
-}
-
-fn closeMacosLib(lib: *anyopaque) AppNapGuard {
-    _ = MacosDl.dlclose(lib);
-    return .{};
 }
 
 fn endMacos(self: *AppNapGuard) void {
