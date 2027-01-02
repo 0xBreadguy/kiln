@@ -139,7 +139,7 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
         }
         fn capturePng(raw: *anyopaque, rel_path: []const u8, sem: *const semantics.SemanticTree) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.capture.captureMaskedPng(self.allocator, rel_path, self.output_dir, sem, self.dpr, .{ 0, 0, 0, 1 });
+            try self.capture.captureMaskedPngWithRenderer(self.allocator, self.renderer, rel_path, self.output_dir, sem, self.dpr, .{ 0, 0, 0, 1 });
         }
         fn hooks(self: *@This()) kiln.headless.session.BackendHooks {
             return .{

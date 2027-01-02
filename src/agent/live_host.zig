@@ -57,6 +57,25 @@ pub const LiveHost = struct {
     }
 };
 
+fn maskCapturePixels(allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rgba: []u8, width: i32, height: i32, dpr: f32, sem: *const kiln.layout.semantics.SemanticTree, clear_color: [4]f32) void {
+    if (sem.truncated or renderer == null) {
+        kiln.headless.session.maskPrivatePixels(rgba, width, height, dpr, sem, clear_color);
+        return;
+    }
+    const masks = renderer.?.collectPrivateMaskRects(allocator, sem) catch {
+        const safe_dpr = if (std.math.isFinite(dpr) and dpr > 0.0) dpr else 1.0;
+        kiln.headless.session.maskBoundsPixels(rgba, width, height, safe_dpr, .{
+            .x = 0,
+            .y = 0,
+            .w = @as(f32, @floatFromInt(width)) / safe_dpr,
+            .h = @as(f32, @floatFromInt(height)) / safe_dpr,
+        }, .secret, clear_color);
+        return;
+    };
+    defer allocator.free(masks);
+    for (masks) |m| kiln.headless.session.maskBoundsPixels(rgba, width, height, dpr, m.bounds, m.privacy, clear_color);
+}
+
 fn createCaptureColorTex(comptime gl_api: type, fb_w: i32, fb_h: i32) gl_api.GLuint {
     if (@hasDecl(gl_api, "glPixelStorei")) {
         gl_api.glBindBuffer(gl_api.GL_PIXEL_UNPACK_BUFFER, 0);
@@ -126,10 +145,14 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
         }
 
         pub fn captureMaskedPng(self: *const Self, allocator: std.mem.Allocator, rel_path: []const u8, output_dir: std.Io.Dir, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32) !void {
+            try self.captureMaskedPngWithRenderer(allocator, null, rel_path, output_dir, sem, dpr, clear_color);
+        }
+
+        pub fn captureMaskedPngWithRenderer(self: *const Self, allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rel_path: []const u8, output_dir: std.Io.Dir, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32) !void {
             try kiln.headless.png.validateSafeRelativePath(rel_path);
             const rgba = try kiln.headless.png.readFramebufferRgba(allocator, self.fbo, self.width, self.height);
             defer allocator.free(rgba);
-            kiln.headless.session.maskPrivatePixels(rgba, self.width, self.height, dpr, sem, clear_color);
+            maskCapturePixels(allocator, renderer, rgba, self.width, self.height, dpr, sem, clear_color);
             const png_bytes = try kiln.headless.png.encodePng(allocator, self.width, self.height, rgba);
             defer allocator.free(png_bytes);
             try kiln.headless.png.writeBytesAtomicInDir(output_dir, rel_path, png_bytes);

@@ -413,7 +413,7 @@ pub fn maskPrivatePixels(
     }
 }
 
-fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
+pub fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
     if (width <= 0 or height <= 0 or bounds.w <= 0 or bounds.h <= 0) return null;
     const scale = if (std.math.isFinite(dpr) and dpr > 0.0) dpr else 1.0;
     const fw: f32 = @floatFromInt(width);

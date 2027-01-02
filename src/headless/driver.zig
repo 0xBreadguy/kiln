@@ -99,6 +99,23 @@ pub const FrameRecorder = struct {
     /// writes, the color buffer, and rasterization (so leaked GL state cannot skip redaction) and leaves scissor disabled, so
     /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
+        self.captureWithMasks(fbo, color_tex, width, height, dpr, sem, clear_color, null, false);
+    }
+
+    /// `capture()` using precomputed paint-aware `masks` (e.g. from `Renderer.collectPrivateMaskRects`).
+    /// When `force_redact` is true (e.g. mask collection failed), redacts the entire frame fail-closed.
+    pub fn captureWithMasks(
+        self: *FrameRecorder,
+        fbo: gl.GLuint,
+        color_tex: gl.GLuint,
+        width: i32,
+        height: i32,
+        dpr: f32,
+        sem: *const semantics_mod.SemanticTree,
+        clear_color: [4]f32,
+        masks: ?[]const renderer_mod.PrivateMaskRect,
+        force_redact: bool,
+    ) void {
         if (self.err != null) return;
         if (std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) {
             self.noteSizeMismatch();
@@ -109,7 +126,14 @@ pub const FrameRecorder = struct {
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         gl.glDisable(gl.GL_RASTERIZER_DISCARD);
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |*n| {
+        if (sem.truncated or force_redact) {
+            fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR);
+        } else if (masks) |list| {
+            for (list) |m| {
+                const col = if (m.privacy == .hidden) clear_color else REDACT_COLOR;
+                if (session_mod.boundsPhysicalRect(m.bounds, width, height, dpr)) |rect| fillRect(rect, height, col);
+            }
+        } else for (sem.nodes.items) |*n| {
             if (n.privacy == .public) continue;
             const col = if (n.privacy == .hidden) clear_color else REDACT_COLOR;
             if (session_mod.nodePhysicalRect(n.*, width, height, dpr)) |rect| fillRect(rect, height, col);
@@ -273,7 +297,17 @@ pub const HeadlessDriver = struct {
 
     fn verifyPaintCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{});
+        const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
+        defer self.allocator.free(rgba);
+        self.applyFrameMasks(rgba, sem);
+        var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{
+            .framebuffer = .{
+                .rgba = rgba,
+                .width = self.egl.width,
+                .height = self.egl.height,
+                .clear_color = self.clear_color,
+            },
+        });
         defer rep.deinit(self.allocator);
         try rep.writeJson(writer);
     }
@@ -283,7 +317,12 @@ pub const HeadlessDriver = struct {
         self.last_record_ordinal = null;
         const rec = self.recorder orelse return;
         const before = rec.queued_frames;
-        rec.capture(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        if (self.renderer.collectPrivateMaskRects(self.allocator, sem)) |masks| {
+            defer self.allocator.free(masks);
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color, masks, false);
+        } else |_| {
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color, null, true);
+        }
         if (rec.queued_frames > before) self.last_record_ordinal = rec.queued_frames - 1;
         self.renderer.invalidateGlState();
     }
@@ -347,6 +386,26 @@ pub const HeadlessDriver = struct {
         return capturePngAndProbeCb(raw, rel_path, &.{}, &.{}, sem);
     }
 
+    fn applyFrameMasks(self: *const HeadlessDriver, rgba: []u8, sem: *const semantics_mod.SemanticTree) void {
+        if (sem.truncated) {
+            session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+            return;
+        }
+        const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
+            session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, .{
+                .x = 0,
+                .y = 0,
+                .w = @as(f32, @floatFromInt(self.egl.width)) / self.dpr,
+                .h = @as(f32, @floatFromInt(self.egl.height)) / self.dpr,
+            }, .secret, self.clear_color);
+            return;
+        };
+        defer self.allocator.free(masks);
+        for (masks) |m| {
+            session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, m.bounds, m.privacy, self.clear_color);
+        }
+    }
+
     fn capturePngAndProbeCb(
         raw: *anyopaque,
         rel_path: []const u8,
@@ -360,13 +419,7 @@ pub const HeadlessDriver = struct {
         try png_mod.validateSafeRelativePath(rel_path);
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);
-        session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
-        for (sem.nodes.items) |*n| {
-            if (n.privacy == .public) continue;
-            if (self.renderer.transformedPrivateBounds(sem, n)) |tb| {
-                session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, tb, n.privacy, self.clear_color);
-            }
-        }
+        self.applyFrameMasks(rgba, sem);
         const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
         defer self.allocator.free(png_bytes);
         try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
@@ -375,14 +428,26 @@ pub const HeadlessDriver = struct {
 
     fn probePixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| {
-            return masked;
+        if (sem.truncated) {
+            if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| return masked;
         }
-        for (sem.nodes.items) |*n| {
-            if (n.privacy == .public) continue;
-            if (self.renderer.transformedPrivateBounds(sem, n)) |tb| {
-                if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, tb, n.privacy, self.clear_color)) |masked| return masked;
-            }
+        const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
+            const full = semantics_mod.Bounds{
+                .x = 0,
+                .y = 0,
+                .w = @as(f32, @floatFromInt(self.egl.width)) / self.dpr,
+                .h = @as(f32, @floatFromInt(self.egl.height)) / self.dpr,
+            };
+            if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, full, .secret, self.clear_color)) |m| return m;
+            return .{ 0, 0, 0, 255 };
+        };
+        defer self.allocator.free(masks);
+        // Walk in reverse so later / `.hidden` masks win, matching `applyFrameMasks`.
+        var i = masks.len;
+        while (i > 0) {
+            i -= 1;
+            const m = masks[i];
+            if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, m.bounds, m.privacy, self.clear_color)) |masked| return masked;
         }
         return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
     }
