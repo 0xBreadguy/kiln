@@ -1351,6 +1351,19 @@ test "per-side Clay borders (including rounded 3-sided tab) and single-axis Clay
     try expectNearU8(20, rig.px(8, 8)[0], 2); // outside top-left rounded arc
     try expectNearU8(20, rig.px(30, 55)[0], 2); // bottom remains open
 
+    // Translucent 4/4/4/1 r=8 alpha=40 must blend corner pixels once (57, never 86).
+    var trans_rounded = [_]kiln.layout.clay.c.Clay_RenderCommand{testBorderCmd(.{ .left = 4, .right = 4, .top = 4, .bottom = 1 }, 40)};
+    trans_rounded[0].renderData.border.cornerRadius = .{ .topLeft = 8, .topRight = 8, .bottomLeft = 8, .bottomRight = 8 };
+    rig.draw(&trans_rounded, 1.0);
+    try expectNearU8(57, rig.px(15, 8)[0], 3);
+    try expectNearU8(57, rig.px(30, 8)[0], 3);
+
+    // Thick border with smaller radius (8/8/8/0 r=4) must have zero corner/strip gap.
+    var thick_r4 = [_]kiln.layout.clay.c.Clay_RenderCommand{testBorderCmd(.{ .left = 8, .right = 8, .top = 8, .bottom = 0 }, 255)};
+    thick_r4[0].renderData.border.cornerRadius = .{ .topLeft = 4, .topRight = 4, .bottomLeft = 0, .bottomRight = 0 };
+    rig.draw(&thick_r4, 1.0);
+    for ([_][2]i32{ .{ 9, 13 }, .{ 10, 14 }, .{ 53, 14 } }) |p| try expectNearU8(255, rig.px(p[0], p[1])[0], 3);
+
     var s = testCmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, 16, 16, 16, 16);
     s.renderData = .{ .clip = .{ .vertical = true } };
     var clipped = [_]kiln.layout.clay.c.Clay_RenderCommand{

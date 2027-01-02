@@ -156,11 +156,7 @@ fn ellipsisPrefixLen(empty: TextAtlas.LineMeasure, s: []const u8, max_w: f32) us
         line.extend(s[start..end]);
         var ellipsized = line;
         ellipsized.extend(ELLIPSIS);
-        if (ellipsized.width() <= max_w) {
-            if (trailingEllipsisPunctLen(s[0..end]) == 0) best = end;
-        } else if (empty.spacing >= 0.0 and line.advance > max_w + 4.0 * empty.picked.face.px) {
-            break;
-        }
+        if (ellipsized.width() <= max_w and trailingEllipsisPunctLen(s[0..end]) == 0) best = end;
     }
     return best;
 }

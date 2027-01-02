@@ -1020,18 +1020,24 @@ pub const AgentSession = struct {
         return .{ .ok = null };
     }
 
+    fn semanticActionValue(step: *const StepSpec, req: RequiredAction) ?[]const u8 {
+        return switch (req) {
+            .text, .none => step.text orelse step.value,
+            else => step.value,
+        };
+    }
+
     fn execSemanticAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, req: RequiredAction) StepOutcome {
         if (step.action.len == 0) return .{ .err = "unknown_action" };
         if (req != .none and step.target == null) return .{ .err = "missing_target" };
         const cb = self.app.on_action orelse return .{ .err = if (req == .none) "unknown_action" else "action_not_handled" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
+        const val = if (req == .none) (step.value orelse step.text) else semanticActionValue(step, req);
+        if (req == .text and val == null) return .{ .err = "missing_text" };
         var act: PolicyAction = .{
             .delivery = .semantic,
             .action = step.action,
-            .value = switch (req) {
-                .text => step.text orelse step.value orelse return .{ .err = "missing_text" },
-                .none => step.value orelse step.text,
-                else => step.value,
-            },
+            .value = val,
             .delta = if (req == .text) null else step.delta,
             .args = step.args.items,
         };

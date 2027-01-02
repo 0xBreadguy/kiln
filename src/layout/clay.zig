@@ -845,6 +845,27 @@ test "continuous element ID churn compacts the persistent hash table without dro
         try std.testing.expect(!ctx.isTruncated());
         try std.testing.expect(cmds.length >= 20);
     }
+
+    // Full page switches (700 fresh IDs every 4 frames at default 2048 cap) must never drop a frame.
+    const page_ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 400, .max_elements = 2048 }, testMeasure, null);
+    defer page_ctx.deinit();
+    for (0..24) |frame| {
+        const page = frame / 4;
+        page_ctx.beginLayout();
+        openElement(.{ .id = id("root"), .layout = .{ .sizing = .{ .width = sizingGrow(), .height = sizingGrow() } } });
+        for (0..700) |row| {
+            openElement(.{
+                .id = idIndexed("pg", @intCast(page * 1000 + row)),
+                .layout = .{ .sizing = .{ .width = sizingFixed(10), .height = sizingFixed(2) } },
+                .backgroundColor = rgba(20, 30, 40, 255),
+            });
+            closeElement();
+        }
+        closeElement();
+        const cmds = page_ctx.endLayout();
+        try std.testing.expect(!page_ctx.isTruncated());
+        try std.testing.expect(cmds.length >= 700);
+    }
 }
 
 test "more than 64 sibling clip containers do not trigger truncation" {

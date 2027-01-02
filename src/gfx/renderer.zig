@@ -1488,9 +1488,9 @@ pub const Renderer = struct {
         self.pushSdfInstance(rect, bounds, bb, elem_id, margin, .{ .col_top = col, .col_bot = col, .radii = radii });
     }
 
-    /// Equal widths draw as one rounded SDF ring. Otherwise each non-zero side is its own filled strip
-    /// (left and right run between top and bottom, so a translucent border never blends a corner
-    /// twice). Strips stop short of rounded corners; a ring of the width all sides share closes them.
+    /// Equal widths draw as one rounded SDF ring. Otherwise each pixel belongs to exactly one owner:
+    /// square corners use 4 non-overlapping strips; rounded corners draw one scissored SDF corner arc
+    /// per active corner with straight strips tiled cleanly between the corner extents.
     fn drawClayBorder(self: *Renderer, bb: clay.Clay_BoundingBox, bd: clay.Clay_BorderRenderData) void {
         const col = clayColorU8(bd.color);
         const w = bd.width;
@@ -1499,35 +1499,44 @@ pub const Renderer = struct {
         if (w.left == w.right and w.top == w.bottom and w.left == w.top) {
             return self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(w.left), .radii = radii });
         }
-        const shared: u16 = if (@max(radii[0], radii[1], radii[2], radii[3]) > 0.0) @min(w.left, w.right, w.top, w.bottom) else 0;
-        if (shared > 0) self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(shared), .radii = radii });
-        self.drawAsymmetricCorners(bb, w, shared, radii, col);
-        for (borderStrips(bb, w, shared, radii)) |strip| {
+        const extents = self.drawAsymmetricCorners(bb, w, radii, col);
+        for (borderStripsTiled(bb, w, extents)) |strip| {
             if (strip.width > 0.0 and strip.height > 0.0) self.drawClayRect(strip, 0, col, @splat(0.0));
         }
     }
 
-    /// Draws rounded corner arcs when unequal/partial borders leave `shared < min(adj_sides)` so a
-    /// rounded 2- or 3-sided border (e.g. a tab) never loses its corners.
-    fn drawAsymmetricCorners(self: *Renderer, bb: clay.Clay_BoundingBox, w: clay.Clay_BorderWidth, shared: u16, radii: [4]f32, col: [4]u8) void {
+    /// Draws each active rounded corner once, scissored to `max(r, adj_x) x max(r, adj_y)` so neither
+    /// gaps (when `r < bw`) nor translucent double-blends can occur. Returns `{tl, tr, br, bl}` corner
+    /// `[x_extent, y_extent]` pairs for tiling the straight strips.
+    fn drawAsymmetricCorners(self: *Renderer, bb: clay.Clay_BoundingBox, w: clay.Clay_BorderWidth, radii: [4]f32, col: [4]u8) [4][2]f32 {
+        var ext: [4][2]f32 = @splat(.{ 0.0, 0.0 });
+        if (@max(radii[0], radii[1], radii[2], radii[3]) <= 0.0) return ext;
         const max_r = @min(bb.width, bb.height) * 0.5;
-        const specs = [4]struct { r: f32, bw: u16, rx: f32, ry: f32 }{
-            .{ .r = @min(radii[0], max_r), .bw = @min(w.left, w.top), .rx = bb.x, .ry = bb.y },
-            .{ .r = @min(radii[1], max_r), .bw = @min(w.right, w.top), .rx = bb.x + bb.width, .ry = bb.y },
-            .{ .r = @min(radii[2], max_r), .bw = @min(w.right, w.bottom), .rx = bb.x + bb.width, .ry = bb.y + bb.height },
-            .{ .r = @min(radii[3], max_r), .bw = @min(w.left, w.bottom), .rx = bb.x, .ry = bb.y + bb.height },
+        const specs = [4]struct { r: f32, wx: u16, wy: u16, rx: f32, ry: f32 }{
+            .{ .r = @min(radii[0], max_r), .wx = w.left, .wy = w.top, .rx = bb.x, .ry = bb.y },
+            .{ .r = @min(radii[1], max_r), .wx = w.right, .wy = w.top, .rx = bb.x + bb.width, .ry = bb.y },
+            .{ .r = @min(radii[2], max_r), .wx = w.right, .wy = w.bottom, .rx = bb.x + bb.width, .ry = bb.y + bb.height },
+            .{ .r = @min(radii[3], max_r), .wx = w.left, .wy = w.bottom, .rx = bb.x, .ry = bb.y + bb.height },
         };
         const saved = self.pending_clip;
         for (specs, 0..) |c, idx| {
-            if (c.r <= 0.0 or c.bw <= shared) continue;
-            const x0 = if (idx == 1 or idx == 2) c.rx - c.r else c.rx;
-            const y0 = if (idx == 2 or idx == 3) c.ry - c.r else c.ry;
-            const quad = self.scissorToPixelRect(.{ x0, y0, x0 + c.r, y0 + c.r });
-            const clipped = intersectPixelClip(saved, .{ quad.x, quad.y, quad.w, quad.h });
-            self.queueClip(clipped);
-            self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(c.bw), .radii = radii });
+            if (c.r <= 0.0) continue;
+            const bw = @min(c.wx, c.wy);
+            if (bw == 0) {
+                ext[idx] = .{ c.r, c.r };
+                continue;
+            }
+            const sx = @min(@max(c.r, @as(f32, @floatFromInt(c.wx))), bb.width * 0.5);
+            const sy = @min(@max(c.r, @as(f32, @floatFromInt(c.wy))), bb.height * 0.5);
+            ext[idx] = .{ sx, sy };
+            const x0 = if (idx == 1 or idx == 2) c.rx - sx else c.rx;
+            const y0 = if (idx == 2 or idx == 3) c.ry - sy else c.ry;
+            const quad = self.scissorToPixelRect(.{ x0, y0, x0 + sx, y0 + sy });
+            self.queueClip(intersectPixelClip(saved, .{ quad.x, quad.y, quad.w, quad.h }));
+            self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(bw), .radii = radii });
             self.queueClip(saved);
         }
+        return ext;
     }
 
     fn intersectPixelClip(base: ?[4]i32, add: [4]i32) [4]i32 {
@@ -1959,25 +1968,20 @@ pub const Renderer = struct {
 
 /// Top, bottom, left, right strips of an unequal border, clamped to the box and free of overlap.
 /// `inset` px on every side are already covered by a ring, so strips only add what lies inside it.
-fn borderStrips(outer: clay.Clay_BoundingBox, width: clay.Clay_BorderWidth, inset: u16, radii: [4]f32) [4]clay.Clay_BoundingBox {
-    const in: f32 = @floatFromInt(inset);
-    const bb = clay.Clay_BoundingBox{ .x = outer.x + in, .y = outer.y + in, .width = @max(outer.width - 2.0 * in, 0.0), .height = @max(outer.height - 2.0 * in, 0.0) };
-    const top = @min(@as(f32, @floatFromInt(width.top - inset)), bb.height);
-    const bottom = @min(@as(f32, @floatFromInt(width.bottom - inset)), bb.height - top);
-    const left = @min(@as(f32, @floatFromInt(width.left - inset)), bb.width);
-    const right = @min(@as(f32, @floatFromInt(width.right - inset)), bb.width - left);
-    const max_r = @min(bb.width, bb.height) * 0.5;
-    var r: [4]f32 = undefined; // tl, tr, br, bl
-    for (&r, radii) |*out, radius| out.* = std.math.clamp(radius - in, 0.0, max_r);
+fn borderStripsTiled(bb: clay.Clay_BoundingBox, width: clay.Clay_BorderWidth, ext: [4][2]f32) [4]clay.Clay_BoundingBox {
+    const top = @min(@as(f32, @floatFromInt(width.top)), bb.height);
+    const bottom = @min(@as(f32, @floatFromInt(width.bottom)), bb.height - top);
+    const left = @min(@as(f32, @floatFromInt(width.left)), bb.width);
+    const right = @min(@as(f32, @floatFromInt(width.right)), bb.width - left);
     const x1 = bb.x + bb.width;
     const y1 = bb.y + bb.height;
-    const left_y = bb.y + @max(top, r[0]);
-    const right_y = bb.y + @max(top, r[1]);
+    const left_y = bb.y + @max(top, ext[0][1]);
+    const right_y = bb.y + @max(top, ext[1][1]);
     return .{
-        .{ .x = bb.x + r[0], .y = bb.y, .width = bb.width - r[0] - r[1], .height = top },
-        .{ .x = bb.x + r[3], .y = y1 - bottom, .width = bb.width - r[3] - r[2], .height = bottom },
-        .{ .x = bb.x, .y = left_y, .width = left, .height = y1 - @max(bottom, r[3]) - left_y },
-        .{ .x = x1 - right, .y = right_y, .width = right, .height = y1 - @max(bottom, r[2]) - right_y },
+        .{ .x = bb.x + ext[0][0], .y = bb.y, .width = bb.width - ext[0][0] - ext[1][0], .height = top },
+        .{ .x = bb.x + ext[3][0], .y = y1 - bottom, .width = bb.width - ext[3][0] - ext[2][0], .height = bottom },
+        .{ .x = bb.x, .y = left_y, .width = left, .height = y1 - @max(bottom, ext[3][1]) - left_y },
+        .{ .x = x1 - right, .y = right_y, .width = right, .height = y1 - @max(bottom, ext[2][1]) - right_y },
     };
 }
 
@@ -2120,9 +2124,9 @@ test "Clay borders draw one ring when equal and non-overlapping strips per side 
         .{ .width = .{ .left = 4, .right = 3, .top = 1, .bottom = 2 }, .strips = &.{ .{ 10, 20, 100, 1 }, .{ 10, 68, 100, 2 }, .{ 10, 21, 4, 47 }, .{ 107, 21, 3, 47 } } },
         // Oversized widths clamp to the box instead of crossing over.
         .{ .width = .{ .top = 40, .bottom = 40 }, .strips = &.{ .{ 10, 20, 100, 40 }, .{ 10, 60, 100, 10 } } },
-        // Rounded: strips stay off the corners, and the width every side shares stays a ring.
+        // Rounded: each active corner owns its quadrant once; straight strips tile between them.
         .{ .width = .{ .left = 4 }, .radius = 8, .strips = &.{.{ 10, 28, 4, 34 }} },
-        .{ .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 3 }, .radius = 8, .rings = 1, .strips = &.{.{ 18, 67, 84, 2 }} },
+        .{ .width = .{ .left = 1, .right = 1, .top = 1, .bottom = 3 }, .radius = 8, .rings = 4, .strips = &.{ .{ 18, 20, 84, 1 }, .{ 18, 67, 84, 3 }, .{ 10, 28, 1, 34 }, .{ 109, 28, 1, 34 } } },
     }) |case| {
         var r = cpuTestRenderer(std.testing.allocator);
         defer deinitCpuTestRenderer(&r);

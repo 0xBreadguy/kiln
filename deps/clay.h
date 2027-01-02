@@ -2223,7 +2223,7 @@ void Clay__InitializePersistentMemory(Clay_Context* context) {
     Clay_Arena *arena = &context->internalArena;
 
     context->scrollContainerDatas = Clay__ScrollContainerDataInternalArray_Allocate_Arena(64, arena); // Kiln: was 10 (pruned every BeginLayout)
-    context->layoutElementsHashMapInternal = Clay__LayoutElementHashMapItemArray_Allocate_Arena(maxElementCount, arena);
+    context->layoutElementsHashMapInternal = Clay__LayoutElementHashMapItemArray_Allocate_Arena(maxElementCount * 2, arena); // Kiln: 2x capacity so compaction always leaves a full frame free
     context->layoutElementsHashMap = Clay__int32_tArray_Allocate_Arena(maxElementCount, arena);
     context->measureTextHashMapInternal = Clay__MeasureTextCacheItemArray_Allocate_Arena(maxElementCount, arena);
     context->measureTextHashMapInternalFreeList = Clay__int32_tArray_Allocate_Arena(maxElementCount, arena);
@@ -2231,7 +2231,7 @@ void Clay__InitializePersistentMemory(Clay_Context* context) {
     context->measureTextHashMap = Clay__int32_tArray_Allocate_Arena(maxElementCount, arena);
     context->measuredWords = Clay__MeasuredWordArray_Allocate_Arena(maxMeasureTextCacheWordCount, arena);
     context->pointerOverIds = Clay_ElementIdArray_Allocate_Arena(maxElementCount, arena);
-    context->debugElementData = Clay__DebugElementDataArray_Allocate_Arena(maxElementCount, arena);
+    context->debugElementData = Clay__DebugElementDataArray_Allocate_Arena(maxElementCount * 2, arena); // Kiln: mirrors layoutElementsHashMapInternal 1:1
     context->arenaResetOffset = arena->nextAllocation;
 }
 
@@ -4012,12 +4012,27 @@ void Clay_SetPointerState(Clay_Vector2 position, bool isPointerDown) {
                 elementBox.x -= root->pointerOffset.x;
                 elementBox.y -= root->pointerOffset.y;
                 bool inClip = true;
-                if (clipElementId != 0 && clipItem && clipItem->layoutElement) {
-                    Clay_ClipElementConfig *clipCfg = Clay__FindElementConfigWithType(clipItem->layoutElement, CLAY__ELEMENT_CONFIG_TYPE_CLIP).clipElementConfig;
-                    bool checkH = !clipCfg || clipCfg->horizontal;
-                    bool checkV = !clipCfg || clipCfg->vertical;
-                    if (checkH && (position.x < clipItem->boundingBox.x || position.x > clipItem->boundingBox.x + clipItem->boundingBox.width)) inClip = false;
-                    if (checkV && (position.y < clipItem->boundingBox.y || position.y > clipItem->boundingBox.y + clipItem->boundingBox.height)) inClip = false;
+                Clay_LayoutElement *clipWalk = currentElement;
+                Clay_LayoutElement *elemBase = context->layoutElements.internalArray;
+                uint32_t rootClipId = root->clipElementId;
+                for (int clipDepth = 0; clipDepth < 64 && inClip; ++clipDepth) {
+                    if (clipWalk < elemBase || clipWalk >= elemBase + context->layoutElements.length) break;
+                    int32_t walkIdx = (int32_t)(clipWalk - elemBase);
+                    if (walkIdx >= context->layoutElementClipElementIds.length) break;
+                    uint32_t cid = (uint32_t)Clay__int32_tArray_GetValue(&context->layoutElementClipElementIds, walkIdx);
+                    if (cid == 0 || cid == clipWalk->id) break;
+                    if (cid == rootClipId && root->hasEmittedClip) {
+                        if (root->emittedClip.horizontal && (position.x < root->emittedClipBox.x || position.x > root->emittedClipBox.x + root->emittedClipBox.width)) inClip = false;
+                        if (root->emittedClip.vertical && (position.y < root->emittedClipBox.y || position.y > root->emittedClipBox.y + root->emittedClipBox.height)) inClip = false;
+                        break;
+                    }
+                    Clay_LayoutElementHashMapItem *cItem = Clay__GetHashMapItem(cid);
+                    if (!cItem || cItem == &Clay_LayoutElementHashMapItem_DEFAULT || cItem->generation != context->generation + 1 || !cItem->layoutElement) break;
+                    clipWalk = cItem->layoutElement;
+                    Clay_ClipElementConfig *clipCfg = Clay__FindElementConfigWithType(clipWalk, CLAY__ELEMENT_CONFIG_TYPE_CLIP).clipElementConfig;
+                    if ((!clipCfg || clipCfg->horizontal) && (position.x < cItem->boundingBox.x || position.x > cItem->boundingBox.x + cItem->boundingBox.width)) inClip = false;
+                    if ((!clipCfg || clipCfg->vertical) && (position.y < cItem->boundingBox.y || position.y > cItem->boundingBox.y + cItem->boundingBox.height)) inClip = false;
+                    if (cid == rootClipId) break;
                 }
                 if (Clay__PointIsInsideRect(position, elementBox) && inClip) {
                     if (mapItem->onHoverFunction) {
@@ -4248,8 +4263,8 @@ void Clay_BeginLayout(void) {
         for (int32_t i = 0; i < context->layoutElementsHashMap.capacity; ++i) {
             context->layoutElementsHashMap.internalArray[i] = -1;
         }
-    } else if (context->layoutElementsHashMapInternal.length >= (context->layoutElementsHashMapInternal.capacity * 3) / 4) {
-        // Kiln: reclaim stale IDs from older frames before churning lists can fill the persistent table.
+    } else if (context->layoutElementsHashMapInternal.length >= context->maxElementCount) {
+        // Kiln: reclaim stale IDs from older frames before churning lists or page switches can fill the table.
         for (int32_t i = 0; i < context->layoutElementsHashMap.capacity; ++i) {
             context->layoutElementsHashMap.internalArray[i] = -1;
         }
