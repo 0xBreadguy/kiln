@@ -1301,8 +1301,8 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
 }
 
 /// Reads up to `max_bytes` from a validated relative path inside a pinned `base_dir` FD.
-/// Walks every parent component and the final leaf with `follow_symlinks = false` (`O_NOFOLLOW`),
-/// rejecting symlinks, non-regular files, and files larger than `max_bytes`.
+/// Walks every parent component and the final leaf with `O_NOFOLLOW | O_NONBLOCK`,
+/// rejecting symlinks, FIFOs/non-regular files, and files exceeding `max_bytes` during streaming.
 pub fn readBytesStrictInDir(allocator: std.mem.Allocator, base_dir: std.Io.Dir, rel_path: []const u8, max_bytes: usize) ![]u8 {
     try validateSafeRelativePath(rel_path);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1327,10 +1327,26 @@ pub fn readBytesStrictInDir(allocator: std.mem.Allocator, base_dir: std.Io.Dir, 
             }
         }
     }
+    return readStrictLeafFile(allocator, io, cur_dir, basename, max_bytes);
+}
 
-    const file = cur_dir.openFile(io, basename, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
-        error.SymLinkLoop, error.IsDir => return error.UnsafeOutputPath,
-        else => return err,
+fn readStrictLeafFile(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, basename: []const u8, max_bytes: usize) ![]u8 {
+    const file = blk: {
+        if (comptime @import("builtin").os.tag != .windows) {
+            const name_z = try allocator.dupeSentinel(u8, basename, 0);
+            defer allocator.free(name_z);
+            const fd = std.c.openat(dir.handle, name_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+            if (fd < 0) return switch (std.c.errno(fd)) {
+                .LOOP, .ISDIR, .NOENT => |e| if (e == .NOENT) error.FileNotFound else error.UnsafeOutputPath,
+                .ACCES => error.AccessDenied,
+                else => error.Unexpected,
+            };
+            break :blk std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+        }
+        break :blk dir.openFile(io, basename, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+            error.SymLinkLoop, error.IsDir => return error.UnsafeOutputPath,
+            else => return err,
+        };
     };
     defer file.close(io);
     const st = try file.stat(io);
@@ -1339,14 +1355,15 @@ pub fn readBytesStrictInDir(allocator: std.mem.Allocator, base_dir: std.Io.Dir, 
 
     var buf: [4096]u8 = undefined;
     var reader = file.readerStreaming(io, &buf);
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    _ = reader.interface.streamRemaining(&out.writer) catch |err| switch (err) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    reader.interface.appendRemaining(allocator, &out, .limited(max_bytes + 1)) catch |err| switch (err) {
+        error.StreamTooLong => return error.FileTooBig,
         error.ReadFailed => return reader.err orelse error.ReadFailed,
-        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
     };
-    if (out.written().len > max_bytes) return error.FileTooBig;
-    return try out.toOwnedSlice();
+    if (out.items.len > max_bytes) return error.FileTooBig;
+    return try out.toOwnedSlice(allocator);
 }
 
 /// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.

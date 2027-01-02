@@ -42,14 +42,22 @@ const DemoApp = struct {
     }
 };
 
-const CAPTURE_DIR_NAME = "kiln-live-captures";
+fn captureDirPathAlloc(allocator: std.mem.Allocator) ![]u8 {
+    if (std.c.getenv("XDG_RUNTIME_DIR")) |raw| {
+        const base = std.mem.span(raw);
+        if (base.len > 0 and base[0] == '/') return std.fmt.allocPrint(allocator, "{s}/kiln-live-mcp-captures", .{base});
+    }
+    return std.fmt.allocPrint(allocator, "/tmp/kiln-live-mcp-captures-{d}", .{std.c.getuid()});
+}
 
 fn runMcp(allocator: std.mem.Allocator) !void {
     const path = try agent.socket.discoverSocket(allocator, "live-mcp", null);
     defer allocator.free(path);
+    const capture_dir = try captureDirPathAlloc(allocator);
+    defer allocator.free(capture_dir);
     var server = agent.mcp.McpServer.init(allocator, .{
         .transport = .{ .unix_socket = .{ .socket_path = path } },
-        .capture_dir = CAPTURE_DIR_NAME,
+        .capture_dir = capture_dir,
         .instructions = "Attach to the live Kiln window with kiln_snapshot, kiln_query, kiln_act, kiln_wait, and kiln_assert.",
     });
     try server.runStdio();
@@ -144,11 +152,13 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
         }
     };
 
-    std.Io.Dir.cwd().createDir(io, CAPTURE_DIR_NAME, .default_dir) catch |err| switch (err) {
+    const capture_dir_path = try captureDirPathAlloc(allocator);
+    defer allocator.free(capture_dir_path);
+    std.Io.Dir.cwd().createDir(io, capture_dir_path, .default_dir) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
-    var output_dir = try std.Io.Dir.cwd().openDir(io, CAPTURE_DIR_NAME, .{ .follow_symlinks = false });
+    var output_dir = try std.Io.Dir.cwd().openDir(io, capture_dir_path, .{ .follow_symlinks = false });
     defer output_dir.close(io);
     var backend = Backend{
         .renderer = renderer,

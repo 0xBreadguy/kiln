@@ -93,9 +93,9 @@ pub fn wrapWords(
 pub const ClampResult = struct { count: usize, truncated: bool, widest: f32 };
 
 /// Wraps into up to `out.len` lines, borrowing unchanged lines from `str`.
-/// When the last line hides content or is an oversized word, it is replaced by an
-/// allocator-owned ellipsized prefix. Use a frame arena, as for `fitText`.
-/// If allocation fails the last line uses a static ellipsis. An ellipsis alone
+/// Any line wider than `max_w` (such as an unbreakable overlong word) and any last line
+/// that hides overflow are replaced by allocator-owned ellipsized copies. Use a frame arena,
+/// as for `fitText`. If allocation fails the line uses a static ellipsis. An ellipsis alone
 /// may exceed a budget narrower than the ellipsis glyph.
 pub fn clampLines(allocator: std.mem.Allocator, atlas: *const TextAtlas, str: []const u8, font_id: u16, size: u16, max_w: f32, out: [][]const u8) ClampResult {
     const wrapped = wrapWords(atlas, str, font_id, size, max_w, out);

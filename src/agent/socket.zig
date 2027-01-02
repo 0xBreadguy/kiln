@@ -954,11 +954,18 @@ fn socketIsListening(socket_path: []const u8) bool {
     };
 }
 
-/// Lists live listening sockets in the secure per-user directory (or `dir_override`), optionally filtered by app name/prefix.
+/// Lists live listening sockets in the secure per-user directory (or `dir_override`), optionally
+/// filtered by app name/prefix. Canonicalizes the target directory before probing so overlong
+/// aliases match `discoverSocket`. Long-path fallback sockets under `/tmp/ka-<uid>` use one-way
+/// hashed prefixes, so they match by exact `app_prefix` (and are included unlabeled only when
+/// `dir_override == null and app_prefix == null`).
 pub fn listSockets(allocator: std.mem.Allocator, app_prefix: ?[]const u8, dir_override: ?[]const u8) ![]SocketEntry {
     if (builtin.os.tag == .windows or builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
     const requested_dir = try resolveSocketDir(allocator, dir_override);
     defer allocator.free(requested_dir);
+    const scan_dir = canonicalizeDirAlloc(allocator, requested_dir) catch try allocator.dupe(u8, requested_dir);
+    defer allocator.free(scan_dir);
+
     var out: std.ArrayList(SocketEntry) = .empty;
     errdefer {
         for (out.items) |entry| {
@@ -969,19 +976,17 @@ pub fn listSockets(allocator: std.mem.Allocator, app_prefix: ?[]const u8, dir_ov
     }
     var safe_buf: [32]u8 = undefined;
     const safe_prefix: ?[]const u8 = if (app_prefix) |p| sanitizeAppName(p, &safe_buf) else null;
-    try appendListedSockets(allocator, &out, requested_dir, safe_prefix, false, null);
+    try appendListedSockets(allocator, &out, scan_dir, safe_prefix, false, null);
 
     const fb = try fallbackDirAlloc(allocator);
     defer allocator.free(fb);
-    if (!std.mem.eql(u8, fb, requested_dir)) {
-        var fb_buf: [16]u8 = undefined;
-        const fb_match: ?[]const u8 = if (safe_prefix) |sp| blk: {
-            const canon = canonicalizeDirAlloc(allocator, requested_dir) catch break :blk null;
-            defer allocator.free(canon);
-            break :blk fallbackPrefix(canon, sp, &fb_buf);
-        } else null;
-        if (safe_prefix == null or fb_match != null) {
-            try appendListedSockets(allocator, &out, fb, fb_match, true, safe_prefix);
+    if (!std.mem.eql(u8, fb, scan_dir)) {
+        if (safe_prefix) |sp| {
+            var fb_buf: [16]u8 = undefined;
+            const fb_match = fallbackPrefix(scan_dir, sp, &fb_buf);
+            try appendListedSockets(allocator, &out, fb, fb_match, true, sp);
+        } else if (dir_override == null) {
+            try appendListedSockets(allocator, &out, fb, null, true, null);
         }
     }
     return try out.toOwnedSlice(allocator);
