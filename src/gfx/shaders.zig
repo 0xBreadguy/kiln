@@ -50,9 +50,11 @@ fn withDither(comptime body: []const u8) []const u8 {
 /// - `b`: box half-size in logical px.
 /// - `r`: per-corner radii `(tl, tr, br, bl)`, each clamped to `min(b.x, b.y)`.
 ///
-/// Returns `d < 0` inside and `d > 0` outside. Kiln's edge convention is a 1.1 px anti-aliasing
-/// band centred on the edge: `coverage = 1.0 - smoothstep(-0.55, 0.55, d)`. Use the same band in
-/// consumer shaders so custom-pass shapes butt up against built-in rects without a seam.
+/// Returns `d < 0` inside and `d > 0` outside, in logical px. Kiln's edge convention is a 1.1
+/// device-px anti-aliasing band centred on the edge: `coverage = 1.0 - smoothstep(-hw, hw, d)` with
+/// `hw = 0.55 / max(px_scale, 1.0)` and `px_scale` = device px per logical px (`PassFrame.fb_w /
+/// PassFrame.logical_w`), so `hw` is `0.55` at 1x. Use the same band in consumer shaders so
+/// custom-pass shapes butt up against built-in rects without a seam.
 ///
 /// The text is a complete GLSL ES 3.00 function ending in a newline: splice it into a fragment
 /// shader after the `precision` statement (`"...precision highp float;\n" ++ SD_ROUNDED_BOX_GLSL ++ ...`).
@@ -69,6 +71,72 @@ pub const SD_ROUNDED_BOX_GLSL =
     \\
 ;
 
+/// Uniform block names and the binding points `Renderer` assigns after linking. GLSL 4.10 and ES 3.00 have
+/// no `layout(binding = N)`, and a program binary does not restore the assignment either.
+pub const CLIP_BLOCK_NAME = "ClipBlock";
+pub const GROUP_BLOCK_NAME = "GroupBlock";
+pub const CLIP_BLOCK_BINDING = 0;
+pub const GROUP_BLOCK_BINDING = 1;
+
+/// 256 `frame_tables.ClipEntry`: rect (x0, y0, x1, y1), then corner radii (tl, tr, br, bl).
+const CLIP_BLOCK_GLSL =
+    \\layout(std140) uniform ClipBlock { highp vec4 uClipData[512]; };
+    \\
+;
+
+/// Vertex half of the per-instance group transform and clip, shared by the built-in lanes.
+const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
+    \\// 256 `frame_tables.GroupEntry`: (tx, ty, sx, sy), then (alpha, pivot_x, pivot_y, flags).
+    \\layout(std140) uniform GroupBlock { highp vec4 uGroupData[512]; };
+    \\out highp vec2 vCanvasPx;
+    \\flat out highp vec3 vFrame; // group alpha, group scale, ClipBlock index of a rounded clip (0 = none)
+    \\
+    \\// Places corner `c` of the quad `origin` + `size`, moved by its group and cut to its clip rect.
+    \\// Returns the offset of the cut corner from `origin` in untransformed px: derive every varying from
+    \\// it and nothing stretches. Without a clip or group the result is exactly `c * size`.
+    \\highp vec2 placeCorner(highp vec2 origin, highp vec2 size, highp vec2 c, highp vec4 meta, highp vec2 canvas) {
+    \\    int clip = int(meta.z * 255.0 + 0.5) * 2;
+    \\    int group = int(meta.w * 255.0 + 0.5) * 2;
+    \\    highp vec4 rect = clip > 0 ? uClipData[clip] : vec4(-1e6, -1e6, 1e6, 1e6);
+    \\    highp vec4 xform = group > 0 ? uGroupData[group] : vec4(0.0, 0.0, 1.0, 1.0);
+    \\    highp vec4 style = group > 0 ? uGroupData[group + 1] : vec4(1.0, 0.0, 0.0, 0.0);
+    \\    highp vec2 shift = style.yz * (1.0 - xform.zw) + xform.xy;
+    \\    highp vec2 a = origin * xform.zw + shift;
+    \\    highp vec2 b = (origin + size) * xform.zw + shift;
+    \\    bvec2 cut = greaterThanEqual(max(min(a, b), rect.xy), min(max(a, b), rect.zw));
+    \\    highp vec2 offset = c * size;
+    \\    highp vec2 p = (origin + offset) * xform.zw + shift;
+    \\    vCanvasPx = clamp(p, rect.xy, max(rect.xy, rect.zw));
+    \\    offset += (vCanvasPx - p) / (xform.zw + vec2(equal(xform.zw, vec2(0.0))));
+    \\    bool rounded = clip > 0 && any(notEqual(uClipData[clip + 1], vec4(0.0)));
+    \\    vFrame = vec3(style.x, max(min(abs(xform.z), abs(xform.w)), 0.001), rounded ? float(clip) : 0.0);
+    \\    // Nothing left: collapse the quad so it is never rasterized.
+    \\    gl_Position = any(cut) ? vec4(0.0) : vec4((vCanvasPx.x / canvas.x) * 2.0 - 1.0, 1.0 - (vCanvasPx.y / canvas.y) * 2.0, 0.0, 1.0);
+    \\    return offset;
+    \\}
+    \\
+;
+
+/// Fragment half: group opacity times the coverage of a rounded clip. Needs `SD_ROUNDED_BOX_GLSL` and
+/// `uPxScale` in scope. Rectangular clips are already exact after the vertex stage and cost one branch.
+const FRAME_FRAG_GLSL = CLIP_BLOCK_GLSL ++
+    \\in highp vec2 vCanvasPx;
+    \\flat in highp vec3 vFrame;
+    \\float frameMask() {
+    \\    float mask = vFrame.x;
+    \\    int clip = int(vFrame.z + 0.5);
+    \\    if (clip != 0) {
+    \\        highp vec4 rect = uClipData[clip];
+    \\        highp vec2 halfSize = (rect.zw - rect.xy) * 0.5;
+    \\        highp float d = sdRoundedBox(vCanvasPx - rect.xy - halfSize, halfSize, uClipData[clip + 1]);
+    \\        highp float w = 0.55 / max(uPxScale, 1.0);
+    \\        mask *= 1.0 - smoothstep(-w, w, d);
+    \\    }
+    \\    return mask;
+    \\}
+    \\
+;
+
 const SDF_VARYINGS =
     \\VARYING highp vec2 vLocalPx;
     \\flat VARYING highp vec4 vGeometry;
@@ -77,41 +145,49 @@ const SDF_VARYINGS =
     \\flat VARYING mediump vec4 vColorBottom;
     \\flat VARYING mediump vec4 vBorderColor;
     \\flat VARYING mediump vec4 vGlow;
-    \\flat VARYING highp vec2 vParams;
+    \\flat VARYING highp vec4 vParams;
     \\flat VARYING mediump vec4 vFillAccent;
     \\
 ;
 
-pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ SDF_VARYINGS ++
+pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ SDF_VARYINGS ++ FRAME_VERT_GLSL ++
     \\layout(location=0) in vec4 aRect;
-    \\layout(location=1) in vec4 aGeometry;  // box size, glow margin, border width
-    \\layout(location=2) in vec4 aRadii;     // tl, tr, br, bl
+    \\layout(location=1) in vec4 aGeometry;  // box size, quad margin, border width
+    \\layout(location=2) in vec4 aRadiiQ;    // tl, tr, br, bl in quarter px
     \\layout(location=3) in vec4 aColorTop;
     \\layout(location=4) in vec4 aColorBottom;
     \\layout(location=5) in vec4 aBorderColor;
     \\layout(location=6) in vec4 aGlow;      // rgb, strength
-    \\layout(location=7) in vec2 aParams;    // glow spread, fill fraction
-    \\layout(location=8) in vec4 aFillAccent;
+    \\layout(location=7) in vec2 aGlowOffset;
+    \\layout(location=8) in vec2 aParams;    // glow spread, fill fraction
+    \\layout(location=9) in vec4 aFillAccent;
+    \\layout(location=10) in vec4 aFlags;    // mode, glow strength scale, glow color scale (bytes)
+    \\layout(location=11) in vec4 aMeta;     // owner_lo, owner_hi, clip_id, group_id (bytes)
     \\uniform vec2 uVirtualRes;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
     \\void main() {
-    \\    vLocalPx = CORNER[gl_VertexID] * aRect.zw;
-    \\    vec2 px = aRect.xy + vLocalPx;
-    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
-    \\    vGeometry = aGeometry;
-    \\    vRadii = aRadii;
+    \\    vec2 quadPx = placeCorner(aRect.xy, aRect.zw, CORNER[gl_VertexID], aMeta, uVirtualRes);
+    \\    vec3 flags = aFlags.xyz * 255.0;
+    \\    // Box origin inside the quad: the same left/top extents as `sdfQuad()` in renderer.zig.
+    \\    vLocalPx = quadPx - max(vec2(aGeometry.z) - aGlowOffset, vec2(min(aGeometry.z, 1.5)));
+    \\    vGeometry = vec4(aGeometry.xy, flags.x, aGeometry.w);
+    \\    vRadii = aRadiiQ * 0.25;
     \\    vColorTop = aColorTop;
     \\    vColorBottom = aColorBottom;
     \\    vBorderColor = aBorderColor;
-    \\    vGlow = aGlow;
-    \\    vParams = aParams;
+    \\    vGlow = vec4(aGlow.rgb * max(flags.z, 1.0), aGlow.a * max(flags.y, 1.0));
+    \\    vParams = vec4(aParams, aGlowOffset);
     \\    vFillAccent = aFillAccent;
     \\}
 ;
 
+/// Instanced SDF rect fragment shader. Outputs premultiplied RGBA (blend with `GL_ONE,
+/// GL_ONE_MINUS_SRC_ALPHA`): fill, border, and glow are weighted by their own coverage once, so a
+/// translucent border keeps its exact alpha whether or not there is a fill underneath.
+/// Mode 1 / 2 instances are vertical / horizontal smoothstep scrims instead (see `SCRIM_FRAG_SRC`).
 pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
     \\#define uBoxSize vGeometry.xy
-    \\#define uGlowMargin vGeometry.z
+    \\#define uMode vGeometry.z
     \\#define uBorderWidth vGeometry.w
     \\#define uColorTop vColorTop
     \\#define uColorBottom vColorBottom
@@ -121,102 +197,119 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\#define uGlowSpread vParams.x
     \\#define uRadii vRadii
     \\#define uFillFrac vParams.y
+    \\#define uGlowOffset vParams.zw
     \\#define uFillAccent vFillAccent
+    \\
+    \\uniform highp float uPxScale; // device px per logical px
     \\
     \\out vec4 fragColor;
     \\
     \\
-++ SD_ROUNDED_BOX_GLSL ++
+++ SD_ROUNDED_BOX_GLSL ++ FRAME_FRAG_GLSL ++
     \\
-    \\void main() {
+    \\vec4 scrimColor() {
+    \\    highp vec2 uv = vLocalPx / uBoxSize;
+    \\    vec4 c = mix(uColorTop, uColorBottom, smoothstep(0.0, 1.0, uMode > 1.5 ? uv.x : uv.y));
+    \\    return vec4(c.rgb * c.a, c.a);
+    \\}
+    \\
+    \\vec4 rectColor() {
     \\    highp vec2 halfSize = uBoxSize * 0.5;
-    \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
-    \\    highp vec2 p = vLocalPx - center;
+    \\    highp vec2 p = vLocalPx - halfSize;
     \\    highp float d = sdRoundedBox(p, halfSize, uRadii);
     \\
-    \\    float aa = 1.1;
-    \\    float fillMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    \\    float hw = 0.55 / (max(uPxScale, 1.0) * vFrame.y);
+    \\    float fillMask = 1.0 - smoothstep(-hw, hw, d);
     \\
-    \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
+    \\    float tY = clamp(vLocalPx.y / max(uBoxSize.y, 1.0), 0.0, 1.0);
     \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
     \\
     \\    if (uFillFrac > 0.001) {
-    \\        float tX = clamp((vLocalPx.x - uGlowMargin) / max(uBoxSize.x, 1.0), 0.0, 1.0);
+    \\        float tX = clamp(vLocalPx.x / max(uBoxSize.x, 1.0), 0.0, 1.0);
     \\        float barMask = 1.0 - smoothstep(uFillFrac - 0.01, uFillFrac + 0.01, tX);
     \\        fillCol.rgb = mix(fillCol.rgb, uFillAccent.rgb, barMask * uFillAccent.a);
     \\    }
     \\
-    \\    vec4 col = vec4(fillCol.rgb, fillCol.a * fillMask);
+    \\    float fillCover = fillMask;
+    \\    vec4 col = vec4(0.0);
     \\    if (uBorderWidth > 0.05 && uBorderColor.a > 0.001) {
-    \\        float innerEdge = 1.0 - smoothstep(-uBorderWidth - aa * 0.5, -uBorderWidth + aa * 0.5, d);
-    \\        float borderMask = clamp(fillMask - innerEdge, 0.0, 1.0);
-    \\        col.rgb = mix(col.rgb, uBorderColor.rgb, borderMask * uBorderColor.a);
-    \\        col.a = max(col.a, borderMask * uBorderColor.a);
+    \\        float innerEdge = 1.0 - smoothstep(-uBorderWidth - hw, -uBorderWidth + hw, d);
+    \\        float ba = clamp(fillMask - innerEdge, 0.0, 1.0) * uBorderColor.a;
+    \\        col = vec4(uBorderColor.rgb * ba, ba);
+    \\        fillCover = max(fillMask - ba, 0.0);
     \\    }
+    \\    float fa = fillCol.a * fillCover;
+    \\    col += vec4(fillCol.rgb * fa, fa);
     \\
     \\    if (uGlowStrength > 0.001 && d > -1.0) {
+    \\        highp float gd = any(notEqual(uGlowOffset, vec2(0.0))) ? sdRoundedBox(p - uGlowOffset, halfSize, uRadii) : d;
     \\        float spread = max(uGlowSpread, 4.0);
-    \\        float glow = exp(-max(d, 0.0) / (spread * 0.42)) * (1.0 - smoothstep(spread * 0.55, spread * 1.15, d));
+    \\        float glow = exp(-max(gd, 0.0) / (spread * 0.42)) * (1.0 - smoothstep(spread * 0.55, spread * 1.15, gd));
     \\        float outerOnly = 1.0 - fillMask;
     \\        float ga = glow * uGlowStrength * outerOnly;
-    \\        vec3 outRgb = (col.rgb * col.a + uGlowColor * ga) / max(col.a + ga, 0.0001);
-    \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
+    \\        col += vec4(uGlowColor * ga, ga);
+    \\        col /= max(col.a, 1.0);
     \\    }
+    \\    return col;
+    \\}
     \\
+    \\void main() {
+    \\    vec4 col = (uMode > 0.5 ? scrimColor() : rectColor()) * frameMask();
     \\    if (col.a < 0.002) {
     \\        fragColor = vec4(0.0);
     \\        return;
     \\    }
-    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
-    \\    fragColor = col;
+    \\    // +-1 LSB of dither, faded out below 25% alpha and never brighter than full coverage.
+    \\    vec3 dithered = col.rgb + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) * min(col.a * 4.0, 1.0);
+    \\    fragColor = vec4(clamp(dithered, vec3(0.0), max(col.rgb, vec3(col.a))), col.a);
     \\}
 );
 
-pub const TEXT_VERT_SRC =
-    \\#version 300 es
-    \\precision highp float;
+pub const TEXT_VERT_SRC = "#version 300 es\nprecision highp float;\n" ++ FRAME_VERT_GLSL ++
     \\
     \\layout(location = 0) in vec4 aPosRect; // x0, y0, x1, y1
-    \\layout(location = 1) in vec4 aUvRect;  // u0, v0, u1, v1
+    \\layout(location = 1) in vec4 aUvQ;     // quarter-texel u0, v0, u1, v1
     \\layout(location = 2) in vec4 aColor;
+    \\layout(location = 3) in vec4 aMeta;    // owner_lo, owner_hi, clip_id, group_id
+    \\layout(location = 4) in float aSdfRange;
     \\
     \\uniform vec2 uVirtualRes;
+    \\uniform vec2 uInvAtlasSize;
     \\
     \\out vec2 vUv;
     \\flat out vec4 vColor;
+    \\flat out float vSdfRange;
     \\
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
     \\
     \\void main() {
+    \\    vec2 size = aPosRect.zw - aPosRect.xy;
     \\    vec2 c = CORNER[gl_VertexID];
-    \\    vec2 pos = mix(aPosRect.xy, aPosRect.zw, c);
-    \\    vUv = mix(aUvRect.xy, aUvRect.zw, c);
+    \\    vec2 offset = placeCorner(aPosRect.xy, size, c, aMeta, uVirtualRes);
+    \\    vUv = mix(aUvQ.xy, aUvQ.zw, c + (offset - c * size) / max(size, vec2(1e-6))) * (0.25 * uInvAtlasSize);
     \\    vColor = aColor;
-    \\    vec2 ndc = vec2(
-    \\        (pos.x / uVirtualRes.x) * 2.0 - 1.0,
-    \\        1.0 - (pos.y / uVirtualRes.y) * 2.0
-    \\    );
-    \\    gl_Position = vec4(ndc, 0.0, 1.0);
+    \\    vSdfRange = aSdfRange * vFrame.y;
     \\}
 ;
 
-pub const TEXT_FRAG_SRC =
-    \\#version 300 es
-    \\precision mediump float;
-    \\
+pub const TEXT_FRAG_SRC = "#version 300 es\nprecision mediump float;\nuniform highp float uPxScale;\n" ++ SD_ROUNDED_BOX_GLSL ++ FRAME_FRAG_GLSL ++
     \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uAtlas;
     \\flat in vec4 vColor;
+    \\flat in float vSdfRange;
     \\
     \\out vec4 fragColor;
     \\
     \\void main() {
-    \\    float a = texture(uAtlas, vUv).r;
-    \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a);
+    \\    float s = texture(uAtlas, vUv).r;
+    \\    float a = vSdfRange > 0.0 ? smoothstep(-0.55, 0.55, (s - 0.5) * vSdfRange) : s;
+    \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a * frameMask());
     \\}
 ;
 
+/// Standalone quad version of the scrim that `SDF_RECT_FRAG_SRC` draws instanced. `Renderer` no longer
+/// links it; it stays exported for consumers that do (`ProgramCache.linkQuad`).
 pub const SCRIM_FRAG_SRC = withDither(
     \\in highp vec2 vUv;
     \\
@@ -247,7 +340,8 @@ pub const ALPHA_HOLE_FRAG_SRC =
     \\}
 ;
 
-/// Rounded-corner texture composite for `GpuViewport` `.texture` handoff.
+/// Rounded-corner texture composite for `GpuViewport` `.texture` handoff. Premultiplied textures
+/// (`uPremultiplied`) scale RGB and alpha by the mask and opacity; straight textures scale alpha only.
 pub const VIEWPORT_BLIT_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -260,6 +354,8 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\uniform vec4 uRadii; // tl, tr, br, bl
     \\uniform float uFlipY;
     \\uniform float uOpacity;
+    \\uniform float uPremultiplied; // 1.0 when uTex holds premultiplied RGBA
+    \\uniform float uPxScale;       // device px per logical px
     \\
     \\out vec4 fragColor;
     \\
@@ -272,7 +368,12 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\    float mask = 1.0;
     \\    if (any(notEqual(uRadii, vec4(0.0)))) {
     \\        float d = sdRoundedBox(vLocalPx - uBoxSize * 0.5, uBoxSize * 0.5, uRadii);
-    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\        float hw = 0.55 / max(uPxScale, 1.0);
+    \\        mask = 1.0 - smoothstep(-hw, hw, d);
+    \\    }
+    \\    if (uPremultiplied > 0.5) {
+    \\        fragColor = vec4(tex.rgb * mask * uOpacity, tex.a * mask * uOpacity);
+    \\        return;
     \\    }
     \\    float a = tex.a * mask * uOpacity;
     \\    if (a < 0.002) {
@@ -287,16 +388,15 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
 /// unit `0` stays reserved for the text atlas).
 pub const IMAGE_TEXTURE_SLOTS: usize = 8;
 
-/// Instanced image lane vertex shader (`ImageInstance`: rect, uv, radii, tint, aux).
-pub const IMAGE_VERT_SRC =
-    \\#version 300 es
-    \\precision highp float;
+/// Instanced image lane vertex shader (`ImageInstance`: rect, uv, radii_q, tint, aux, meta).
+pub const IMAGE_VERT_SRC = "#version 300 es\nprecision highp float;\n" ++ FRAME_VERT_GLSL ++
     \\
     \\layout(location = 0) in vec4 aRect;  // x, y, w, h in logical canvas space
     \\layout(location = 1) in vec4 aUv;    // u0, v0, u1, v1
-    \\layout(location = 2) in vec4 aRadii; // tl, tr, br, bl
+    \\layout(location = 2) in vec4 aRadiiQ; // tl, tr, br, bl in quarter px
     \\layout(location = 3) in vec4 aTint;  // straight-alpha RGBA8 tint
     \\layout(location = 4) in vec4 aAux;   // x = texture slot / 255, y = premultiplied flag
+    \\layout(location = 5) in vec4 aMeta;  // owner_lo, owner_hi, clip_id, group_id (bytes)
     \\
     \\uniform vec2 uVirtualRes;
     \\
@@ -311,12 +411,10 @@ pub const IMAGE_VERT_SRC =
     \\
     \\void main() {
     \\    vec2 c = CORNER[gl_VertexID];
-    \\    vLocalPx = c * aRect.zw;
-    \\    vec2 px = aRect.xy + vLocalPx;
-    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
-    \\    vUv = mix(aUv.xy, aUv.zw, c);
+    \\    vLocalPx = placeCorner(aRect.xy, aRect.zw, c, aMeta, uVirtualRes);
+    \\    vUv = mix(aUv.xy, aUv.zw, c + (vLocalPx - c * aRect.zw) / aRect.zw);
     \\    vBoxSize = aRect.zw;
-    \\    vRadii = aRadii;
+    \\    vRadii = aRadiiQ * 0.25;
     \\    vTint = aTint;
     \\    vAux = vec2(aAux.x * 255.0, aAux.y);
     \\}
@@ -329,7 +427,7 @@ pub const IMAGE_VERT_SRC =
 /// `switch` and every fetch uses `textureGrad` with derivatives taken before the branch.
 /// Output is premultiplied RGBA so straight-alpha and premultiplied textures share one draw
 /// (`glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`).
-/// Rounded corners use the same 1.1 px `smoothstep(-0.55, 0.55, d)` band as the viewport blit.
+/// Rounded corners use the same 1.1 device-px `smoothstep(-hw, hw, d)` band as the viewport blit.
 pub const IMAGE_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -342,11 +440,12 @@ pub const IMAGE_FRAG_SRC =
     \\flat in vec2 vAux;
     \\
     \\uniform sampler2D uTex[8];
+    \\uniform float uPxScale; // device px per logical px
     \\
     \\out vec4 fragColor;
     \\
     \\
-++ SD_ROUNDED_BOX_GLSL ++
+++ SD_ROUNDED_BOX_GLSL ++ FRAME_FRAG_GLSL ++
     \\
     \\void main() {
     \\    vec2 dx = dFdx(vUv);
@@ -364,10 +463,11 @@ pub const IMAGE_FRAG_SRC =
     \\        default: tex = textureGrad(uTex[7], vUv, dx, dy); break;
     \\    }
     \\    if (vAux.y < 0.5) tex.rgb *= tex.a;
-    \\    float mask = 1.0;
+    \\    float mask = frameMask();
     \\    if (any(notEqual(vRadii, vec4(0.0)))) {
     \\        float d = sdRoundedBox(vLocalPx - vBoxSize * 0.5, vBoxSize * 0.5, vRadii);
-    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\        float hw = 0.55 / (max(uPxScale, 1.0) * vFrame.y);
+    \\        mask *= 1.0 - smoothstep(-hw, hw, d);
     \\    }
     \\    fragColor = tex * vec4(vTint.rgb * vTint.a, vTint.a) * mask;
     \\}
@@ -780,12 +880,15 @@ test "adaptGlsl strips tab-separated precision qualifiers and preserves 1-based 
     }
 }
 
-test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache key is preserved" {
-    // Refactoring the shared `SD_ROUNDED_BOX_GLSL` helper must never change this source: its bytes
-    // feed `programCacheKey` and the on-disk `glProgramBinary` cache shipped with v0.3.1.
-    try std.testing.expectEqual(@as(usize, 3310), SDF_RECT_FRAG_SRC.len);
-    try std.testing.expectEqual(@as(u64, 0xded6e3a429a8e3e6), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
-    try std.testing.expect(std.mem.find(u8, SDF_RECT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.find(u8, VIEWPORT_BLIT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.find(u8, IMAGE_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+test "SDF_RECT_FRAG_SRC is pinned so only deliberate shader changes invalidate the program-binary cache" {
+    // These bytes feed `programCacheKey`: refactoring the shared `SD_ROUNDED_BOX_GLSL` helper must not
+    // silently discard every consumer's on-disk `glProgramBinary` cache. Update the pin with the shader.
+    try std.testing.expectEqual(@as(usize, 4434), SDF_RECT_FRAG_SRC.len);
+    try std.testing.expectEqual(@as(u64, 0xbca170a1110cf0c6), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
+    for ([_][]const u8{ SDF_RECT_FRAG_SRC, VIEWPORT_BLIT_FRAG_SRC, IMAGE_FRAG_SRC }) |src| {
+        try std.testing.expect(std.mem.find(u8, src, SD_ROUNDED_BOX_GLSL) != null);
+        // One edge convention everywhere; the instanced lanes also divide by their group's scale.
+        try std.testing.expect(std.mem.find(u8, src, "float hw = 0.55 / max(uPxScale, 1.0);") != null or
+            std.mem.find(u8, src, "float hw = 0.55 / (max(uPxScale, 1.0) * vFrame.y);") != null);
+    }
 }

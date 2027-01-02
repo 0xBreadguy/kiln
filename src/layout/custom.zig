@@ -61,11 +61,16 @@ pub const SdfRect = struct {
     glow_color: [3]f32 = .{ 0, 0, 0 },
     glow_strength: f32 = 0.0,
     glow_spread: f32 = 0.0,
+    /// Shifts the glow in logical px (+x right, +y down), turning it into a drop shadow. Like a CSS
+    /// `box-shadow`, it is only painted outside the box itself.
+    glow_offset: [2]f32 = .{ 0.0, 0.0 },
     corner_radii: [4]f32 = .{ 0, 0, 0, 0 }, // tl, tr, br, bl
     fill_fraction: f32 = 0.0,
     fill_accent: [4]f32 = .{ 0, 0, 0, 0 },
 };
 
+/// Smoothstep gradient over the whole box (hard edges, no corner radius). Scrims batch into the same
+/// instanced draw as SDF rects; colors are quantized to RGBA8 before interpolation.
 pub const ScrimGradient = struct {
     color_top: [4]f32,
     color_bottom: [4]f32,

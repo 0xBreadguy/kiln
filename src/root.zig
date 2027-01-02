@@ -16,6 +16,7 @@ pub const gfx = struct {
     pub const shaders = @import("gfx/shaders.zig");
     pub const textures = @import("gfx/textures.zig");
     pub const viewport = @import("gfx/viewport.zig");
+    pub const frame_tables = @import("gfx/frame_tables.zig");
     pub const renderer = @import("gfx/renderer.zig");
     pub const pass = @import("gfx/pass.zig");
 };
@@ -43,6 +44,8 @@ pub const headless = struct {
     pub const session = @import("headless/session.zig");
     pub const cpu_driver = @import("headless/cpu_driver.zig");
     pub const driver = @import("headless/driver.zig");
+    pub const paint_contract = @import("headless/paint_contract.zig");
+    pub const trace = @import("headless/trace.zig");
 };
 
 pub const motion = core.motion;
@@ -65,11 +68,14 @@ test {
     _ = gfx.shaders;
     _ = gfx.textures;
     _ = gfx.viewport;
+    _ = gfx.frame_tables;
     _ = headless.png;
     _ = headless.readback;
     _ = headless.session;
     _ = headless.cpu_driver;
     _ = headless.driver;
+    _ = headless.paint_contract;
+    _ = headless.trace;
     _ = host.types;
     _ = host.sdl3;
     _ = pool;

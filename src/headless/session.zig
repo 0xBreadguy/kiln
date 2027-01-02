@@ -1,7 +1,9 @@
-//! Renderer-agnostic agent protocol engine (`snapshot / act / seek / resize / export_frame`),
+//! Renderer-agnostic agent protocol engine (`snapshot / act / seek / resize / export_frame / query / wait / assert`),
 //! decoupled from EGL/GL so `HeadlessDriver`, pure-CPU `CpuDriver`, and live interactive hosts
 //! share one deterministic semantic actuation and privacy-masking contract.
 const std = @import("std");
+/// Wave 2 Track C trace engine. Coordinator re-exports this as `kiln.headless.trace` at merge.
+pub const interaction_trace = @import("trace.zig");
 const clock_mod = @import("kiln-core").headless.clock;
 const cursor_mod = @import("kiln-core").json.cursor;
 const loop_mod = @import("kiln-core").loop;
@@ -109,6 +111,9 @@ pub const AppCallbacks = struct {
     /// with `@max(elapsed_secs, session.timeSecs())` after `pollOnce()`. Leave `null` in headless
     /// mode for 100% deterministic `VirtualClock` timing.
     now_secs: ?*const fn (ctx: *anyopaque) f64 = null,
+    /// Optional app-owned quiescence hook. When set, `settle` / `wait` treat the session as
+    /// settled only when animations have stopped AND this returns true (async decode, network, etc.).
+    is_quiescent: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 pub const ViewportInfo = struct {
@@ -117,6 +122,18 @@ pub const ViewportInfo = struct {
     dpr: f32,
     draws: usize = 0,
     vram_bytes: usize = 0,
+};
+
+/// Distinguishes the four frame counters used by headless, live, and recorded pipelines.
+pub const FrameObservation = struct {
+    sim_index: u64,
+    session_cursor: u64,
+    present_ordinal: u64,
+    record_ordinal: ?u64,
+    time_secs: f64,
+    settled: bool,
+    draws: u32,
+    truncated: bool,
 };
 
 pub const BackendHooks = struct {
@@ -131,11 +148,24 @@ pub const BackendHooks = struct {
     resize: *const fn (ctx: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void,
     capture_png: ?*const fn (ctx: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void = null,
     probe_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 = null,
+    /// Optional combined PNG capture + probe sampling. When set, `snapshot` with both `png` and
+    /// `probe`/`probes` reads the masked framebuffer once. Default `null` keeps custom backends unchanged.
+    capture_png_and_probe: ?*const fn (ctx: *anyopaque, rel_path: []const u8, probes: []const [2]i32, out_pixels: [][4]u8, sem: *const semantics_mod.SemanticTree) anyerror!void = null,
     /// Optional hook invoked after each frame the session steps (`stepOne`, `seek`, `settle`, and every
     /// tick of agent `act` commands), never for `export_frame` renders, with the rendered frame's
     /// resolved semantics and `VirtualClock` index. Lets hosts record exactly the frames agents drive
     /// (see `driver.FrameRecorder`).
     frame_stepped: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, frame_index: u64) void = null,
+    /// Optional hook invoked after every presented frame (`renderCurrent` / `stepOne`), never for
+    /// `export_frame` renders. `observe_ctx` is used when set so a recorder can share driver hooks.
+    on_frame_observed: ?*const fn (ctx: *anyopaque, obs: FrameObservation, sem: *const semantics_mod.SemanticTree) void = null,
+    observe_ctx: ?*anyopaque = null,
+    /// Optional recording ordinal after `frame_stepped`. Null when not recording or the frame was skipped.
+    current_record_ordinal: ?*const fn (ctx: *anyopaque) ?u64 = null,
+    /// Optional pixel-explain hook. When omitted, NDJSON `explain` returns `explain_unsupported`.
+    explain_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
+    /// Optional paint-contract hook. When omitted, NDJSON `verify_paint` returns `verify_paint_unsupported`.
+    verify_paint: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
 };
 
 /// Route trusted host events against the session's current layout and semantics.
@@ -171,13 +201,20 @@ pub const StepSpec = struct {
 const NodeSnap = struct {
     id: []u8,
     value: []u8,
+    label: []u8,
+    role: semantics_mod.Role,
+    bounds: semantics_mod.Bounds,
     focused: bool,
     visible: bool,
+    occluded: bool,
+    disabled: bool,
 };
 
 const SemanticDiff = struct {
     allocator: std.mem.Allocator,
     before: std.ArrayList(NodeSnap) = .empty,
+    index: std.StringHashMapUnmanaged(usize) = .empty,
+    seen: []bool = &.{},
 
     fn capture(allocator: std.mem.Allocator, sem: *const semantics_mod.SemanticTree) !SemanticDiff {
         var diff = SemanticDiff{ .allocator = allocator };
@@ -188,34 +225,50 @@ const SemanticDiff = struct {
             errdefer allocator.free(id_copy);
             const val_copy = try allocator.dupe(u8, publicValue(n));
             errdefer allocator.free(val_copy);
-            try diff.before.append(allocator, .{ .id = id_copy, .value = val_copy, .focused = n.focused, .visible = n.visible });
+            const label_copy = try allocator.dupe(u8, n.label);
+            errdefer allocator.free(label_copy);
+            try diff.before.append(allocator, .{
+                .id = id_copy,
+                .value = val_copy,
+                .label = label_copy,
+                .role = n.role,
+                .bounds = n.bounds,
+                .focused = n.focused,
+                .visible = n.visible,
+                .occluded = n.occluded,
+                .disabled = n.disabled,
+            });
         }
+        try diff.index.ensureTotalCapacity(allocator, @intCast(diff.before.items.len));
+        for (diff.before.items, 0..) |item, i| {
+            const gop = diff.index.getOrPutAssumeCapacity(item.id);
+            if (!gop.found_existing) gop.value_ptr.* = i;
+        }
+        diff.seen = try allocator.alloc(bool, diff.before.items.len);
         return diff;
     }
 
     fn deinit(self: *SemanticDiff) void {
+        if (self.seen.len > 0) self.allocator.free(self.seen);
+        self.index.deinit(self.allocator);
         for (self.before.items) |item| {
             self.allocator.free(item.id);
             self.allocator.free(item.value);
+            self.allocator.free(item.label);
         }
         self.before.deinit(self.allocator);
     }
 
-    fn findBefore(self: *const SemanticDiff, id: []const u8) ?NodeSnap {
-        for (self.before.items) |item| {
-            if (std.mem.eql(u8, item.id, id)) return item;
-        }
-        return null;
-    }
-
     fn writeChangesJson(self: *const SemanticDiff, after: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) !void {
+        @memset(self.seen, false);
         try writer.writeByte('[');
         var first = true;
         for (after.nodes.items) |n| {
             if (n.privacy == .hidden) continue;
             const cur_val = publicValue(n);
-            if (self.findBefore(n.id)) |prev| {
-                try writeModifiedChange(writer, &first, n, prev, cur_val);
+            if (self.index.get(n.id)) |idx| {
+                self.seen[idx] = true;
+                try writeModifiedChange(writer, &first, n, self.before.items[idx], cur_val);
             } else {
                 try writeChangePrefix(writer, &first, n.id);
                 try writer.writeAll(",\"added\":true,\"value\":");
@@ -223,8 +276,8 @@ const SemanticDiff = struct {
                 try writer.print(",\"focused\":{},\"visible\":{}}}", .{ n.focused, n.visible });
             }
         }
-        for (self.before.items) |prev| {
-            if (hasPublicNode(after, prev.id)) continue;
+        for (self.before.items, 0..) |prev, i| {
+            if (self.index.get(prev.id) != i or self.seen[i]) continue;
             try writeChangePrefix(writer, &first, prev.id);
             try writer.writeAll(",\"removed\":true}");
         }
@@ -236,18 +289,21 @@ fn publicValue(n: semantics_mod.ResolvedNode) []const u8 {
     return if (n.privacy == .secret) semantics_mod.REDACTED_VALUE else n.value;
 }
 
-fn hasPublicNode(sem: *const semantics_mod.SemanticTree, id: []const u8) bool {
-    for (sem.nodes.items) |n| {
-        if (n.privacy != .hidden and std.mem.eql(u8, n.id, id)) return true;
-    }
-    return false;
-}
-
 fn writeChangePrefix(writer: *std.Io.Writer, first: *bool, id: []const u8) !void {
     if (!first.*) try writer.writeByte(',');
     first.* = false;
     try writer.writeAll("{\"id\":");
     try std.json.Stringify.encodeJsonString(id, .{}, writer);
+}
+
+fn boundsDiffer(a: semantics_mod.Bounds, b: semantics_mod.Bounds) bool {
+    return a.x != b.x or a.y != b.y or a.w != b.w or a.h != b.h;
+}
+
+fn nodeSnapChanged(n: semantics_mod.ResolvedNode, prev: NodeSnap, cur_val: []const u8) bool {
+    return !std.mem.eql(u8, prev.value, cur_val) or prev.focused != n.focused or prev.visible != n.visible or
+        prev.occluded != n.occluded or prev.disabled != n.disabled or prev.role != n.role or
+        !std.mem.eql(u8, prev.label, n.label) or boundsDiffer(prev.bounds, n.bounds);
 }
 
 fn writeModifiedChange(
@@ -257,17 +313,24 @@ fn writeModifiedChange(
     prev: NodeSnap,
     cur_val: []const u8,
 ) !void {
-    const val_changed = !std.mem.eql(u8, prev.value, cur_val);
-    const foc_changed = prev.focused != n.focused;
-    const vis_changed = prev.visible != n.visible;
-    if (!val_changed and !foc_changed and !vis_changed) return;
+    if (!nodeSnapChanged(n, prev, cur_val)) return;
     try writeChangePrefix(writer, first, n.id);
-    if (val_changed) {
+    if (!std.mem.eql(u8, prev.value, cur_val)) {
         try writer.writeAll(",\"value\":");
         try std.json.Stringify.encodeJsonString(cur_val, .{}, writer);
     }
-    if (foc_changed) try writer.print(",\"focused\":{}", .{n.focused});
-    if (vis_changed) try writer.print(",\"visible\":{}", .{n.visible});
+    if (prev.focused != n.focused) try writer.print(",\"focused\":{}", .{n.focused});
+    if (prev.visible != n.visible) try writer.print(",\"visible\":{}", .{n.visible});
+    if (boundsDiffer(prev.bounds, n.bounds)) {
+        try writer.print(",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}]", .{ n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h });
+    }
+    if (prev.occluded != n.occluded) try writer.print(",\"occluded\":{}", .{n.occluded});
+    if (prev.disabled != n.disabled) try writer.print(",\"disabled\":{}", .{n.disabled});
+    if (!std.mem.eql(u8, prev.label, n.label)) {
+        try writer.writeAll(",\"label\":");
+        try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
+    }
+    if (prev.role != n.role) try writer.print(",\"role\":\"{s}\"", .{n.role.name()});
     try writer.writeByte('}');
 }
 
@@ -348,6 +411,84 @@ pub fn maskPrivatePixels(
         const rect = nodePhysicalRect(n, width, height, dpr) orelse continue;
         fillMaskRect(rgba_top_down, dims[0], rect, if (n.privacy == .hidden) bg else null);
     }
+}
+
+pub fn boundsPhysicalRectXY(bounds: semantics_mod.Bounds, width: i32, height: i32, scale_x: f32, scale_y: f32) ?[4]usize {
+    if (width <= 0 or height <= 0 or bounds.w <= 0 or bounds.h <= 0) return null;
+    const sx = if (std.math.isFinite(scale_x) and scale_x > 0.0) scale_x else 1.0;
+    const sy = if (std.math.isFinite(scale_y) and scale_y > 0.0) scale_y else 1.0;
+    const fw: f32 = @floatFromInt(width);
+    const fh: f32 = @floatFromInt(height);
+    const x0: usize = @intFromFloat(std.math.clamp(@floor(bounds.x * sx), 0.0, fw));
+    const y0: usize = @intFromFloat(std.math.clamp(@floor(bounds.y * sy), 0.0, fh));
+    const x1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.x + bounds.w) * sx), 0.0, fw));
+    const y1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.y + bounds.h) * sy), 0.0, fh));
+    return if (x1 > x0 and y1 > y0) .{ x0, y0, x1, y1 } else null;
+}
+
+pub fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
+    return boundsPhysicalRectXY(bounds, width, height, dpr, dpr);
+}
+
+pub fn maskBoundsPixelsXY(
+    rgba_top_down: []u8,
+    width: i32,
+    height: i32,
+    scale_x: f32,
+    scale_y: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) void {
+    const dims = rgbaBufferDims(rgba_top_down, width, height) orelse return;
+    const rect = boundsPhysicalRectXY(bounds, width, height, scale_x, scale_y) orelse return;
+    fillMaskRect(rgba_top_down, dims[0], rect, if (privacy == .hidden) colorToRgba8(clear_color) else null);
+}
+
+pub fn maskBoundsPixels(
+    rgba_top_down: []u8,
+    width: i32,
+    height: i32,
+    dpr: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) void {
+    maskBoundsPixelsXY(rgba_top_down, width, height, dpr, dpr, bounds, privacy, clear_color);
+}
+
+pub fn maskedBoundsPixelAtXY(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    scale_x: f32,
+    scale_y: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) ?[4]u8 {
+    if (x < 0 or y < 0 or x >= width or y >= height) return null;
+    const ux: usize = @intCast(x);
+    const uy: usize = @intCast(y);
+    const rect = boundsPhysicalRectXY(bounds, width, height, scale_x, scale_y) orelse return null;
+    if (ux >= rect[0] and ux < rect[2] and uy >= rect[1] and uy < rect[3]) {
+        return if (privacy == .hidden) colorToRgba8(clear_color) else secretHatchPixel(ux, uy);
+    }
+    return null;
+}
+
+pub fn maskedBoundsPixelAt(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    dpr: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) ?[4]u8 {
+    return maskedBoundsPixelAtXY(x, y, width, height, dpr, dpr, bounds, privacy, clear_color);
 }
 
 /// If physical top-left pixel `(x, y)` lies inside a visible `.secret` or `.hidden` node,
@@ -431,7 +572,8 @@ const TargetCheck = union(enum) {
 const BuiltinAction = enum { click, drag, wheel, key, text, focus, adjust };
 /// Pointer steps; `hover` is the action-less `move_to` form, so every custom action name stays app-owned.
 const PointerAction = enum { click, drag, wheel, hover };
-const Op = enum { snapshot, seek, resize, export_frame, act };
+const Op = enum { snapshot, seek, resize, export_frame, act, query, wait, assert, explain, verify_paint };
+const WaitUntil = enum { settled, exists, gone, value, visible };
 
 const CommandReq = struct {
     op: ?Op = null,
@@ -439,6 +581,7 @@ const CommandReq = struct {
     include_hidden: bool = false,
     include_snapshot: bool = false,
     probes: std.ArrayList([2]i32) = .empty,
+    seen: u64 = 0,
     single: StepSpec = .{},
     batch: std.ArrayList(StepSpec) = .empty,
     has_batch: bool = false,
@@ -446,12 +589,28 @@ const CommandReq = struct {
     time_ms: ?f64 = null,
     do_settle: bool = false,
     max_frames: u64 = 180,
+    has_max_frames: bool = false,
     width: ?i32 = null,
     height: ?i32 = null,
     dpr: f32,
+    role: ?[]u8 = null,
+    id_prefix: ?[]u8 = null,
+    visible: ?bool = null,
+    occluded: ?bool = null,
+    disabled: ?bool = null,
+    focused: ?bool = null,
+    limit: u32 = 20,
+    until: ?WaitUntil = null,
+    exists: ?bool = null,
+    label: ?[]u8 = null,
+    x: ?i32 = null,
+    y: ?i32 = null,
 
     fn deinit(r: *CommandReq, a: std.mem.Allocator) void {
         if (r.png_path) |p| a.free(p);
+        if (r.role) |p| a.free(p);
+        if (r.id_prefix) |p| a.free(p);
+        if (r.label) |p| a.free(p);
         r.probes.deinit(a);
         r.single.deinit(a);
         for (r.batch.items) |*s| s.deinit(a);
@@ -471,6 +630,7 @@ pub const AgentSession = struct {
     exporting: bool = false,
     pacer: loop_mod.FramePacer = .{},
     app: AppCallbacks,
+    observed: bool = false,
     settled: bool = false,
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
@@ -478,6 +638,16 @@ pub const AgentSession = struct {
     /// Source of the press that owns `pointer_capture`; other sources wait until every button is up.
     press_source: host_mod.InputSource = .agent,
     last_pointer_pos: [2]f32 = .{ 0, 0 },
+    /// Aggregate `stepOne` budget for one `act`/`seek` command (`0` = unlimited).
+    max_ticks_per_command: u32 = 0,
+    ticks_this_command: u32 = 0,
+    tick_budget_active: bool = false,
+    tick_budget_hit: bool = false,
+    /// When true, `key` / untargeted `text` fail closed without `on_event`, and unknown keys error.
+    strict_delivery: bool = false,
+    /// Count of frames presented through `renderCurrent` / `stepOne`, including export renders.
+    present_ordinal: u64 = 0,
+    in_step: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -501,6 +671,14 @@ pub const AgentSession = struct {
     pub fn setPolicyGate(self: *AgentSession, allow_fn: ?AllowFn, ctx: ?*anyopaque) void {
         self.allow = allow_fn;
         self.allow_ctx = ctx;
+    }
+
+    pub fn setMaxTicksPerCommand(self: *AgentSession, max_ticks: u32) void {
+        self.max_ticks_per_command = max_ticks;
+    }
+
+    pub fn setStrictDelivery(self: *AgentSession, strict: bool) void {
+        self.strict_delivery = strict;
     }
 
     /// Effective session timestamp in seconds (`clock.timeSecs()` bit-identically when unsynced).
@@ -533,12 +711,51 @@ pub const AgentSession = struct {
         self.stepOneUnsynced(backend);
     }
 
+    fn beginTickBudget(self: *AgentSession) void {
+        self.ticks_this_command = 0;
+        self.tick_budget_hit = false;
+        self.tick_budget_active = self.max_ticks_per_command != 0;
+    }
+
+    fn endTickBudget(self: *AgentSession) void {
+        self.tick_budget_active = false;
+    }
+
+    fn hasTickBudget(self: *AgentSession, need: u64) bool {
+        if (!self.tick_budget_active) return true;
+        const rem: u64 = self.max_ticks_per_command -| self.ticks_this_command;
+        if (need <= rem) return true;
+        self.tick_budget_hit = true;
+        return false;
+    }
+
+    fn consumeTick(self: *AgentSession) bool {
+        if (!self.tick_budget_active) return true;
+        if (self.ticks_this_command >= self.max_ticks_per_command) {
+            self.tick_budget_hit = true;
+            return false;
+        }
+        self.ticks_this_command += 1;
+        return true;
+    }
+
+    fn stepTick(self: *AgentSession, backend: BackendHooks) bool {
+        if (!self.consumeTick()) return false;
+        self.stepOne(backend);
+        return true;
+    }
+
     fn stepOneUnsynced(self: *AgentSession, backend: BackendHooks) void {
-        const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), self.clock.frame_index);
-        self.settled = !moving;
+        const sim_index = self.clock.frame_index;
+        const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), sim_index);
+        const quiescent = self.app.is_quiescent == null or self.app.is_quiescent.?(self.app.ctx);
+        self.settled = !moving and quiescent;
+        self.in_step = true;
         self.renderCurrent(backend);
-        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
+        self.in_step = false;
+        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, sim_index);
         self.clock.step(1);
+        if (!self.exporting) self.notifyFrameObserved(backend, sim_index);
     }
 
     /// Re-layouts and renders the current frame without advancing simulation or virtual clock.
@@ -549,6 +766,26 @@ pub const AgentSession = struct {
         const cmds = self.layout_ctx.endLayout();
         self.semantics.resolve(self.layout_ctx);
         backend.render_frame(backend.ctx, cmds, &self.semantics);
+        self.observed = true;
+        self.present_ordinal += 1;
+        if (!self.in_step and !self.exporting) self.notifyFrameObserved(backend, self.clock.frame_index);
+    }
+
+    fn notifyFrameObserved(self: *AgentSession, backend: BackendHooks, sim_index: u64) void {
+        const cb = backend.on_frame_observed orelse return;
+        const vp = backend.viewport_info(backend.ctx);
+        const rec = if (backend.current_record_ordinal) |f| f(backend.ctx) else null;
+        const obs = FrameObservation{
+            .sim_index = sim_index,
+            .session_cursor = self.clock.frame_index,
+            .present_ordinal = self.present_ordinal,
+            .record_ordinal = rec,
+            .time_secs = self.timeSecs(),
+            .settled = self.settled,
+            .draws = @intCast(@min(vp.draws, std.math.maxInt(u32))),
+            .truncated = self.semantics.truncated,
+        };
+        cb(backend.observe_ctx orelse backend.ctx, obs, &self.semantics);
     }
 
     pub fn seekFrames(self: *AgentSession, backend: BackendHooks, frames: u64) void {
@@ -675,7 +912,47 @@ pub const AgentSession = struct {
         var obj = cursor_mod.Object{};
         defer obj.deinit(allocator);
         while (try cur.field(StepField, &obj)) |f| try parseStepField(allocator, cur, &spec, f);
+        if (hasUnknownFields(&obj)) return error.UnknownField;
         return spec;
+    }
+
+    fn hasUnknownFields(obj: *const cursor_mod.Object) bool {
+        return obj.extra.len != 0 or obj.extra.map.count() != 0;
+    }
+
+    fn markSeen(req: *CommandReq, field: anytype) void {
+        req.seen |= @as(u64, 1) << @as(u6, @intCast(@backingInt(field)));
+    }
+
+    fn fieldAllowed(op: Op, field: anytype) bool {
+        return switch (field) {
+            .op => true,
+            .png => op == .snapshot or op == .export_frame,
+            .include_hidden => op == .snapshot or op == .act or op == .query,
+            .probe, .probes => op == .snapshot,
+            .include_snapshot => op == .act,
+            .frames, .settle => op == .seek,
+            .max_frames => op == .seek or op == .wait,
+            .time_ms => op == .seek or op == .export_frame,
+            .width, .height, .dpr => op == .resize or op == .export_frame,
+            .role => op == .query or op == .assert,
+            .id_prefix, .limit => op == .query,
+            .visible, .occluded, .disabled, .focused => op == .query or op == .assert,
+            .until => op == .wait,
+            .exists, .label => op == .assert,
+            .target, .ref => op == .act or op == .wait or op == .assert,
+            .value => op == .act or op == .wait or op == .assert,
+            .text => op == .act or op == .query,
+            .x, .y => op == .explain,
+            else => op == .act,
+        };
+    }
+
+    fn rejectDisallowedFields(comptime ReqField: type, req: *const CommandReq, op: Op) error{UnknownField}!void {
+        inline for (@typeInfo(ReqField).@"enum".field_names, @typeInfo(ReqField).@"enum".field_values) |name, value| {
+            const bit = @as(u64, 1) << @as(u6, @intCast(value));
+            if ((req.seen & bit) != 0 and !fieldAllowed(op, @field(ReqField, name))) return error.UnknownField;
+        }
     }
 
     fn writeSnapshotObject(
@@ -684,6 +961,7 @@ pub const AgentSession = struct {
         png_path: ?[]const u8,
         include_hidden: bool,
         probes: []const [2]i32,
+        sampled: ?[]const [4]u8,
         writer: *std.Io.Writer,
     ) !void {
         const vp = backend.viewport_info(backend.ctx);
@@ -693,22 +971,36 @@ pub const AgentSession = struct {
         );
         if (self.semantics.publicFocusId()) |fid| try std.json.Stringify.encodeJsonString(fid, .{}, writer) else try writer.writeAll("null");
         if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try self.writeCapabilitiesJson(backend, writer);
         if (png_path) |p| {
             try writer.writeAll(",\"png\":");
             try std.json.Stringify.encodeJsonString(p, .{}, writer);
         }
-        if (probes.len > 0) try self.writeProbesJson(backend, probes, writer);
+        if (probes.len > 0) try self.writeProbesJson(backend, probes, sampled, writer);
         try writer.writeAll(",\"nodes\":");
         try self.semantics.writeNodesJson(writer, include_hidden);
         try writer.writeByte('}');
     }
 
-    fn writeProbesJson(self: *AgentSession, backend: BackendHooks, probes: []const [2]i32, writer: *std.Io.Writer) !void {
-        const probe_fn = backend.probe_pixel orelse return;
+    fn writeCapabilitiesJson(self: *const AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
+        try writer.print(
+            ",\"capabilities\":{{\"events\":{},\"actions\":{},\"capture\":{},\"probe\":{},\"scroll_into_view\":{}}}",
+            .{
+                self.app.on_event != null,
+                self.app.on_action != null,
+                backend.capture_png != null,
+                backend.probe_pixel != null,
+                self.app.scroll_into_view != null,
+            },
+        );
+    }
+
+    fn writeProbesJson(self: *AgentSession, backend: BackendHooks, probes: []const [2]i32, sampled: ?[]const [4]u8, writer: *std.Io.Writer) !void {
+        if (sampled == null and backend.probe_pixel == null) return;
         try writer.writeAll(",\"probes\":[");
         for (probes, 0..) |pt, pi| {
             if (pi > 0) try writer.writeByte(',');
-            const px = probe_fn(backend.ctx, pt[0], pt[1], &self.semantics);
+            const px = if (sampled) |pix| pix[pi] else backend.probe_pixel.?(backend.ctx, pt[0], pt[1], &self.semantics);
             try writer.print("[{d},{d},{d},{d}]", .{ px[0], px[1], px[2], px[3] });
         }
         try writer.writeByte(']');
@@ -771,9 +1063,10 @@ pub const AgentSession = struct {
     }
 
     fn invokeSemanticAction(self: *AgentSession, backend: BackendHooks, cb: @typeInfo(@FieldType(AppCallbacks, "on_action")).optional.child, act: SemanticAction) StepOutcome {
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         return switch (cb(self.app.ctx, act)) {
             .ok => {
-                self.stepOne(backend);
+                if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
                 return .{ .ok = null };
             },
             .err => |msg| .{ .err = msg },
@@ -806,6 +1099,14 @@ pub const AgentSession = struct {
         };
     }
 
+    fn pointerTicksNeeded(kind: PointerAction, drag_steps: u32) u64 {
+        return switch (kind) {
+            .wheel, .hover => 1,
+            .click => 2,
+            .drag => @as(u64, drag_steps) + 1,
+        };
+    }
+
     fn execPointerAction(self: *AgentSession, backend: BackendHooks, kind: PointerAction, step: *const StepSpec) StepOutcome {
         // Hover never interrupts a press; clicks and drags only replace an earlier agent press.
         if (kind != .wheel and self.pointer_capture != .none and (kind == .hover or self.press_source != .agent)) return .{ .err = "pointer_busy" };
@@ -816,6 +1117,7 @@ pub const AgentSession = struct {
             else => .none,
         };
         var act = pointerAction(kind, step);
+        if (!self.hasTickBudget(pointerTicksNeeded(kind, act.drag_steps))) return .{ .err = "tick_budget_exceeded" };
         const node = switch (self.stepTarget(backend, &act, tid, req)) {
             .node => |n| n,
             .err => |e| return .{ .err = e },
@@ -836,10 +1138,10 @@ pub const AgentSession = struct {
         if (kind == .wheel or kind == .hover) {
             const delta = if (kind == .wheel) [2]f32{ act.dx, act.dy } else [2]f32{ start_x - self.last_pointer_pos[0], start_y - self.last_pointer_pos[1] };
             self.dispatchPointerWithPolicy(.{ .backend = backend }, .agent, if (kind == .wheel) .wheel else .pointer_move, start_x, start_y, delta, 0, act.mods, allow_viewport);
-            self.stepOne(backend);
+            if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
             return .{ .ok = .{ start_x, start_y } };
         }
-        self.runClickOrDrag(backend, start_x, start_y, act, allow_viewport);
+        if (!self.runClickOrDrag(backend, start_x, start_y, act, allow_viewport)) return .{ .err = "tick_budget_exceeded" };
         return .{ .ok = .{ start_x, start_y } };
     }
 
@@ -861,7 +1163,7 @@ pub const AgentSession = struct {
         return true;
     }
 
-    fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, x: f32, y: f32, act: PolicyAction, allow_vp: bool) void {
+    fn runClickOrDrag(self: *AgentSession, backend: BackendHooks, x: f32, y: f32, act: PolicyAction, allow_vp: bool) bool {
         const route: InputRoute = .{ .backend = backend };
         self.releaseActivePointer(route);
         self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x, y, .{ 0, 0 }, 0, act.mods, allow_vp);
@@ -871,52 +1173,67 @@ pub const AgentSession = struct {
             for (1..act.drag_steps + 1) |si| {
                 const frac = @as(f32, @floatFromInt(si)) / fsteps;
                 self.dispatchPointerWithPolicy(route, .agent, .pointer_move, x + act.dx * frac, y + act.dy * frac, .{ act.dx / fsteps, act.dy / fsteps }, 0, act.mods, allow_vp);
-                self.stepOne(backend);
+                if (!self.stepTick(backend)) {
+                    self.releaseActivePointer(route);
+                    return false;
+                }
             }
-        } else {
-            self.stepOne(backend);
+        } else if (!self.stepTick(backend)) {
+            self.releaseActivePointer(route);
+            return false;
         }
         const ex = x + act.dx;
         const ey = y + act.dy;
         self.dispatchPointerWithPolicy(route, .agent, .pointer_up, ex, ey, .{ 0, 0 }, 0, act.mods, allow_vp);
-        self.stepOne(backend);
+        return self.stepTick(backend);
     }
 
     fn execKeyAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         const kname = step.key_name orelse return .{ .err = "missing_key" };
         if (step.target != null) return .{ .err = "targeted_key_unsupported" };
         const chord = host_mod.KeyShortcut.parse(kname);
+        if (self.strict_delivery and chord.key == .unknown) return .{ .err = "unknown_key" };
+        if (self.strict_delivery and self.app.on_event == null) return .{ .err = "events_unsupported" };
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = kname, .key = chord.key, .mods = host_mod.Modifiers.merge(chord.mods, step.mods) };
         if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         if (self.app.on_event) |cb| {
             cb(self.app.ctx, .{ .key_down = .{ .key = act.key.?, .repeat = false, .mods = act.mods, .source = .agent } });
             cb(self.app.ctx, .{ .key_up = .{ .key = act.key.?, .mods = act.mods, .source = .agent } });
         }
-        self.stepOne(backend);
+        if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
         return .{ .ok = null };
     }
 
     fn execTextAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec) StepOutcome {
         if (step.target != null) return self.execSemanticAction(backend, step, .text);
+        if (self.strict_delivery and self.app.on_event == null) return .{ .err = "events_unsupported" };
         var act: PolicyAction = .{ .delivery = .focused_event, .action = step.action, .value = step.text orelse step.value orelse return .{ .err = "missing_text" } };
         if (!self.checkPolicy(self.policyFocus(), &act)) return .{ .err = "action_refused" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
         if (self.app.on_event) |cb| cb(self.app.ctx, .{ .text_input = .{ .text = act.value.?, .source = .agent } });
-        self.stepOne(backend);
+        if (!self.stepTick(backend)) return .{ .err = "tick_budget_exceeded" };
         return .{ .ok = null };
+    }
+
+    fn semanticActionValue(step: *const StepSpec, req: RequiredAction) ?[]const u8 {
+        return switch (req) {
+            .text, .none => step.text orelse step.value,
+            else => step.value,
+        };
     }
 
     fn execSemanticAction(self: *AgentSession, backend: BackendHooks, step: *const StepSpec, req: RequiredAction) StepOutcome {
         if (step.action.len == 0) return .{ .err = "unknown_action" };
         if (req != .none and step.target == null) return .{ .err = "missing_target" };
         const cb = self.app.on_action orelse return .{ .err = if (req == .none) "unknown_action" else "action_not_handled" };
+        if (!self.hasTickBudget(1)) return .{ .err = "tick_budget_exceeded" };
+        const val = if (req == .none) (step.value orelse step.text) else semanticActionValue(step, req);
+        if (req == .text and val == null) return .{ .err = "missing_text" };
         var act: PolicyAction = .{
             .delivery = .semantic,
             .action = step.action,
-            .value = switch (req) {
-                .text => step.text orelse step.value orelse return .{ .err = "missing_text" },
-                .none => step.value orelse step.text,
-                else => step.value,
-            },
+            .value = val,
             .delta = if (req == .text) null else step.delta,
             .args = step.args.items,
         };
@@ -1058,7 +1375,7 @@ pub const AgentSession = struct {
             };
         }
         const cb = self.app.on_event orelse return;
-        const btn: host_mod.MouseButton = @fromBackingInt(@min(button, 2));
+        const btn: host_mod.MouseButton = @fromBackingInt(@min(button, @backingInt(host_mod.MouseButton.x2)));
         cb(self.app.ctx, switch (kind) {
             .pointer_move => .{ .pointer_move = .{ .x = x, .y = y, .dx = delta[0], .dy = delta[1], .source = source } },
             .pointer_down => .{ .pointer_down = .{ .x = x, .y = y, .button = btn, .mods = mods, .source = source } },
@@ -1083,6 +1400,7 @@ pub const AgentSession = struct {
             include_hidden,
             include_snapshot,
             probe,
+            probes,
             action,
             target,
             ref,
@@ -1104,13 +1422,38 @@ pub const AgentSession = struct {
             steps,
             from,
             move_to,
+            role,
+            id_prefix,
+            visible,
+            occluded,
+            disabled,
+            focused,
+            limit,
+            until,
+            exists,
+            label,
+            x,
+            y,
         };
         var req = CommandReq{ .dpr = default_dpr };
         errdefer req.deinit(self.allocator);
         var obj = cursor_mod.Object{};
         defer obj.deinit(self.allocator);
 
-        while (try cur.field(ReqField, &obj)) |f| switch (f) {
+        while (try cur.field(ReqField, &obj)) |f| {
+            markSeen(&req, f);
+            try self.parseReqField(cur, &req, f);
+        }
+        if (hasUnknownFields(&obj)) return error.UnknownField;
+        const probe_bit = @as(u64, 1) << @backingInt(ReqField.probe);
+        const probes_bit = @as(u64, 1) << @backingInt(ReqField.probes);
+        if ((req.seen & probe_bit) != 0 and (req.seen & probes_bit) != 0) return error.DuplicateField;
+        if (req.op) |op| try rejectDisallowedFields(ReqField, &req, op);
+        return req;
+    }
+
+    fn parseReqField(self: *AgentSession, cur: *cursor_mod.Cursor, req: *CommandReq, f: anytype) !void {
+        switch (f) {
             .op => {
                 var buf: [32]u8 = undefined;
                 const name = try cur.text();
@@ -1119,20 +1462,38 @@ pub const AgentSession = struct {
             .png => req.png_path = try cur.optString(),
             .include_hidden => req.include_hidden = (try cur.boolean()) orelse false,
             .include_snapshot => req.include_snapshot = (try cur.boolean()) orelse false,
-            .probe => try self.parseProbesArray(cur, &req.probes),
+            .probe, .probes => try self.parseProbesArray(cur, &req.probes),
             .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
             .time_ms => req.time_ms = try cur.real(),
             .settle => req.do_settle = (try cur.boolean()) orelse false,
-            .max_frames => req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
+            .max_frames => {
+                req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180;
+                req.has_max_frames = true;
+            },
             .width => req.width = try cur.signed(i32),
             .height => req.height = try cur.signed(i32),
             .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
-            .steps => try self.parseStepsField(cur, &req),
+            .steps => try self.parseStepsField(cur, req),
+            .role => req.role = try cur.optString(),
+            .id_prefix => req.id_prefix = try cur.optString(),
+            .visible => req.visible = try cur.boolean(),
+            .occluded => req.occluded = try cur.boolean(),
+            .disabled => req.disabled = try cur.boolean(),
+            .focused => req.focused = try cur.boolean(),
+            .limit => req.limit = (try cur.uint(u32, 256)) orelse 20,
+            .until => {
+                var buf: [16]u8 = undefined;
+                const name = try cur.text();
+                req.until = std.meta.stringToEnum(WaitUntil, name.view(&buf) catch "");
+            },
+            .exists => req.exists = try cur.boolean(),
+            .label => req.label = try cur.optString(),
+            .x => req.x = try cur.signed(i32),
+            .y => req.y = try cur.signed(i32),
             inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
                 try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
             },
-        };
-        return req;
+        }
     }
 
     fn parseProbesArray(self: *AgentSession, cur: *cursor_mod.Cursor, out: *std.ArrayList([2]i32)) !void {
@@ -1163,13 +1524,17 @@ pub const AgentSession = struct {
         }
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`, `explain`, `verify_paint`)
     /// and writes the single-line JSON response to `writer`.
     pub fn handleCommandJson(self: *AgentSession, backend: BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
         cur.space();
         if (!try cur.begin('{')) return writeErr(writer, "invalid_json");
-        var req = try self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr);
+        var req = self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr) catch |err| switch (err) {
+            error.UnknownField => return writeErr(writer, "unknown_field"),
+            error.DuplicateField => return writeErr(writer, "duplicate_field"),
+            else => return err,
+        };
         defer req.deinit(self.allocator);
 
         cur.finish() catch return writeErr(writer, "invalid_json");
@@ -1180,7 +1545,34 @@ pub const AgentSession = struct {
             .resize => try self.execResize(backend, &req, writer),
             .export_frame => try self.execExportFrame(backend, &req, writer),
             .act => try self.execAct(backend, &req, writer),
+            .query => try self.execQuery(backend, &req, writer),
+            .wait => try self.execWait(backend, &req, writer),
+            .assert => try self.execAssert(backend, &req, writer),
+            .explain => try self.execExplain(backend, &req, writer),
+            .verify_paint => try self.execVerifyPaint(backend, writer),
         }
+    }
+
+    fn execExplain(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const x = req.x orelse return writeErr(writer, "missing_pixel");
+        const y = req.y orelse return writeErr(writer, "missing_pixel");
+        const hook = backend.explain_pixel orelse return writeErr(writer, "explain_unsupported");
+        self.ensureObserved(backend);
+        if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        hook(backend.ctx, x, y, &self.semantics, &payload.writer) catch |err| return writeErr(writer, @errorName(err));
+        try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":{s}}}\n", .{ x, y, payload.written() });
+    }
+
+    fn execVerifyPaint(self: *AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
+        const hook = backend.verify_paint orelse return writeErr(writer, "verify_paint_unsupported");
+        self.ensureObserved(backend);
+        if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        hook(backend.ctx, &self.semantics, &payload.writer) catch |err| return writeErr(writer, @errorName(err));
+        try writer.print("{{\"ok\":true,\"paint\":{s}}}\n", .{payload.written()});
     }
 
     fn execSnapshot(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
@@ -1188,30 +1580,76 @@ pub const AgentSession = struct {
         if (self.semantics.truncated and (req.png_path != null or req.probes.items.len > 0)) {
             return writeErr(writer, "semantic_tree_truncated");
         }
+        var sampled_buf: [MAX_PROBES_PER_SNAPSHOT][4]u8 = undefined;
+        var sampled: ?[]const [4]u8 = null;
         if (req.png_path) |p| {
-            const cap = backend.capture_png orelse return writeErr(writer, "capture_unsupported");
-            try cap(backend.ctx, p, &self.semantics);
+            if (!try self.captureSnapshotPng(backend, p, req.probes.items, &sampled_buf, &sampled, writer)) return;
         }
-        try self.writeSnapshotObject(backend, req.png_path, req.include_hidden, req.probes.items, writer);
+        try self.writeSnapshotObject(backend, req.png_path, req.include_hidden, req.probes.items, sampled, writer);
         try writer.writeByte('\n');
     }
 
+    fn captureSnapshotPng(
+        self: *AgentSession,
+        backend: BackendHooks,
+        path: []const u8,
+        probes: []const [2]i32,
+        sampled_buf: *[MAX_PROBES_PER_SNAPSHOT][4]u8,
+        sampled: *?[]const [4]u8,
+        writer: *std.Io.Writer,
+    ) !bool {
+        if (probes.len > 0) {
+            if (backend.capture_png_and_probe) |both| {
+                try both(backend.ctx, path, probes, sampled_buf[0..probes.len], &self.semantics);
+                sampled.* = sampled_buf[0..probes.len];
+                return true;
+            }
+        }
+        const cap = backend.capture_png orelse {
+            try writeErr(writer, "capture_unsupported");
+            return false;
+        };
+        try cap(backend.ctx, path, &self.semantics);
+        return true;
+    }
+
     fn execSeek(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        self.beginTickBudget();
+        defer self.endTickBudget();
         var steps_taken: u64 = 0;
         if (req.time_ms) |ms| {
+            if (!self.consumeTick()) return writeErr(writer, "tick_budget_exceeded");
             self.seekTimeMs(backend, ms);
             steps_taken = 1;
-            if (req.do_settle) steps_taken += self.settleInternal(backend, req.max_frames, false);
+            if (req.do_settle) steps_taken += try self.settleBudgeted(backend, req.max_frames, false, writer) orelse return;
         } else {
             if (req.frames) |n| {
-                self.seekFrames(backend, n);
+                if (!self.hasTickBudget(n)) return writeErr(writer, "tick_budget_exceeded");
+                var i: u64 = 0;
+                while (i < n) : (i += 1) {
+                    if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
+                }
                 steps_taken = n;
             }
-            if (req.do_settle) steps_taken += self.settle(backend, req.max_frames);
+            if (req.do_settle) steps_taken += try self.settleBudgeted(backend, req.max_frames, true, writer) orelse return;
         }
         try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
         if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
         try writer.writeAll("}\n");
+    }
+
+    fn settleBudgeted(self: *AgentSession, backend: BackendHooks, max_frames: u64, comptime sync_live: bool, writer: *std.Io.Writer) !?u64 {
+        var steps: u64 = 0;
+        while (steps < max_frames) {
+            if (!self.consumeTick()) {
+                try writeErr(writer, "tick_budget_exceeded");
+                return null;
+            }
+            if (sync_live) self.stepOne(backend) else self.stepOneUnsynced(backend);
+            steps += 1;
+            if (self.settled) break;
+        }
+        return steps;
     }
 
     fn execResize(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
@@ -1269,7 +1707,9 @@ pub const AgentSession = struct {
     };
 
     fn execAct(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
-        if (self.clock.frame_index == 0) self.stepOne(backend);
+        self.beginTickBudget();
+        defer self.endTickBudget();
+        if (self.clock.frame_index == 0 and !self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
         var diff = try SemanticDiff.capture(self.allocator, &self.semantics);
         defer diff.deinit();
 
@@ -1329,9 +1769,217 @@ pub const AgentSession = struct {
         try diff.writeChangesJson(&self.semantics, writer);
         if (req.include_snapshot) {
             try writer.writeAll(",\"snapshot\":");
-            try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, writer);
+            try self.writeSnapshotObject(backend, null, req.include_hidden, &.{}, null, writer);
         }
         try writer.writeAll("}\n");
+    }
+
+    fn ensureObserved(self: *AgentSession, backend: BackendHooks) void {
+        if (!self.observed) self.renderCurrent(backend);
+    }
+
+    fn queryNodeVisible(n: semantics_mod.ResolvedNode, include_hidden: bool, explicit_visible: ?bool) bool {
+        if (n.privacy == .hidden) return false;
+        if (explicit_visible == false) return true;
+        return include_hidden or n.visible;
+    }
+
+    fn queryNodeMatches(req: *const CommandReq, n: semantics_mod.ResolvedNode) bool {
+        if (!queryNodeVisible(n, req.include_hidden, req.visible)) return false;
+        if (req.role) |role| if (!std.mem.eql(u8, n.role.name(), role)) return false;
+        if (req.id_prefix) |prefix| if (!std.mem.startsWith(u8, n.id, prefix)) return false;
+        if (req.visible) |v| if (n.visible != v) return false;
+        if (req.occluded) |v| if (n.occluded != v) return false;
+        if (req.disabled) |v| if (n.disabled != v) return false;
+        if (req.focused) |v| if (n.focused != v) return false;
+        if (req.single.text) |text| {
+            const val = publicValue(n);
+            if (std.mem.find(u8, n.id, text) == null and std.mem.find(u8, n.label, text) == null and std.mem.find(u8, val, text) == null) return false;
+        }
+        return true;
+    }
+
+    fn queryParentId(self: *const AgentSession, n: semantics_mod.ResolvedNode) ?[]const u8 {
+        var parent = n.parent_id orelse return null;
+        for (0..64) |_| {
+            var hidden: ?*const semantics_mod.ResolvedNode = null;
+            for (self.semantics.nodes.items) |*candidate| {
+                if (!std.mem.eql(u8, candidate.id, parent)) continue;
+                if (candidate.privacy != .hidden) return parent;
+                if (hidden == null) hidden = candidate;
+            }
+            const ancestor = hidden orelse return parent;
+            parent = ancestor.parent_id orelse return null;
+        }
+        return null;
+    }
+
+    fn writeQueryNodeJson(self: *const AgentSession, writer: *std.Io.Writer, n: semantics_mod.ResolvedNode) !void {
+        try writer.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
+        try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
+        try std.json.Stringify.encodeJsonString(n.label, .{}, writer);
+        try writer.writeAll(",\"value\":");
+        try std.json.Stringify.encodeJsonString(publicValue(n), .{}, writer);
+        try writer.print(
+            ",\"bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible_bounds\":[{d:.1},{d:.1},{d:.1},{d:.1}],\"visible\":{},\"clipped\":{},\"occluded\":{},\"focused\":{},\"disabled\":{}",
+            .{ n.bounds.x, n.bounds.y, n.bounds.w, n.bounds.h, n.visible_bounds.x, n.visible_bounds.y, n.visible_bounds.w, n.visible_bounds.h, n.visible, n.clipped, n.occluded, n.focused, n.disabled },
+        );
+        if (n.modal) try writer.writeAll(",\"modal\":true");
+        if (n.privacy == .secret) try writer.writeAll(",\"privacy\":\"secret\"");
+        try writer.writeAll(",\"actions\":[");
+        var afirst = true;
+        inline for (.{ "click", "adjust", "drag", "focus", "text" }) |act| {
+            if (@field(n.actions, act)) {
+                if (!afirst) try writer.writeByte(',');
+                afirst = false;
+                try writer.writeAll("\"" ++ act ++ "\"");
+            }
+        }
+        try writer.writeByte(']');
+        if (n.privacy != .secret) {
+            if (self.queryParentId(n)) |parent| {
+                try writer.writeAll(",\"parent_id\":");
+                try std.json.Stringify.encodeJsonString(parent, .{}, writer);
+            }
+            inline for (.{ "value_min", "value_max", "value_now" }) |field| {
+                if (@field(n, field)) |v| if (std.math.isFinite(v)) try writer.print(",\"" ++ field ++ "\":{d}", .{v});
+            }
+            inline for (.{ "checked", "selected" }) |field| {
+                if (@field(n, field)) |v| try writer.print(",\"" ++ field ++ "\":{}", .{v});
+            }
+            if (n.meta_json) |m| if (m.len > 0) {
+                try writer.writeAll(",\"meta\":");
+                try writer.writeAll(m);
+            };
+        }
+        try writer.writeByte('}');
+    }
+
+    fn execQuery(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        self.ensureObserved(backend);
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"count\":", .{self.clock.frame_index});
+        var count: u32 = 0;
+        var nodes_buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer nodes_buf.deinit();
+        try nodes_buf.writer.writeByte('[');
+        var first = true;
+        for (self.semantics.nodes.items) |n| {
+            if (count >= req.limit) break;
+            if (!queryNodeMatches(req, n)) continue;
+            if (!first) try nodes_buf.writer.writeByte(',');
+            first = false;
+            try self.writeQueryNodeJson(&nodes_buf.writer, n);
+            count += 1;
+        }
+        try nodes_buf.writer.writeByte(']');
+        try writer.print("{d}", .{count});
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.print(",\"nodes\":{s}}}\n", .{nodes_buf.written()});
+    }
+
+    fn resolveWaitTarget(self: *const AgentSession, target: ?[]const u8) ?*const semantics_mod.ResolvedNode {
+        const q = target orelse return null;
+        return switch (self.semantics.resolveTarget(q)) {
+            .found => |n| n,
+            else => null,
+        };
+    }
+
+    fn waitHolds(self: *const AgentSession, req: *const CommandReq) bool {
+        const until = req.until orelse return false;
+        return switch (until) {
+            .settled => self.settled,
+            .exists => self.resolveWaitTarget(req.single.target) != null,
+            .gone => blk: {
+                if (self.semantics.truncated) break :blk false;
+                const q = req.single.target orelse break :blk false;
+                break :blk self.semantics.resolveTarget(q) == .not_found;
+            },
+            .visible => if (self.resolveWaitTarget(req.single.target)) |n| n.visible else false,
+            .value => blk: {
+                const n = self.resolveWaitTarget(req.single.target) orelse break :blk false;
+                const want = req.single.value orelse break :blk false;
+                break :blk std.mem.eql(u8, publicValue(n.*), want);
+            },
+        };
+    }
+
+    fn execWait(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const until = req.until orelse return writeErr(writer, "missing_until");
+        if (until != .settled and req.single.target == null) return writeErr(writer, "missing_target");
+        if (until == .value and req.single.value == null) return writeErr(writer, "missing_value");
+        self.beginTickBudget();
+        defer self.endTickBudget();
+        self.ensureObserved(backend);
+        const max_frames = if (!req.has_max_frames and self.max_ticks_per_command > 0)
+            @min(req.max_frames, self.max_ticks_per_command)
+        else
+            req.max_frames;
+        var steps_taken: u64 = 0;
+        if (until == .settled and max_frames > 0) {
+            if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
+            steps_taken = 1;
+        }
+        while (!self.waitHolds(req) and steps_taken < max_frames) {
+            if (until == .gone and self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
+            if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
+            steps_taken += 1;
+        }
+        if (until == .gone and self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
+        if (!self.waitHolds(req)) {
+            try writer.print("{{\"ok\":false,\"error\":\"wait_timeout\",\"steps_taken\":{d}}}\n", .{steps_taken});
+            return;
+        }
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
+    }
+
+    fn appendMismatch(writer: *std.Io.Writer, first: *bool, name: []const u8) !void {
+        if (!first.*) try writer.writeByte(',');
+        first.* = false;
+        try std.json.Stringify.encodeJsonString(name, .{}, writer);
+    }
+
+    fn execAssert(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const target = req.single.target orelse return writeErr(writer, "missing_target");
+        self.ensureObserved(backend);
+        const want_exists = req.exists orelse true;
+        const found: ?*const semantics_mod.ResolvedNode = switch (self.semantics.resolveTarget(target)) {
+            .found => |n| n,
+            .not_found => null,
+            .ambiguous => return writeErr(writer, "target_ambiguous"),
+        };
+        if (self.semantics.truncated and found == null) return writeErr(writer, "semantic_tree_truncated");
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        try buf.writer.writeByte('[');
+        var first = true;
+        if (want_exists != (found != null)) try appendMismatch(&buf.writer, &first, "exists");
+        if (found) |n| try self.collectAssertMismatches(req, n.*, &buf.writer, &first);
+        try buf.writer.writeByte(']');
+        if (!first) {
+            try writer.writeAll("{\"ok\":false,\"error\":\"assertion_failed\",\"mismatches\":");
+            try writer.writeAll(buf.written());
+            if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+            try writer.writeAll("}\n");
+            return;
+        }
+        try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
+    }
+
+    fn collectAssertMismatches(self: *const AgentSession, req: *const CommandReq, n: semantics_mod.ResolvedNode, writer: *std.Io.Writer, first: *bool) !void {
+        _ = self;
+        if (req.visible) |v| if (n.visible != v) try appendMismatch(writer, first, "visible");
+        if (req.occluded) |v| if (n.occluded != v) try appendMismatch(writer, first, "occluded");
+        if (req.disabled) |v| if (n.disabled != v) try appendMismatch(writer, first, "disabled");
+        if (req.focused) |v| if (n.focused != v) try appendMismatch(writer, first, "focused");
+        if (req.role) |role| if (!std.mem.eql(u8, n.role.name(), role)) try appendMismatch(writer, first, "role");
+        if (req.label) |label| if (!std.mem.eql(u8, n.label, label)) try appendMismatch(writer, first, "label");
+        if (req.single.value) |value| if (!std.mem.eql(u8, publicValue(n), value)) try appendMismatch(writer, first, "value");
     }
 };
 
@@ -2656,6 +3304,7 @@ test "AgentSession pairs on_batch_begin and on_batch_end across success, error, 
 
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend.hooks(), "{\"op\":\"snapshot\",\"steps\":[{\"action\":\"adjust\",\"target\":\"sld.gain\",\"delta\":1.0}]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"unknown_field\"") != null);
     try std.testing.expectEqual(@as(u32, 0), app.begins);
     try std.testing.expectEqual(@as(u32, 0), app.ends);
 
@@ -3027,4 +3676,557 @@ test "AgentSession reveal keeps the target identity and a press stays with its s
     sess.injectEvent(route, .{ .pointer_up = .{ .x = 30, .y = 10, .button = .left, .mods = .{}, .source = .user } });
     try std.testing.expectEqual(@as(u32, 1), app.moves);
     try std.testing.expect(sess.pointer_capture == .none);
+}
+
+test "AgentSession rejects unknown NDJSON fields, accepts probes alias, and reports capabilities" {
+    const CapApp = struct {
+        clicks: u32 = 0,
+        value: []const u8 = "a",
+        show_extra: bool = false,
+        hide_secret: bool = false,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const btn = clay_mod.id("btn");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+            sem.annotate(btn, .{ .id = "btn", .role = .button, .value = self.value, .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            const sec = clay_mod.id("sec");
+            clay_mod.openElement(.{ .id = sec, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+            sem.annotate(sec, .{ .id = "sec", .role = .input, .value = "s3cr3t", .privacy = if (self.hide_secret) .hidden else .secret });
+            clay_mod.closeElement();
+            if (self.show_extra) {
+                const extra = clay_mod.id("extra");
+                clay_mod.openElement(.{ .id = extra, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+                sem.annotate(extra, .{ .id = "extra", .role = .text, .value = "new" });
+                clay_mod.closeElement();
+            }
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev != .pointer_down) return;
+            self.clicks += 1;
+            if (self.clicks == 1) {
+                self.value = "b";
+                self.show_extra = true;
+            } else {
+                self.show_extra = false;
+                self.hide_secret = true;
+            }
+        }
+        fn onAction(_: *anyopaque, _: SemanticAction) ActionResult {
+            return .ok;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 80, .height = 40, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        fn capture(_: *anyopaque, _: []const u8, _: *const semantics_mod.SemanticTree) anyerror!void {}
+        fn probe(_: *anyopaque, _: i32, _: i32, _: *const semantics_mod.SemanticTree) [4]u8 {
+            return .{ 1, 2, 3, 4 };
+        }
+        fn both(_: *anyopaque, _: []const u8, probes: []const [2]i32, out_pixels: [][4]u8, _: *const semantics_mod.SemanticTree) anyerror!void {
+            for (probes, 0..) |_, i| out_pixels[i] = .{ 9, 8, 7, 6 };
+        }
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 80, .height = 40 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = CapApp{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = CapApp.update,
+        .layout = CapApp.layout,
+        .on_event = CapApp.onEvent,
+        .on_action = CapApp.onAction,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{
+        .ctx = &app,
+        .render_frame = CapApp.render,
+        .viewport_info = CapApp.vp,
+        .resize = CapApp.resize,
+        .capture_png = CapApp.capture,
+        .probe_pixel = CapApp.probe,
+        .capture_png_and_probe = CapApp.both,
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"nope\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn\",\"zzz\":true}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"btn\",\"oops\":1}]}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"seek\",\"frames\":1,\"png\":\"x.png\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"resize\",\"width\":80,\"height\":40,\"foo\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"export_frame\",\"png\":\"x.png\",\"probe\":[[1,1]]}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"probes\":[[1,2]]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"probes\":[[1,2,3,4]]") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"capabilities\":{\"events\":true,\"actions\":true,\"capture\":true,\"probe\":true,\"scroll_into_view\":false}") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"probe\":[[1,2]],\"probes\":[[3,4]]}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"duplicate_field\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"png\":\"both.png\",\"probes\":[[4,5]]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"probes\":[[9,8,7,6]]") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"btn\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"value\":\"b\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"extra\",\"added\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t") == null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"btn\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"extra\",\"removed\":true") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"sec\",\"removed\":true") != null);
+}
+
+test "AgentSession enforces max_ticks_per_command and strict delivery" {
+    const TickApp = struct {
+        begins: u32 = 0,
+        ends: u32 = 0,
+        last_ok: bool = true,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const box = clay_mod.id("box");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = box, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+            sem.annotate(box, .{ .id = "box", .role = .button, .actions = .{ .click = true, .drag = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn begin(raw: *anyopaque, _: BatchBegin) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.begins += 1;
+        }
+        fn end(raw: *anyopaque, batch: BatchEnd) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.ends += 1;
+            self.last_ok = batch.ok;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 80, .height = 40, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 80, .height = 40 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = TickApp{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = TickApp.update,
+        .layout = TickApp.layout,
+        .on_batch_begin = TickApp.begin,
+        .on_batch_end = TickApp.end,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = TickApp.render, .viewport_info = TickApp.vp, .resize = TickApp.resize };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    sess.stepOne(backend);
+    sess.setMaxTicksPerCommand(2);
+    try sess.handleCommandJson(backend, "{\"op\":\"seek\",\"frames\":8}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+    try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"drag\",\"target\":\"box\",\"dx\":10,\"steps\":8}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"steps\":[{\"action\":\"click\",\"target\":\"box\"},{\"action\":\"click\",\"target\":\"box\"}]}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+    try std.testing.expectEqual(app.begins, app.ends);
+    try std.testing.expect(!app.last_ok);
+
+    sess.setMaxTicksPerCommand(0);
+    sess.setStrictDelivery(true);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"k\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "events_unsupported") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"text\",\"text\":\"hi\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "events_unsupported") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"not-a-key\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "unknown_key") != null);
+}
+
+test "injectEvent preserves x1/x2 side buttons, tick budget rejects before events, and duplicate IDs do not fake removals" {
+    const App = struct {
+        events: usize = 0,
+        last_btn: ?host_mod.MouseButton = null,
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            const id1 = clay_mod.id("box1");
+            clay_mod.openElement(.{ .id = id1, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(id1, .{ .id = "dup", .role = .button, .label = "One", .actions = .{ .click = true, .drag = true } });
+            clay_mod.closeElement();
+            const id2 = clay_mod.id("box2");
+            clay_mod.openElement(.{ .id = id2, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(40) } } });
+            sem.annotate(id2, .{ .id = "dup", .role = .button, .label = "Two", .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.events += 1;
+            switch (ev) {
+                .pointer_down => |p| self.last_btn = p.button,
+                else => {},
+            }
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 100, .height = 60, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 100, .height = 60 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = App{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = App.update,
+        .layout = App.layout,
+        .on_event = App.onEvent,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    sess.stepOne(backend);
+
+    // Side mouse buttons .x1 and .x2 arrive intact (never clamped to .right).
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .x1, .mods = .{} } });
+    try std.testing.expectEqual(host_mod.MouseButton.x1, app.last_btn.?);
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_up = .{ .x = 10, .y = 10, .button = .x1, .mods = .{} } });
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_down = .{ .x = 10, .y = 10, .button = .x2, .mods = .{} } });
+    try std.testing.expectEqual(host_mod.MouseButton.x2, app.last_btn.?);
+    sess.injectEvent(.{ .backend = backend }, .{ .pointer_up = .{ .x = 10, .y = 10, .button = .x2, .mods = .{} } });
+
+    // Pre-checked tick budget delivers zero events when a click (needs 2) exceeds budget 1.
+    app.events = 0;
+    sess.setMaxTicksPerCommand(1);
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"One\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "tick_budget_exceeded") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.events);
+
+    // Duplicate semantic IDs still on screen must not be reported as removed.
+    sess.setMaxTicksPerCommand(0);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"key\",\"key\":\"a\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"removed\":true") == null);
+}
+
+test "AgentSession query/wait/assert, app quiescence, and wider semantic changes" {
+    const App = struct {
+        clicks: u32 = 0,
+        busy: bool = false,
+        secret: []const u8 = "s3cr3t-value",
+        show_secret: bool = true,
+        hide_btn: bool = false,
+
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn quiescent(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return !self.busy;
+        }
+        fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const root = clay_mod.id("root");
+            clay_mod.openElement(.{ .id = root, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            sem.annotate(root, .{ .id = "panel", .role = .panel });
+            if (!self.hide_btn) {
+                const btn = clay_mod.id("nav.save");
+                clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+                sem.annotate(btn, .{
+                    .id = "nav.save",
+                    .role = .button,
+                    .label = "Save",
+                    .value = "go",
+                    .actions = .{ .click = true },
+                    .parent_id = "internal.flag",
+                    .value_min = 0,
+                    .value_max = 1,
+                    .value_now = 0.25,
+                    .checked = false,
+                    .selected = true,
+                });
+                clay_mod.closeElement();
+            }
+            if (self.show_secret) {
+                const sec = clay_mod.id("api.token");
+                clay_mod.openElement(.{ .id = sec, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+                sem.annotate(sec, .{
+                    .id = "api.token",
+                    .role = .input,
+                    .label = "Token",
+                    .value = self.secret,
+                    .privacy = .secret,
+                    .value_min = 0,
+                    .value_max = 99,
+                    .value_now = 42,
+                    .checked = true,
+                    .selected = false,
+                });
+                clay_mod.closeElement();
+            }
+            const hid = clay_mod.id("internal.flag");
+            clay_mod.openElement(.{ .id = hid, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
+            sem.annotate(hid, .{ .id = "internal.flag", .role = .text, .label = "Flag", .value = "hidden-secret", .privacy = .hidden });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn onEvent(raw: *anyopaque, ev: host_mod.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (ev != .pointer_down) return;
+            self.clicks += 1;
+            self.hide_btn = true;
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 160, .height = 80, .dpr = 1 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 160, .height = 80 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var app = App{};
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &app,
+        .update = App.update,
+        .layout = App.layout,
+        .on_event = App.onEvent,
+        .is_quiescent = App.quiescent,
+    });
+    defer sess.deinit();
+    const backend = BackendHooks{ .ctx = &app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"role\":\"button\",\"text\":\"Save\",\"id_prefix\":\"nav.\",\"visible\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"nav.save\"") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
+    for ([_][]const u8{ "\"parent_id\":\"panel\"", "\"value_min\":0", "\"value_max\":1", "\"value_now\":0.25", "\"checked\":false", "\"selected\":true" }) |field| {
+        try std.testing.expect(std.mem.find(u8, out.written(), field) != null);
+    }
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"role\":\"input\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "[redacted]") != null);
+    for ([_][]const u8{ "\"parent_id\"", "\"value_min\"", "\"value_max\"", "\"value_now\"", "\"checked\"", "\"selected\"" }) |field| {
+        try std.testing.expect(std.mem.find(u8, out.written(), field) == null);
+    }
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"include_hidden\":true,\"limit\":20}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "hidden-secret") == null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"query\",\"nope\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"target\":\"Save\",\"exists\":true,\"role\":\"button\",\"label\":\"Save\",\"visible\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"target\":\"Save\",\"focused\":true}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "assertion_failed") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "focused") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"assert\",\"extra\":1,\"target\":\"Save\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    app.busy = true;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"settled\",\"max_frames\":3}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "wait_timeout") != null);
+
+    app.busy = false;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"exists\",\"target\":\"Save\",\"max_frames\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"settled\",\"foo\":1}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"unknown_field\"}\n", out.written());
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"act\",\"action\":\"click\",\"target\":\"Save\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"removed\":true") != null);
+
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"nav.save\",\"max_frames\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    // Read-only query/assert must observe via renderCurrent without advancing frame index.
+    var ro_app = App{};
+    var ro_sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &ro_app,
+        .update = App.update,
+        .layout = App.layout,
+        .is_quiescent = App.quiescent,
+    });
+    defer ro_sess.deinit();
+    const ro_backend = BackendHooks{ .ctx = &ro_app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"query\",\"role\":\"button\"}", &out.writer);
+    try std.testing.expectEqual(@as(u64, 0), ro_sess.clock.frame_index);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"nav.save\"") != null);
+
+    // Truncated semantic tree must fail closed on absence predicates and mark query truncated.
+    ro_sess.semantics.truncated = true;
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"query\",\"role\":\"button\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"assert\",\"target\":\"missing\",\"exists\":false}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"missing\",\"max_frames\":0}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+}
+
+test "AgentSession tracks present_ordinal and stages explain and verify_paint replies" {
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const btn = clay_mod.id("btn");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+            sem.annotate(btn, .{ .id = "btn", .role = .button, .label = "Go", .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 80, .height = 40, .dpr = 1, .draws = 3 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        const Obs = struct {
+            last: ?FrameObservation = null,
+            count: u32 = 0,
+            fn on(raw: *anyopaque, obs: FrameObservation, _: *const semantics_mod.SemanticTree) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.last = obs;
+                self.count += 1;
+            }
+        };
+        fn explain(_: *anyopaque, x: i32, y: i32, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.print("{{\"x\":{d},\"y\":{d}}}", .{ x, y });
+        }
+        fn verify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.writeAll("{\"ok\":true}");
+        }
+        fn failExplain(ctx: *anyopaque, _: i32, _: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            return failVerify(ctx, sem, writer);
+        }
+        fn failVerify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.writeAll("{\"partial\":");
+            return error.PaintHookFailed;
+        }
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 80, .height = 40 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var dummy: u8 = 0;
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &dummy,
+        .update = App.update,
+        .layout = App.layout,
+    });
+    defer sess.deinit();
+    var obs = App.Obs{};
+    var backend = BackendHooks{
+        .ctx = &dummy,
+        .render_frame = App.render,
+        .viewport_info = App.vp,
+        .resize = App.resize,
+        .on_frame_observed = App.Obs.on,
+        .observe_ctx = &obs,
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    sess.renderCurrent(backend);
+    try std.testing.expectEqual(@as(u64, 1), sess.present_ordinal);
+    try std.testing.expectEqual(@as(u32, 1), obs.count);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.sim_index);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.session_cursor);
+    try std.testing.expectEqual(@as(u32, 3), obs.last.?.draws);
+
+    sess.stepOne(backend);
+    try std.testing.expectEqual(@as(u64, 2), sess.present_ordinal);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.sim_index);
+    try std.testing.expectEqual(@as(u64, 1), obs.last.?.session_cursor);
+    try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
+
+    try sess.handleCommandJson(backend, "{\"op\":\"explain\",\"x\":10,\"y\":4}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"explain_unsupported\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"verify_paint_unsupported\"}\n", out.written());
+
+    backend.explain_pixel = App.explain;
+    backend.verify_paint = App.verify;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"explain\",\"x\":10,\"y\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"explain\":{\"x\":10,\"y\":4}") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":true}") != null);
+
+    backend.explain_pixel = App.failExplain;
+    backend.verify_paint = App.failVerify;
+    for ([_][]const u8{ "{\"op\":\"explain\",\"x\":10,\"y\":4}", "{\"op\":\"verify_paint\"}" }) |request| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend, request, &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"PaintHookFailed\"}\n", out.written());
+        sess.semantics.truncated = true;
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend, request, &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+        sess.semantics.truncated = false;
+    }
+}
+
+test {
+    _ = interaction_trace;
 }

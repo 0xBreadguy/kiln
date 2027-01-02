@@ -131,7 +131,35 @@ test "stdio flushes before EOF, keeps notifications silent and recovers after in
     try expectParseError(&child, &oversized, "Line too long");
     try input.writeStreamingAll(io, snapshot);
     try expectSnapshot(&child);
+
+    try input.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_query\",\"arguments\":{}}}\n");
+    try expectToolOk(&child, 4);
+    try input.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_wait\",\"arguments\":{\"until\":\"settled\",\"max_frames\":2}}}\n");
+    try expectToolOk(&child, 5);
+    try input.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_assert\",\"arguments\":{\"target\":\"missing\",\"exists\":false}}}\n");
+    try expectToolOk(&child, 6);
+    try input.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"shot.png\",\"inline_image\":true}}}\n");
+    const inline_payload = try toolPayloadId(&child, 7, true);
+    defer inline_payload.deinit();
+    try testing.expectEqualStrings("capture_unsupported", inline_payload.value.object.get("error").?.string);
     try finish(&child);
+}
+
+fn toolPayloadId(child: *Child, id: i64, is_error: bool) !std.json.Parsed(std.json.Value) {
+    const response = try reply(child, id);
+    defer response.deinit();
+    const result = response.value.object.get("result").?.object;
+    try testing.expectEqual(is_error, result.get("isError").?.bool);
+    const content = result.get("content").?.array.items;
+    try testing.expect(content.len >= 1);
+    const payload = content[0].object.get("text").?.string;
+    return std.json.parseFromSlice(std.json.Value, alloc, payload, .{ .allocate = .alloc_always });
+}
+
+fn expectToolOk(child: *Child, id: i64) !void {
+    const payload = try toolPayloadId(child, id, false);
+    defer payload.deinit();
+    try testing.expect(payload.value.object.get("ok").?.bool);
 }
 
 fn truncateReply(server: *LiveSocketServer, partial: []const u8) !void {

@@ -8,26 +8,36 @@
 //!
 //! - `Renderer.queuePassInstance` appends one instance of `instance_stride` bytes to this frame's
 //!   shared instance VBO.
+//! - `Renderer.queuePassInstanceTextured` does the same for instances that sample cached textures:
+//!   it assigns slots, splits runs past 8 textures, and binds them before `draw`.
 //! - `Renderer.queueSdfRect` / `queueImage` / `queueText` add built-in primitives around it.
 //!
 //! Kiln then merges every instance queued for the same `CustomPass` pointer into one `PassRun` and
-//! calls `draw` once per run. Runs only split where paint order demands it: a different pass, a
-//! scissor change, a viewport / `app_custom` element, or an overlapping primitive that has to land
+//! calls `draw` once per run (`initVao` / `bindRun` set up the instance attributes). Runs only split where paint order demands it: a different pass, a
+//! scissor change, a viewport / `app_custom` element, a 9th distinct texture, or an overlapping primitive that has to land
 //! underneath an instance already queued.
 //!
 //! Within one batch the draw order is fixed: SDF rects, then images, then pass instances, then
 //! text. So "rect background, pass material, text label" batches across any number of
 //! non-overlapping elements, while an SDF rect or image queued on top of an earlier pass instance
 //! splits the run.
+//!
+//! Built-in primitives are clipped in Kiln's shaders and can move with a group
+//! (`Renderer.patchGroupTransform`). Pass instances get neither: they are cut by the exact rectangular
+//! hardware scissor in `PassFrame.clip` and stay where they were queued. Kiln keeps its own buffers on
+//! uniform buffer binding points 0 and 1 and rebinds them after every callback, so a pass that uses
+//! those points must bind its buffers in each `draw`.
 const gl_mod = @import("gl.zig");
+const gl = gl_mod.c;
 const shaders = @import("shaders.zig");
 const viewport = @import("viewport.zig");
 const renderer_mod = @import("renderer.zig");
 
 /// Per-frame context handed to `CustomPass.emit` and `CustomPass.draw`.
 pub const PassFrame = struct {
-    /// Clock and frame counters from the `RenderFrameParams` of the `render()` that built the frame.
-    /// A retained replay passes the same values again.
+    /// Clock and frame counters from the `RenderFrameParams` of the `render()` that built the frame,
+    /// or the latest values given to `replayStableEx()` / `replayPatchedEx()` since. The plain
+    /// `replayStable()` / `replayPatched()` pass the previous values again.
     time_secs: f64,
     dt_secs: f32,
     frame_index: u64,
@@ -43,7 +53,7 @@ pub const PassFrame = struct {
     /// Kiln has already applied it as the GL scissor when `draw` runs.
     clip: ?viewport.PixelRect,
     /// False for `emit` and for the `draw` of a fresh `render()`. True when `draw` reruns from
-    /// `replayStable()` / `replayPatched()`: `emit` did not run and `PassRun` is unchanged.
+    /// a `replay*()` call: `emit` did not run and `PassRun` is unchanged.
     replay: bool,
     /// Shared `glProgramBinary` disk cache for linking the pass's shaders.
     program_cache: *shaders.ProgramCache,
@@ -58,13 +68,19 @@ pub const PassRun = struct {
     byte_offset: usize,
     /// Number of `instance_stride`-byte instances, in the order they were queued.
     instance_count: u32,
+    /// GL names behind the slots `Renderer.queuePassInstanceTextured` handed out. Kiln has already
+    /// bound `textures[i]` to `GL_TEXTURE0 + 1 + i` when `draw` runs, so a pass only has to point its
+    /// sampler uniforms at units `1..8`. Entries past `texture_count` are 0 and not bound.
+    textures: [shaders.IMAGE_TEXTURE_SLOTS]u32 = @splat(0),
+    texture_count: u8 = 0,
 };
 
 pub const Retention = enum(u8) {
     /// Output depends only on the queued instances: safe to replay without re-running layout.
     retained,
     /// Output changes every frame (e.g. time-driven): `Renderer.hasDynamicContent()` reports true
-    /// so the host keeps calling `render()` instead of replaying.
+    /// so the host keeps calling `render()` instead of replaying. A pass that is animated purely by
+    /// the clock in `draw` can also be driven with `Renderer.replayStableEx()`.
     dynamic,
 };
 
@@ -91,3 +107,72 @@ pub const CustomPass = struct {
     draw: ?*const fn (ctx: *anyopaque, run: PassRun, frame: *const PassFrame) void = null,
     retention: Retention = .retained,
 };
+
+const AttribSpec = struct { len: gl.GLint, gl_type: gl.GLenum, normalized: gl.GLboolean };
+
+fn attribSpec(comptime FieldType: type) AttribSpec {
+    const Child, const len = switch (@typeInfo(FieldType)) {
+        .array => |a| .{ a.child, a.len },
+        else => .{ FieldType, 1 },
+    };
+    if (len < 1 or len > 4) @compileError("instance attribute fields hold 1 to 4 components, got " ++ @typeName(FieldType));
+    return switch (Child) {
+        f32 => .{ .len = len, .gl_type = gl.GL_FLOAT, .normalized = gl.GL_FALSE },
+        u16 => .{ .len = len, .gl_type = gl.GL_UNSIGNED_SHORT, .normalized = gl.GL_FALSE },
+        u8 => .{ .len = len, .gl_type = gl.GL_UNSIGNED_BYTE, .normalized = gl.GL_TRUE },
+        else => @compileError("unsupported instance attribute field type " ++ @typeName(FieldType)),
+    };
+}
+
+fn checkInstanceType(comptime Instance: type) void {
+    const info = @typeInfo(Instance).@"struct";
+    if (info.layout != .@"extern") @compileError(@typeName(Instance) ++ " must be an extern struct: its memory layout is the vertex layout");
+    if (@sizeOf(Instance) % 4 != 0) @compileError(@typeName(Instance) ++ " must be a multiple of 4 bytes");
+    if (info.field_names.len > 16) @compileError(@typeName(Instance) ++ " has more than 16 fields (GLES 3.0 guarantees 16 attributes)");
+}
+
+/// Creates a VAO for an instanced `extern struct`, one attribute per field: field `i` is
+/// `layout(location = i)`. Fields may be `f32`, `[1..4]f32`, or `u8` / `[1..4]u8` (normalized to
+/// `0..1`, e.g. RGBA8 colors). Pass `caps.separate_vertex_bindings` here and to `bindRun`.
+/// Leaves the new VAO bound.
+pub fn initVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
+    comptime checkInstanceType(Instance);
+    const info = @typeInfo(Instance).@"struct";
+    gl.glGenVertexArrays(1, vao);
+    gl.glBindVertexArray(vao.*);
+    inline for (info.field_names, info.field_types, 0..) |name, FieldType, attr| {
+        const spec = comptime attribSpec(FieldType);
+        gl.glEnableVertexAttribArray(attr);
+        if ((comptime !gl_mod.is_macos) and separate_bindings) {
+            gl.glVertexAttribFormat(attr, spec.len, spec.gl_type, spec.normalized, @offsetOf(Instance, name));
+            gl.glVertexAttribBinding(attr, 0);
+        } else {
+            gl.glVertexAttribDivisor(attr, 1);
+        }
+    }
+    if ((comptime !gl_mod.is_macos) and separate_bindings) gl.glVertexBindingDivisor(0, 1);
+}
+
+/// Binds `vao` (from `initVao` with the same `Instance` and `separate_bindings`) and points its
+/// attributes at the instances of `run`. Call it from `CustomPass.draw`, then draw
+/// `run.instance_count` instances.
+pub fn bindRun(comptime Instance: type, vao: gl.GLuint, run: PassRun, separate_bindings: bool) void {
+    gl.glBindVertexArray(vao);
+    bindInstanceBuffer(Instance, run.vbo, run.byte_offset, separate_bindings);
+}
+
+/// Points the currently bound VAO at `vbo` + `offset`. Shared with the built-in renderer lanes.
+pub fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, separate_bindings: bool) void {
+    comptime checkInstanceType(Instance);
+    const stride = @sizeOf(Instance);
+    if (comptime !gl_mod.is_macos) if (separate_bindings) {
+        gl.glBindVertexBuffer(0, vbo, @intCast(offset), stride);
+        return;
+    };
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
+    const info = @typeInfo(Instance).@"struct";
+    inline for (info.field_names, info.field_types, 0..) |name, FieldType, attr| {
+        const spec = comptime attribSpec(FieldType);
+        gl.glVertexAttribPointer(attr, spec.len, spec.gl_type, spec.normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, name)));
+    }
+}

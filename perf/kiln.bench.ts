@@ -17,6 +17,6 @@ export default bench({
     eac: suite("eac", ["eac_lz4_bytes", "eac_rmse_milli"]),
     png: suite("png", ["png_1080p_bytes", "png_4k_bytes", "png_4k_stream_bytes"]),
     ui: suite("ui", ["draws_dense_ui", "draws_dense_ui_retained"]),
-    ext: suite("ext", ["draws_image_lane", "draws_custom_pass"]),
+    ext: suite("ext", ["draws_image_lane", "draws_custom_pass", "draws_clipped_cards", "draws_group_motion"]),
   },
 })

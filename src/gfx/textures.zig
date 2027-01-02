@@ -97,6 +97,11 @@ pub const TextureCache = struct {
     total_vram_bytes: usize = 0,
     texture_count: usize = 0,
     compressed_gl_verified: bool = false,
+    /// While true, replaced, removed, and evicted GL textures queue in `deferred_deletes` instead of
+    /// dying at once, so draws already recorded this frame never sample a deleted (or recycled) name.
+    defer_deletes: bool = false,
+    /// Capacity always covers every live texture (see `prepareUpload`), so retiring one cannot fail.
+    deferred_deletes: std.ArrayList(gl.GLuint) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, config: Config, caps: gl_mod.GlCaps) TextureCache {
         return .{
@@ -108,6 +113,8 @@ pub const TextureCache = struct {
     }
 
     pub fn deinitEx(self: *TextureCache, gl_valid: bool) void {
+        self.flushDeferredDeletes(gl_valid);
+        self.deferred_deletes.deinit(self.allocator);
         var it = self.entries.iterator();
         while (it.next()) |kv| {
             if (gl_valid and kv.value_ptr.tex_id != 0) gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
@@ -122,6 +129,26 @@ pub const TextureCache = struct {
 
     pub fn nextFrame(self: *TextureCache) void {
         self.frame_counter += 1;
+    }
+
+    /// Starts queueing GL texture deletions until `flushDeferredDeletes()`. `Renderer` brackets every
+    /// frame and replay with this pair. Queued textures no longer count toward the cache budget.
+    pub fn beginFrameDeferDeletes(self: *TextureCache) void {
+        self.defer_deletes = true;
+    }
+
+    /// Deletes every queued GL texture and returns to immediate deletion. Pass `gl_valid = false`
+    /// when the context that owned them is gone: the names are then only forgotten.
+    pub fn flushDeferredDeletes(self: *TextureCache, gl_valid: bool) void {
+        self.defer_deletes = false;
+        const names = self.deferred_deletes.items;
+        if (gl_valid and names.len != 0) gl.glDeleteTextures(@intCast(names.len), names.ptr);
+        self.deferred_deletes.clearRetainingCapacity();
+    }
+
+    fn retireTexture(self: *TextureCache, tid: gl.GLuint) void {
+        if (tid == 0) return;
+        if (self.defer_deletes) self.deferred_deletes.appendAssumeCapacity(tid) else gl.glDeleteTextures(1, &tid);
     }
 
     fn nextRevision(self: *TextureCache) u32 {
@@ -141,10 +168,7 @@ pub const TextureCache = struct {
     pub fn remove(self: *TextureCache, key: []const u8, gl_valid: bool) void {
         if (self.entries.fetchRemove(key)) |removed| {
             self.total_vram_bytes -|= removed.value.vram_bytes;
-            if (gl_valid and removed.value.tex_id != 0) {
-                var tid = removed.value.tex_id;
-                gl.glDeleteTextures(1, &tid);
-            }
+            if (gl_valid) self.retireTexture(removed.value.tex_id);
             if (removed.value.tex_id != 0) self.texture_count -|= 1;
             _ = self.nextRevision();
             self.allocator.free(removed.value.key);
@@ -159,6 +183,8 @@ pub const TextureCache = struct {
 
     fn prepareUpload(self: *TextureCache, key: []const u8, incoming_vram: usize) !PreparedSlot {
         if (incoming_vram > self.config.max_vram_bytes) return error.TextureBudgetExceeded;
+        // Reserve a deletion slot for every live texture plus this one while failure is still an option.
+        try self.deferred_deletes.ensureTotalCapacity(self.allocator, self.deferred_deletes.items.len + self.texture_count + 1);
         const existing = self.entries.getPtr(key);
         const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
         const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
@@ -193,9 +219,7 @@ pub const TextureCache = struct {
     }
 
     fn commitUpload(self: *TextureCache, slot: PreparedSlot, tid: gl.GLuint, width: i32, height: i32, vram_bytes: usize, heavy: bool) TexRef {
-        if (slot.existing) |e| {
-            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
-        }
+        if (slot.existing) |e| self.retireTexture(e.tex_id);
         const rev = self.nextRevision();
         const entry: *CachedTexture = if (slot.existing) |e| e else blk: {
             self.entries.putAssumeCapacity(slot.owned_key.?, .{ .key = slot.owned_key.?, .tex_id = tid, .width = width, .height = height });
@@ -378,8 +402,7 @@ pub const TextureCache = struct {
             const victim = best_key orelse return false;
             if (self.entries.fetchRemove(victim)) |removed| {
                 self.total_vram_bytes -|= removed.value.vram_bytes;
-                var tid = removed.value.tex_id;
-                gl.glDeleteTextures(1, &tid);
+                self.retireTexture(removed.value.tex_id);
                 self.texture_count -|= 1;
                 _ = self.nextRevision();
                 self.allocator.free(removed.value.key);

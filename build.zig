@@ -7,12 +7,37 @@ pub const FontSubset = struct {
 
 pub const FontBakeEntry = struct {
     path: std.Build.LazyPath,
-    /// Comma-separated pixel sizes to bake (e.g. "16,20,24,36").
-    sizes: []const u8,
+    /// Comma-separated bitmap pixel sizes. May be empty for a display-only font.
+    sizes: []const u8 = "",
+    /// Comma-separated display sizes baked as SDF faces under this font ID.
+    sdf_sizes: ?[]const u8 = null,
     /// Optional UTF-8 glyph subset for all base sizes.
     subset: ?[]const u8 = null,
     /// Size-specific subsets override or extend the base sizes under this font ID.
     subset_sizes: []const FontSubset = &.{},
+    /// Comma-separated display densities to bake every size (and subset size) for. "1,2" adds native
+    /// 2x faces that the renderer picks by itself on HiDPI displays; layout still uses the 1x sizes.
+    scales: []const u8 = "1",
+    /// Additional UTF-8 codepoints included in every face in this atlas. Requests from all
+    /// entries are merged. Each face falls back to '?' for scalars absent from its font.
+    extra_codepoints: ?[]const u8 = null,
+};
+
+pub const SvgIconEntry = struct {
+    pub const FillRule = enum { nonzero, evenodd };
+
+    name: []const u8,
+    /// Supply exactly one source. A file may contain path data or SVG path elements.
+    /// Path coordinates use a zero-based viewbox with transforms already applied.
+    path_d: ?[]const u8 = null,
+    file: ?std.Build.LazyPath = null,
+    viewbox_w: f32,
+    viewbox_h: f32,
+    size_px: u16 = 48,
+    /// Positive widths render a round-joined, round-capped stroke in viewbox units.
+    stroke_width: f32 = 0,
+    fill_rule: FillRule = .nonzero,
+    spread_px: f32 = 6.0,
 };
 
 pub const BakeAtlasOptions = struct {
@@ -23,10 +48,13 @@ pub const BakeAtlasOptions = struct {
     /// (`0.27` matches Inter/SF Pro and prevents small-px word-space collapse; `0` disables).
     min_space_em: f32 = 0.27,
     fonts: []const FontBakeEntry,
+    icons: []const SvgIconEntry = &.{},
+    format: enum { auto, kla1, kla2 } = .auto,
+    sdf_spread_px: f32 = 6.0,
 };
 
 /// Build helper for Kiln consumers: runs `kiln-bake-atlas` on the host
-/// and returns a `LazyPath` to the pre-baked `KLA1` (EAC R11 + LZ4) atlas binary.
+/// and returns a `LazyPath` to a pre-baked KLA1 or KLA2 (EAC R11 + LZ4) atlas.
 pub fn addBakeAtlasStep(
     b: *std.Build,
     baker: *std.Build.Step.Compile,
@@ -40,12 +68,32 @@ pub fn addBakeAtlasStep(
         "--max-height",   b.fmt("{d}", .{opts.max_height}),
         "--min-space-em", b.fmt("{d:.4}", .{opts.min_space_em}),
     });
+    if (opts.format != .auto) run.addArgs(&.{ "--format", @tagName(opts.format) });
+    if (opts.sdf_spread_px != 6.0) run.addArgs(&.{ "--sdf-spread", b.fmt("{d}", .{opts.sdf_spread_px}) });
     for (opts.fonts) |font| {
         run.addArg("--font-file");
         run.addFileArg(font.path);
         run.addArgs(&.{ "--sizes", font.sizes });
+        if (font.sdf_sizes) |sizes| run.addArgs(&.{ "--sdf-sizes", sizes });
         if (font.subset) |chars| run.addArgs(&.{ "--subset", chars });
         for (font.subset_sizes) |sub| run.addArgs(&.{ "--subset-sizes", sub.sizes, sub.chars });
+        run.addArgs(&.{ "--scales", font.scales });
+        if (font.extra_codepoints) |chars| run.addArgs(&.{ "--extra-codepoints", chars });
+    }
+    for (opts.icons) |icon| {
+        if ((icon.path_d == null) == (icon.file == null))
+            @panic("SvgIconEntry requires exactly one of path_d or file");
+        run.addArgs(&.{
+            if (icon.file == null) "--svg-icon" else "--svg-icon-file",
+            icon.name,
+            b.fmt("{d}", .{icon.viewbox_w}),
+            b.fmt("{d}", .{icon.viewbox_h}),
+            b.fmt("{d}", .{icon.size_px}),
+            b.fmt("{d}", .{icon.stroke_width}),
+            @tagName(icon.fill_rule),
+            b.fmt("{d}", .{icon.spread_px}),
+        });
+        if (icon.file) |file| run.addFileArg(file) else run.addArg(icon.path_d.?);
     }
     return out_file;
 }
@@ -138,9 +186,9 @@ pub fn build(b: *std.Build) void {
     bake_step.dependOn(&b.addInstallFile(demo_atlas, "kiln_demo_atlas.bin").step);
 
     // -------------------------------------------------------------------------
-    // 3. `zig build test` — Pure CPU unit tests + KLA1 baked-atlas tests
+    // 3. `zig build test` — Pure CPU unit tests + baked-atlas tests
     // -------------------------------------------------------------------------
-    const test_step = b.step("test", "Run Kiln unit tests, KLA1 baked-atlas tests, companion module tests, SDL3 host Sema check, and pure-CPU example tests");
+    const test_step = b.step("test", "Run Kiln unit tests, baked-atlas tests, companion module tests, SDL3 host Sema check, and pure-CPU example tests");
 
     const unit_tests = b.addTest(.{
         .name = "kiln-unit-tests",
@@ -179,14 +227,50 @@ pub fn build(b: *std.Build) void {
         .{ .path = regular_font, .sizes = "36" },
         .{ .path = mono_font, .sizes = "16,64,32" },
     } });
+    const hidpi_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_hidpi_atlas.bin", .width = 1024, .fonts = &.{
+        .{ .path = regular_font, .sizes = "14,16", .scales = "1,2" },
+    } });
     const mono16_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_mono16_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = mono_font, .sizes = "16" },
     } });
+    const extra_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_extra_atlas.bin", .width = 512, .fonts = &.{
+        .{ .path = mono_font, .sizes = "16", .scales = "1,2", .extra_codepoints = "→✓⌘−Aé→…" },
+        .{ .path = regular_font, .sizes = "16", .extra_codepoints = "⌘\u{1F35E}" },
+    } });
+    const atlas_test_files = b.addWriteFiles();
+    const atlas_cpu_options = atlas_test_files.add("atlas_cpu_options.zig", "pub const gpu = false;");
+    const atlas_gpu_options = atlas_test_files.add("atlas_gpu_options.zig", "pub const gpu = true;");
+    const cross_svg = atlas_test_files.add("cross.svg", "<svg viewBox=\"0 0 24 24\"><path d=\"m6 6 12 12M18 6 6 18\"/></svg>");
+    const kla2_atlas = addBakeAtlasStep(b, baker, .{
+        .output_name = "kiln_kla2_atlas.bin",
+        .width = 1024,
+        .fonts = &.{
+            .{
+                .path = regular_font,
+                .sizes = "16",
+                .sdf_sizes = "384",
+                .subset_sizes = &.{.{ .sizes = "384", .chars = "Ag ?" }},
+                .extra_codepoints = "⌘",
+            },
+        },
+        .icons = &.{
+            .{ .name = "check", .path_d = "M3 12l5 5L21 4l-2-2L8 13l-3-3z", .viewbox_w = 24, .viewbox_h = 24 },
+            .{ .name = "arrow", .path_d = "M3 10H15V5l7 7-7 7v-5H3z", .viewbox_w = 24, .viewbox_h = 24 },
+            .{ .name = "play", .path_d = "M6 3 21 12 6 21Z", .viewbox_w = 24, .viewbox_h = 24 },
+            .{ .name = "ring", .path_d = "M12 3a9 9 0 1 1 0 18A9 9 0 1 1 12 3z", .viewbox_w = 24, .viewbox_h = 24, .stroke_width = 2 },
+            .{ .name = "cross", .file = cross_svg, .viewbox_w = 24, .viewbox_h = 24, .stroke_width = 2 },
+            .{ .name = "evenodd", .path_d = "M2 2H22V22H2z M9 9H15V15H9z", .viewbox_w = 24, .viewbox_h = 24, .fill_rule = .evenodd },
+            .{ .name = "nonzero", .path_d = "M2 2H22V22H2z M9 9H15V15H9z", .viewbox_w = 24, .viewbox_h = 24, .spread_px = 8 },
+            .{ .name = "curves", .path_d = "M2 12C2 2 7 2 12 5s10-3 10 7Q22 22 12 19t-10-7z", .viewbox_w = 24, .viewbox_h = 24 },
+        },
+    });
     addHostTest(b, test_step, "kiln-atlas-tests", "src/text/atlas_tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
     }, &.{
         .{ "demo_atlas", demo_atlas },     .{ "mono16_atlas", mono16_atlas },
         .{ "subset_atlas", subset_atlas }, .{ "full_atlas", full_atlas },
+        .{ "hidpi_atlas", hidpi_atlas },   .{ "extra_atlas", extra_atlas },
+        .{ "kla2_atlas", kla2_atlas },     .{ "atlas_test_options", atlas_cpu_options },
     });
     addHostTest(b, test_step, "kiln-property-tests", "test/property_tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },
@@ -291,6 +375,20 @@ pub fn build(b: *std.Build) void {
     const lint_step = b.step("lint", "Run Kiln AST static analyzer on src/ (pass -- --stats to print summary)");
     lint_step.dependOn(&run_lint.step);
 
+    const trace_inspect = b.addExecutable(.{
+        .name = "kiln-trace-inspect",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/trace_inspect.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+    const install_trace_inspect = b.addInstallArtifact(trace_inspect, .{});
+    b.step("trace-inspect", "Build and install kiln-trace-inspect CLI for KTR1 interaction traces").dependOn(&install_trace_inspect.step);
+    test_step.dependOn(&trace_inspect.step);
+
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
     // -------------------------------------------------------------------------
@@ -313,9 +411,24 @@ pub fn build(b: *std.Build) void {
     linkHeadless(headless_gpu_tests, target);
     const run_headless_gpu_tests = b.addRunArtifact(headless_gpu_tests);
 
-    const verify_step = b.step("test-headless", "Run headless EGL/CGL GPU checks (kiln-headless-verify + zig test GlCaps live-probe suite)");
+    const atlas_gpu_tests = b.addTest(.{
+        .name = "kiln-atlas-gpu-tests",
+        .filters = &.{"KLA2 GPU"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/text/atlas_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kiln", .module = kiln_mod }},
+        }),
+    });
+    atlas_gpu_tests.root_module.addAnonymousImport("kla2_atlas", .{ .root_source_file = kla2_atlas });
+    atlas_gpu_tests.root_module.addAnonymousImport("atlas_test_options", .{ .root_source_file = atlas_gpu_options });
+    linkHeadless(atlas_gpu_tests, target);
+
+    const verify_step = b.step("test-headless", "Run headless EGL/CGL GPU checks (kiln-headless-verify, GL caps and hybrid atlas tests)");
     verify_step.dependOn(&run_verify.step);
     verify_step.dependOn(&run_headless_gpu_tests.step);
+    verify_step.dependOn(&b.addRunArtifact(atlas_gpu_tests).step);
 
     // -------------------------------------------------------------------------
     // 5. `kiln-demo` — Interactive SDL3 + Headless Multi-Pass RGBA16F Viewport Demo
@@ -331,6 +444,27 @@ pub fn build(b: *std.Build) void {
     run_demo.addPassthruArgs();
     const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --verify-headless, or --ndjson)");
     demo_step.dependOn(&run_demo.step);
+
+    const live_demo = b.addExecutable(.{
+        .name = "kiln-live-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/live_mcp_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_mod },
+                .{ .name = "kiln-agent", .module = agent_mod },
+            },
+        }),
+    });
+    live_demo.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    linkDesktop(live_demo, target);
+    const install_live_demo = b.addInstallArtifact(live_demo, .{});
+    b.step("build-live-demo", "Build interactive SDL3 + kiln-agent live MCP starter").dependOn(&install_live_demo.step);
+    const run_live_demo = b.addRunArtifact(live_demo);
+    run_live_demo.step.dependOn(&install_live_demo.step);
+    run_live_demo.addPassthruArgs();
+    b.step("live-demo", "Run kiln-live-demo (interactive SDL3 window, or `-- --mcp` to attach over stdio)").dependOn(&run_live_demo.step);
 
     // -------------------------------------------------------------------------
     // 6. `zig build bench` — ReleaseFast Benchmark & Correctness Harness

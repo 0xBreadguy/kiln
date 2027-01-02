@@ -23,7 +23,15 @@ pub const MAX_SEEK_FRAMES = session_mod.MAX_SEEK_FRAMES;
 pub const MAX_SETTLE_FRAMES = session_mod.MAX_SETTLE_FRAMES;
 pub const MAX_DRAG_STEPS = session_mod.MAX_DRAG_STEPS;
 pub const MAX_ACTION_DELTA = session_mod.MAX_ACTION_DELTA;
-pub const MAX_LINE_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const HARD_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Backwards-compatible alias for `DEFAULT_MAX_LINE_BYTES`.
+pub const MAX_LINE_BYTES: usize = DEFAULT_MAX_LINE_BYTES;
+
+pub fn validateMaxLineBytes(limit: usize) error{InvalidConfig}!usize {
+    if (limit == 0 or limit > HARD_MAX_LINE_BYTES) return error.InvalidConfig;
+    return limit;
+}
 
 pub const AppCallbacks = session_mod.AppCallbacks;
 pub const BatchBegin = session_mod.BatchBegin;
@@ -44,10 +52,13 @@ pub const SessionConfig = struct {
     clear_color: [4]f32 = .{ 10.0 / 255.0, 9.0 / 255.0, 8.0 / 255.0, 1.0 },
     /// Trusted directory confining NDJSON `snapshot`/`export_frame` PNG writes (null = current working directory).
     output_dir: ?[]const u8 = null,
+    /// Maximum inbound NDJSON line length in bytes (`1..=HARD_MAX_LINE_BYTES`).
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
 
     pub fn validate(self: SessionConfig) !f32 {
         const safe_dpr = try session_mod.validateViewport(self.width, self.height, self.dpr);
         try clay_mod.validateMaxElements(self.max_elements);
+        _ = try validateMaxLineBytes(self.max_line_bytes);
         return safe_dpr;
     }
 };
@@ -61,6 +72,12 @@ pub const FrameRecorder = struct {
     sink: *std.Io.Writer,
     /// Frames written to `sink` so far.
     frames: u64 = 0,
+    /// Frames accepted into the readback ring so far (used for exact 0-based `record_ordinal`).
+    queued_frames: u64 = 0,
+    /// Frames skipped because `width`/`height` did not match the recorder ring.
+    skipped_size_mismatch: u64 = 0,
+    /// When true, a size mismatch also sets `err = error.FrameSizeMismatch`.
+    fail_on_size_mismatch: bool = false,
     /// First readback or sink error; later frames are dropped and `finish` returns it.
     err: ?anyerror = null,
 
@@ -81,26 +98,69 @@ pub const FrameRecorder = struct {
     /// another size are skipped (compare `frames` with the steps taken to detect this). Enables all color
     /// writes, the color buffer, and rasterization (so leaked GL state cannot skip redaction) and leaves scissor disabled, so
     /// GL-state-caching callers must resync (e.g. `Renderer.invalidateGlState()`).
+    /// Layout-space convenience wrapper around `captureWithMasks`. Callers that animate
+    /// private content via `Renderer.patchGroupTransform` must call `captureWithMasks` with
+    /// `Renderer.collectPrivateMaskRects` so moved private pixels are redacted.
     pub fn capture(self: *FrameRecorder, fbo: gl.GLuint, color_tex: gl.GLuint, width: i32, height: i32, dpr: f32, sem: *const semantics_mod.SemanticTree, clear_color: [4]f32) void {
-        if (self.err != null or std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) return;
+        self.captureWithMasks(fbo, color_tex, width, height, dpr, dpr, sem, clear_color, null, false);
+    }
+
+    /// `capture()` using precomputed paint-aware `masks` (e.g. from `Renderer.collectPrivateMaskRects`)
+    /// and independent per-axis canvas scales `(scale_x, scale_y)`.
+    /// When `force_redact` is true (e.g. mask collection failed), redacts the entire frame fail-closed.
+    pub fn captureWithMasks(
+        self: *FrameRecorder,
+        fbo: gl.GLuint,
+        color_tex: gl.GLuint,
+        width: i32,
+        height: i32,
+        scale_x: f32,
+        scale_y: f32,
+        sem: *const semantics_mod.SemanticTree,
+        clear_color: [4]f32,
+        masks: ?[]const renderer_mod.PrivateMaskRect,
+        force_redact: bool,
+    ) void {
+        if (self.err != null) return;
+        if (std.math.cast(usize, width) != self.ring.width or std.math.cast(usize, height) != self.ring.height) {
+            self.noteSizeMismatch();
+            return;
+        }
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
         gl_mod.selectColorBuffer(fbo);
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         gl.glDisable(gl.GL_RASTERIZER_DISCARD);
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |n| {
+        if (sem.truncated or force_redact) {
+            fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR);
+        } else if (masks) |list| {
+            for (list) |m| {
+                const col = if (m.privacy == .hidden) clear_color else REDACT_COLOR;
+                if (session_mod.boundsPhysicalRectXY(m.bounds, width, height, scale_x, scale_y)) |rect| fillRect(rect, height, col);
+            }
+        } else for (sem.nodes.items) |*n| {
             if (n.privacy == .public) continue;
-            const rect = session_mod.nodePhysicalRect(n, width, height, dpr) orelse continue;
-            fillRect(rect, height, if (n.privacy == .hidden) clear_color else REDACT_COLOR);
+            const col = if (n.privacy == .hidden) clear_color else REDACT_COLOR;
+            if (session_mod.boundsPhysicalRectXY(n.visible_bounds, width, height, scale_x, scale_y)) |rect| fillRect(rect, height, col);
         }
         gl.glDisable(gl.GL_SCISSOR_TEST);
-        self.write(self.ring.pushTextureAndPop(color_tex, fbo));
+        const popped = self.ring.pushTextureAndPop(color_tex, fbo) catch |e| {
+            self.err = e;
+            return;
+        };
+        self.queued_frames += 1;
+        self.write(popped);
     }
 
     /// Drains the in-flight frame and returns the total frames written, or the first error.
     pub fn finish(self: *FrameRecorder) !u64 {
         if (self.err == null) self.write(self.ring.flushLast());
         return self.err orelse self.frames;
+    }
+
+    fn noteSizeMismatch(self: *FrameRecorder) void {
+        self.skipped_size_mismatch += 1;
+        if (self.fail_on_size_mismatch) self.err = error.FrameSizeMismatch;
     }
 
     fn write(self: *FrameRecorder, popped: anyerror!?[]const u8) void {
@@ -132,8 +192,11 @@ pub const HeadlessDriver = struct {
     dpr: f32,
     clear_color: [4]f32,
     output_dir_fd: std.Io.Dir,
+    max_line_bytes: usize,
     /// When set, every frame the session steps (never `export_frame` renders) is captured into it.
     recorder: ?*FrameRecorder = null,
+    /// Last successfully recorded frame ordinal, or null when not recording / skipped.
+    last_record_ordinal: ?u64 = null,
 
     /// Opens and pins the output directory as a real OS directory descriptor at initialization
     /// (including `"."` when `output_dir == null`) so later `chdir()` or pathname swaps cannot
@@ -188,6 +251,7 @@ pub const HeadlessDriver = struct {
             .dpr = safe_dpr,
             .clear_color = cfg.clear_color,
             .output_dir_fd = out_dir_fd,
+            .max_line_bytes = cfg.max_line_bytes,
         };
     }
 
@@ -222,19 +286,65 @@ pub const HeadlessDriver = struct {
             .resize = resizeCb,
             .capture_png = capturePngCb,
             .probe_pixel = probePixelCb,
+            .capture_png_and_probe = capturePngAndProbeCb,
             .frame_stepped = frameSteppedCb,
+            .current_record_ordinal = recordOrdinalCb,
+            .explain_pixel = explainPixelCb,
+            .verify_paint = verifyPaintCb,
         };
+    }
+
+    fn explainPixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        const dpr = if (std.math.isFinite(self.dpr) and self.dpr > 0.0) self.dpr else 1.0;
+        const lx = (@as(f32, @floatFromInt(x)) + 0.5) / dpr;
+        const ly = (@as(f32, @floatFromInt(y)) + 0.5) / dpr;
+        var res = try self.renderer.explain(self.allocator, lx, ly, sem);
+        defer res.deinit(self.allocator);
+        try res.writeJson(writer);
+    }
+
+    fn verifyPaintCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
+        defer self.allocator.free(rgba);
+        self.applyFrameMasks(rgba, sem);
+        var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{
+            .framebuffer = .{
+                .rgba = rgba,
+                .width = self.egl.width,
+                .height = self.egl.height,
+                .clear_color = self.clear_color,
+            },
+        });
+        defer rep.deinit(self.allocator);
+        try rep.writeJson(writer);
     }
 
     fn frameSteppedCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, _: u64) void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        self.last_record_ordinal = null;
         const rec = self.recorder orelse return;
-        rec.capture(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        const before = rec.queued_frames;
+        const s = self.maskScales();
+        if (self.renderer.collectPrivateMaskRects(self.allocator, sem)) |masks| {
+            defer self.allocator.free(masks);
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, s[0], s[1], sem, self.clear_color, masks, false);
+        } else |_| {
+            rec.captureWithMasks(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, s[0], s[1], sem, self.clear_color, null, true);
+        }
+        if (rec.queued_frames > before) self.last_record_ordinal = rec.queued_frames - 1;
         self.renderer.invalidateGlState();
+    }
+
+    fn recordOrdinalCb(raw: *anyopaque) ?u64 {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        return self.last_record_ordinal;
     }
 
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        self.last_record_ordinal = null;
         self.egl.bind();
         self.renderer.render(cmds, .{
             .logical_w = self.layout_ctx.logical_w,
@@ -249,6 +359,7 @@ pub const HeadlessDriver = struct {
             .headless = true,
             .semantics = sem,
         });
+        if (self.renderer.frameTruncated()) sem.truncated = true;
     }
 
     fn viewportInfoCb(raw: *anyopaque) session_mod.ViewportInfo {
@@ -282,21 +393,79 @@ pub const HeadlessDriver = struct {
     }
 
     fn capturePngCb(raw: *anyopaque, rel_path: []const u8, sem: *const semantics_mod.SemanticTree) anyerror!void {
+        return capturePngAndProbeCb(raw, rel_path, &.{}, &.{}, sem);
+    }
+
+    fn maskScales(self: *const HeadlessDriver) [2]f32 {
+        const sx = if (self.renderer.logical_w > 0.0) @as(f32, @floatFromInt(self.egl.width)) / self.renderer.logical_w else self.dpr;
+        const sy = if (self.renderer.logical_h > 0.0) @as(f32, @floatFromInt(self.egl.height)) / self.renderer.logical_h else self.dpr;
+        return .{ sx, sy };
+    }
+
+    fn applyFrameMasks(self: *const HeadlessDriver, rgba: []u8, sem: *const semantics_mod.SemanticTree) void {
+        if (sem.truncated) {
+            session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+            return;
+        }
+        const scales = self.maskScales();
+        const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
+            session_mod.maskBoundsPixelsXY(rgba, self.egl.width, self.egl.height, 1.0, 1.0, .{
+                .x = 0,
+                .y = 0,
+                .w = @floatFromInt(self.egl.width),
+                .h = @floatFromInt(self.egl.height),
+            }, .secret, self.clear_color);
+            return;
+        };
+        defer self.allocator.free(masks);
+        for (masks) |m| {
+            session_mod.maskBoundsPixelsXY(rgba, self.egl.width, self.egl.height, scales[0], scales[1], m.bounds, m.privacy, self.clear_color);
+        }
+    }
+
+    fn capturePngAndProbeCb(
+        raw: *anyopaque,
+        rel_path: []const u8,
+        probes: []const [2]i32,
+        out_pixels: [][4]u8,
+        sem: *const semantics_mod.SemanticTree,
+    ) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         if (sem.truncated) return error.SemanticTreeTruncated;
+        if (out_pixels.len < probes.len) return error.InvalidProbeBuffer;
         try png_mod.validateSafeRelativePath(rel_path);
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);
-        session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        self.applyFrameMasks(rgba, sem);
         const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
         defer self.allocator.free(png_bytes);
         try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
+        for (probes, 0..) |pt, i| out_pixels[i] = png_mod.sampleTopDownRgba(rgba, self.egl.width, self.egl.height, pt[0], pt[1]);
     }
 
     fn probePixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree) [4]u8 {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| {
-            return masked;
+        if (sem.truncated) {
+            if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| return masked;
+        }
+        const scales = self.maskScales();
+        const masks = self.renderer.collectPrivateMaskRects(self.allocator, sem) catch {
+            const full = semantics_mod.Bounds{
+                .x = 0,
+                .y = 0,
+                .w = @floatFromInt(self.egl.width),
+                .h = @floatFromInt(self.egl.height),
+            };
+            if (session_mod.maskedBoundsPixelAtXY(x, y, self.egl.width, self.egl.height, 1.0, 1.0, full, .secret, self.clear_color)) |m| return m;
+            return .{ 0, 0, 0, 255 };
+        };
+        defer self.allocator.free(masks);
+        // Walk in reverse so later / `.hidden` masks win, matching `applyFrameMasks`.
+        var i = masks.len;
+        while (i > 0) {
+            i -= 1;
+            const m = masks[i];
+            if (session_mod.maskedBoundsPixelAtXY(x, y, self.egl.width, self.egl.height, scales[0], scales[1], m.bounds, m.privacy, self.clear_color)) |masked| return masked;
         }
         return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
     }
@@ -335,10 +504,7 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn probePixel(self: *const HeadlessDriver, x: i32, y: i32) [4]u8 {
-        if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, &self.session.semantics, self.clear_color)) |masked| {
-            return masked;
-        }
-        return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
+        return probePixelCb(@constCast(self), x, y, &self.session.semantics);
     }
 
     /// Dispatches a raw-coordinate pointer or wheel event through `AgentSession`, applying
@@ -368,7 +534,7 @@ pub const HeadlessDriver = struct {
         var out_buf: [4096]u8 = undefined;
         var in_r = std.Io.File.stdin().readerStreaming(io, &in_buf);
         var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
-        processNdjsonStream(self.allocator, &in_r.interface, &out_w.interface, self, handleCommandJson) catch |err| return switch (err) {
+        processNdjsonStreamLimited(self.allocator, &in_r.interface, &out_w.interface, self, handleCommandJson, self.max_line_bytes) catch |err| return switch (err) {
             error.ReadFailed => in_r.err orelse error.ReadFailed,
             error.WriteFailed => out_w.err orelse error.WriteFailed,
             else => err,
@@ -377,18 +543,31 @@ pub const HeadlessDriver = struct {
 };
 
 pub fn processNdjsonStream(allocator: std.mem.Allocator, stdin: *std.Io.Reader, stdout: *std.Io.Writer, ctx: anytype, comptime handle: anytype) !void {
+    return processNdjsonStreamLimited(allocator, stdin, stdout, ctx, handle, MAX_LINE_BYTES);
+}
+
+pub fn processNdjsonStreamLimited(allocator: std.mem.Allocator, stdin: *std.Io.Reader, stdout: *std.Io.Writer, ctx: anytype, comptime handle: anytype, max_line_bytes: usize) !void {
+    const limit = try validateMaxLineBytes(max_line_bytes);
     var line_w: std.Io.Writer.Allocating = .init(allocator);
     defer line_w.deinit();
     while (true) {
         line_w.clearRetainingCapacity();
         var eof = false;
-        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(MAX_LINE_BYTES + 1))) |_| {
+        if (stdin.streamDelimiterLimit(&line_w.writer, '\n', .limited(limit + 2))) |_| {
             _ = stdin.takeByte() catch |err| switch (err) {
                 error.EndOfStream => eof = true,
                 error.ReadFailed => return error.ReadFailed,
             };
-            if (eof and line_w.written().len == 0) break;
-            const trimmed = std.mem.trim(u8, line_w.written(), " \t\r\n");
+            const raw = line_w.written();
+            if (eof and raw.len == 0) break;
+            const no_cr = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+            if (no_cr.len > limit) {
+                try session_mod.writeErr(stdout, "line_too_long");
+                try stdout.flush();
+                if (eof) break;
+                continue;
+            }
+            const trimmed = std.mem.trim(u8, no_cr, " \t");
             if (trimmed.len > 0) {
                 handle(ctx, trimmed, stdout) catch |err| if (err == error.WriteFailed) return error.WriteFailed else try session_mod.writeErr(stdout, @errorName(err));
                 try stdout.flush();
@@ -465,7 +644,7 @@ test "processNdjsonStream handles EOF without newline, oversized lines, flushes,
     var r: std.Io.Reader = .fixed(in_s);
     try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
     try std.testing.expectEqual([2]usize{ 3, 4 }, .{ h.calls, h.flushes });
-    try std.testing.expectEqualStrings("ok:262144\n{\"ok\":false,\"error\":\"line_too_long\"}\n{\"ok\":false,\"error\":\"BadReq\"}\nok:5\n", h.w.buffered());
+    try std.testing.expectEqualStrings("ok:1048576\n{\"ok\":false,\"error\":\"line_too_long\"}\n{\"ok\":false,\"error\":\"BadReq\"}\nok:5\n", h.w.buffered());
     r = .fixed(in_s[big.len + 1 .. big.len + 1 + MAX_LINE_BYTES + 1]);
     h.w.end = 0;
     try processNdjsonStream(std.testing.allocator, &r, &h.w, &h, H.cb);
@@ -482,8 +661,35 @@ test "HeadlessDriver.SessionConfig exposes max_elements with parity and fail-fas
     try std.testing.expectEqual(@as(i32, 2048), gpu_cfg.max_elements);
     try std.testing.expectEqual(@as(f32, 1.0), try gpu_cfg.validate());
     try std.testing.expectEqual(@as(f32, 1.0), try (SessionConfig{ .max_elements = 8192 }).validate());
+    try std.testing.expectEqual(DEFAULT_MAX_LINE_BYTES, (SessionConfig{}).max_line_bytes);
+    try std.testing.expectError(error.InvalidConfig, (SessionConfig{ .max_line_bytes = 0 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (SessionConfig{ .max_line_bytes = HARD_MAX_LINE_BYTES + 1 }).validate());
 
     for ([_]i32{ std.math.minInt(i32), -1, 0, clay_mod.MIN_LAYOUT_ELEMENTS - 1, clay_mod.MAX_LAYOUT_ELEMENTS + 1, std.math.maxInt(i32) }) |bad| {
         try std.testing.expectError(error.InvalidMaxElements, (SessionConfig{ .max_elements = bad }).validate());
     }
+}
+
+test "FrameRecorder surfaces size mismatches without a GL context" {
+    var rec = FrameRecorder{
+        .ring = undefined,
+        .sink = undefined,
+    };
+    rec.ring.width = 8;
+    rec.ring.height = 4;
+    rec.noteSizeMismatch();
+    try std.testing.expectEqual(@as(u64, 1), rec.skipped_size_mismatch);
+    try std.testing.expect(rec.err == null);
+    rec.fail_on_size_mismatch = true;
+    rec.noteSizeMismatch();
+    try std.testing.expectEqual(@as(u64, 2), rec.skipped_size_mismatch);
+    try std.testing.expectEqual(error.FrameSizeMismatch, rec.err.?);
+}
+
+test "png.sampleTopDownRgba reads packed pixels and zeros OOB coords" {
+    const rgba = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    try std.testing.expectEqual([4]u8{ 1, 2, 3, 4 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 0, 0));
+    try std.testing.expectEqual([4]u8{ 13, 14, 15, 16 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 1, 1));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, -1, 0));
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 0 }, png_mod.sampleTopDownRgba(&rgba, 2, 2, 2, 0));
 }
