@@ -104,7 +104,8 @@ pub const CustomTool = struct {
     ctx: ?*anyopaque = null,
     handler: CustomToolHandler = unusedCustomToolHandler,
     /// Optional structured handler that can attach an inline `image/png` block via
-    /// `CustomToolOutput.attachPngBytes` or `attachCapturePng`. Preferred over `handler` when non-null.
+    /// `CustomToolOutput.attachPngBytes`, `tryAttachPngBytes` / `canFitInlinePng`, or
+    /// `attachCapturePng`. Preferred over `handler` when non-null.
     rich_handler: ?CustomToolHandlerWithOutput = null,
 };
 

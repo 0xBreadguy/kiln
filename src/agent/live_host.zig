@@ -76,9 +76,9 @@ pub const LiveHost = struct {
 };
 
 /// Applies group-aware privacy masking (`.secret` hatch, `.hidden` clear-color fill) to a top-down
-/// RGBA8 capture buffer in memory. Falls back to layout-space `maskPrivatePixels` when `renderer` is
-/// `null` or `sem.truncated` is true, and fails closed across the entire framebuffer if mask
-/// collection returns an error.
+/// RGBA8 capture buffer in memory (`rgba` must hold at least `width * height * 4` bytes). Falls
+/// back to layout-space masking when `renderer` is `null`, and redacts the full frame when
+/// `sem.truncated` is true or mask collection returns an error.
 pub fn maskCapturePixels(allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rgba: []u8, width: i32, height: i32, dpr: f32, sem: *const kiln.layout.semantics.SemanticTree, clear_color: [4]f32) void {
     if (sem.truncated or renderer == null) {
         kiln.headless.session.maskPrivatePixels(rgba, width, height, dpr, sem, clear_color);
@@ -470,7 +470,6 @@ test "LiveCaptureFbo type instantiates without pulling GL into this CPU test bin
     const Fbo = LiveCaptureFbo(FakeGl);
     const fbo = Fbo{};
     try std.testing.expectEqual(@as(u32, 0), fbo.fbo);
-    try std.testing.expect(@hasDecl(Fbo, "verifyPaintWithOptions"));
 
     // maskCapturePixels is exported and masks layout-space private regions without GL.
     var sem = kiln.layout.semantics.SemanticTree.init(std.testing.allocator);

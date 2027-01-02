@@ -189,7 +189,9 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
             while (ev) |cur| : (ev = win.pollEvent()) {
                 switch (cur) {
                     .quit => running = false,
-                    .resize => |r| backend.applySize(r.fb_w, r.fb_h, r.dpr) catch {},
+                    .resize => |r| if (backend.applySize(r.fb_w, r.fb_h, r.dpr)) |_| {
+                        session.observed = false;
+                    } else |_| {},
                     else => session.injectEvent(.{ .renderer = renderer }, cur),
                 }
             }
