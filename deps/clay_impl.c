@@ -76,6 +76,13 @@ int32_t kiln_clay_element_count(void) {
     return ctx ? ctx->layoutElements.length : 0;
 }
 
+bool kiln_clay_layout_overflowed(void) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    return ctx && (ctx->booleanWarnings.maxElementsExceeded ||
+                   ctx->booleanWarnings.maxRenderCommandsExceeded ||
+                   ctx->booleanWarnings.maxTextMeasureCacheExceeded);
+}
+
 typedef struct KilnClayAbiSizes {
     size_t element_declaration;
     size_t render_command;
@@ -111,9 +118,43 @@ void kiln_clay_abi_sizes(KilnClayAbiSizes *out) {
     out->off_err_text = offsetof(Clay_ErrorData, errorText);
 }
 
-// Resolves an element's post-layout bounding box and its enclosing Clay clip box
-// (intersected across all nested clip/scroll ancestors and the logical viewport).
-// Returns true iff `elem_id` was declared in the most recent layout pass.
+typedef struct {
+    float x0, y0, x1, y1;
+} KilnClipBounds;
+
+// Clay pushes 0 for CLAY_CLIP_TO_NONE, or one inherited scissor for an attached
+// floating root. Walk local clips first, then stop at that inherited scissor.
+static KilnClipBounds kiln_clay_clip_bounds(Clay_Context *ctx, Clay_LayoutElement *elem) {
+    KilnClipBounds clip = { 0, 0, ctx->layoutDimensions.width, ctx->layoutDimensions.height };
+    Clay_LayoutElement *base = ctx->layoutElements.internalArray;
+    uint32_t root_clip_id = elem->rootClipElementId;
+    for (int depth = 0; depth < 64; ++depth) {
+        if (elem < base || elem >= base + ctx->layoutElements.length) break;
+        int32_t idx = (int32_t)(elem - base);
+        if (idx >= ctx->layoutElementClipElementIds.length) break;
+        uint32_t clip_id = (uint32_t)Clay__int32_tArray_GetValue(&ctx->layoutElementClipElementIds, idx);
+        if (clip_id == 0 || clip_id == elem->id) break;
+        Clay_LayoutElementHashMapItem *item = Clay__GetHashMapItem(clip_id);
+        if (!item || item == &Clay_LayoutElementHashMapItem_DEFAULT ||
+            item->generation != ctx->generation + 1 || !item->layoutElement) break;
+
+        elem = item->layoutElement;
+        Clay_ClipElementConfig *config = Clay__FindElementConfigWithType(elem, CLAY__ELEMENT_CONFIG_TYPE_CLIP).clipElementConfig;
+        Clay_BoundingBox box = item->boundingBox;
+        if (!config || config->horizontal) {
+            if (box.x > clip.x0) clip.x0 = box.x;
+            if (box.x + box.width < clip.x1) clip.x1 = box.x + box.width;
+        }
+        if (!config || config->vertical) {
+            if (box.y > clip.y0) clip.y0 = box.y;
+            if (box.y + box.height < clip.y1) clip.y1 = box.y + box.height;
+        }
+        if (clip_id == root_clip_id) break;
+    }
+    return clip;
+}
+
+// Resolve a declared element and the scissors applied to it in the completed layout.
 bool kiln_clay_resolve_element_box(
     uint32_t elem_id,
     float *out_x,
@@ -126,7 +167,7 @@ bool kiln_clay_resolve_element_box(
     float *out_clip_h
 ) {
     Clay_Context *ctx = Clay_GetCurrentContext();
-    if (ctx == NULL || elem_id == 0) return false;
+    if (ctx == NULL || elem_id == 0 || ctx->booleanWarnings.maxElementsExceeded) return false;
 
     Clay_LayoutElementHashMapItem *item = Clay__GetHashMapItem(elem_id);
     if (item == NULL ||
@@ -141,42 +182,11 @@ bool kiln_clay_resolve_element_box(
     *out_w = item->boundingBox.width;
     *out_h = item->boundingBox.height;
 
-    float cx0 = 0.0f;
-    float cy0 = 0.0f;
-    float cx1 = ctx->layoutDimensions.width;
-    float cy1 = ctx->layoutDimensions.height;
-
-    Clay_LayoutElement *base = ctx->layoutElements.internalArray;
-    int32_t count = ctx->layoutElements.length;
-    Clay_LayoutElementHashMapItem *cur = item;
-    for (int depth = 0; depth < 32; depth++) {
-        if (cur->layoutElement < base || cur->layoutElement >= base + count) break;
-        int32_t idx = (int32_t)(cur->layoutElement - base);
-        if (idx < 0 || idx >= ctx->layoutElementClipElementIds.length) break;
-        uint32_t clip_id = (uint32_t)Clay__int32_tArray_GetValue(&ctx->layoutElementClipElementIds, idx);
-        if (clip_id == 0 || clip_id == cur->elementId.id) break;
-        Clay_LayoutElementHashMapItem *clip_item = Clay__GetHashMapItem(clip_id);
-        if (clip_item == NULL ||
-            clip_item == &Clay_LayoutElementHashMapItem_DEFAULT ||
-            clip_item->generation != ctx->generation + 1 ||
-            clip_item->layoutElement == NULL) {
-            break;
-        }
-        float ax0 = clip_item->boundingBox.x;
-        float ay0 = clip_item->boundingBox.y;
-        float ax1 = ax0 + clip_item->boundingBox.width;
-        float ay1 = ay0 + clip_item->boundingBox.height;
-        if (ax0 > cx0) cx0 = ax0;
-        if (ay0 > cy0) cy0 = ay0;
-        if (ax1 < cx1) cx1 = ax1;
-        if (ay1 < cy1) cy1 = ay1;
-        cur = clip_item;
-    }
-
-    *out_clip_x = cx0;
-    *out_clip_y = cy0;
-    *out_clip_w = (cx1 > cx0) ? (cx1 - cx0) : 0.0f;
-    *out_clip_h = (cy1 > cy0) ? (cy1 - cy0) : 0.0f;
+    KilnClipBounds clip = kiln_clay_clip_bounds(ctx, item->layoutElement);
+    *out_clip_x = clip.x0;
+    *out_clip_y = clip.y0;
+    *out_clip_w = clip.x1 > clip.x0 ? clip.x1 - clip.x0 : 0.0f;
+    *out_clip_h = clip.y1 > clip.y0 ? clip.y1 - clip.y0 : 0.0f;
     return true;
 }
 
@@ -215,6 +225,8 @@ static const uint32_t KILN_PAINT_FLOATING_BIT = 0x80000000u;
 int32_t kiln_clay_fill_paint_ranks(uint32_t *out_ids, uint32_t *out_ranks, int32_t capacity) {
     Clay_Context *ctx = Clay_GetCurrentContext();
     if (ctx == NULL || out_ids == NULL || out_ranks == NULL || capacity <= 0) return 0;
+    // Clay skips closing open parents on overflow, so their child arrays may be unset.
+    if (ctx->booleanWarnings.maxElementsExceeded) return 0;
 
     int32_t count = ctx->layoutElements.length;
     if (count <= 0) return 0;
@@ -263,14 +275,12 @@ int32_t kiln_clay_fill_paint_ranks(uint32_t *out_ids, uint32_t *out_ranks, int32
 
 static bool kiln_clay_element_contains_point(
     Clay_Context *ctx,
-    Clay_LayoutElement *base,
-    int32_t elem_count,
     const Clay__LayoutElementTreeRoot *root,
     int32_t idx,
     Clay_Vector2 pos,
     Clay_LayoutElementHashMapItem **out_map_item
 ) {
-    Clay_LayoutElement *elem = &base[idx];
+    Clay_LayoutElement *elem = &ctx->layoutElements.internalArray[idx];
     Clay_LayoutElementHashMapItem *map_item = Clay__GetHashMapItem(elem->id);
     *out_map_item = map_item;
     if (map_item == NULL ||
@@ -284,28 +294,8 @@ static bool kiln_clay_element_contains_point(
     box.y -= root->pointerOffset.y;
     if (!Clay__PointIsInsideRect(pos, box)) return false;
 
-    int32_t cur_idx = idx;
-    for (int depth = 0; depth < 32; ++depth) {
-        if (cur_idx < 0 || cur_idx >= ctx->layoutElementClipElementIds.length) break;
-        uint32_t clip_id = (uint32_t)Clay__int32_tArray_GetValue(&ctx->layoutElementClipElementIds, cur_idx);
-        if (clip_id == 0) break;
-        Clay_LayoutElementHashMapItem *clip_item = Clay__GetHashMapItem(clip_id);
-        if (clip_item == NULL ||
-            clip_item == &Clay_LayoutElementHashMapItem_DEFAULT ||
-            clip_item->generation != ctx->generation + 1 ||
-            clip_item->layoutElement == NULL) {
-            break;
-        }
-        if (!Clay__PointIsInsideRect(pos, clip_item->boundingBox)) return false;
-        // Floating roots scissor only to `root->clipElementId` (`clay.h:2711`, `3965`),
-        // never intersecting clips outside the floating root.
-        if (root->clipElementId != 0 && clip_id == root->clipElementId) break;
-        if (clip_item->layoutElement < base || clip_item->layoutElement >= base + elem_count) break;
-        int32_t next_idx = (int32_t)(clip_item->layoutElement - base);
-        if (next_idx == cur_idx) break;
-        cur_idx = next_idx;
-    }
-    return true;
+    KilnClipBounds clip = kiln_clay_clip_bounds(ctx, elem);
+    return pos.x >= clip.x0 && pos.x <= clip.x1 && pos.y >= clip.y0 && pos.y <= clip.y1;
 }
 
 // Pure read-only z-ordered Clay hit test without mutating `pointerInfo`, `pointerOverIds`,
@@ -328,7 +318,7 @@ bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
 
         bool found_in_root = false;
         Clay_LayoutElementHashMapItem *root_item = NULL;
-        if (kiln_clay_element_contains_point(ctx, base, elem_count, root, root_idx, pos, &root_item)) {
+        if (kiln_clay_element_contains_point(ctx, root, root_idx, pos, &root_item)) {
             found_in_root = true;
             if (root_item->elementId.id == elem_id || root_item->idAlias == elem_id) return true;
         }
@@ -347,7 +337,7 @@ bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
             if (child_idx < 0 || child_idx >= elem_count) continue;
 
             Clay_LayoutElementHashMapItem *child_item = NULL;
-            if (kiln_clay_element_contains_point(ctx, base, elem_count, root, child_idx, pos, &child_item)) {
+            if (kiln_clay_element_contains_point(ctx, root, child_idx, pos, &child_item)) {
                 found_in_root = true;
                 if (child_item->elementId.id == elem_id || child_item->idAlias == elem_id) return true;
             }

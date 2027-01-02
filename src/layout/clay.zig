@@ -250,6 +250,7 @@ const KilnMeasureTextFlatFn = *const fn (
 extern fn kiln_clay_set_measure_text_flat(fn_ptr: KilnMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_release_context(ctx: ?*anyopaque) callconv(.c) void;
 extern fn kiln_clay_element_count() callconv(.c) i32;
+extern fn kiln_clay_layout_overflowed() callconv(.c) bool;
 extern fn kiln_clay_element_index(elem_id: u32) callconv(.c) i32;
 extern fn kiln_clay_fill_paint_ranks(out_ids: [*]u32, out_ranks: [*]u32, capacity: i32) callconv(.c) i32;
 extern fn kiln_clay_point_hits_element(elem_id: u32, x: f32, y: f32) callconv(.c) bool;
@@ -329,6 +330,18 @@ var clay_init_mutex: struct {
 } = .{};
 
 fn clayErrorHandler(err: c.Clay_ErrorData) callconv(.c) void {
+    if (err.userData) |data| {
+        const ctx: *LayoutContext = @ptrCast(@alignCast(data));
+        ctx.last_error_type = err.errorType;
+        switch (err.errorType) {
+            c.CLAY_ERROR_TYPE_ARENA_CAPACITY_EXCEEDED,
+            c.CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED,
+            c.CLAY_ERROR_TYPE_TEXT_MEASUREMENT_CAPACITY_EXCEEDED,
+            c.CLAY_ERROR_TYPE_INTERNAL_ERROR,
+            => ctx.layout_truncated = true,
+            else => {},
+        }
+    }
     const t: usize = @intCast(err.errorType);
     if (t < clay_error_logged.len and !clay_error_logged[t].swap(true, .acq_rel)) {
         const len: usize = if (err.errorText.length > 0) @intCast(err.errorText.length) else 0;
@@ -366,6 +379,8 @@ pub const LayoutContext = struct {
     frame_arena: std.heap.ArenaAllocator,
     logical_w: f32,
     logical_h: f32,
+    layout_truncated: bool = false,
+    last_error_type: ?c.Clay_ErrorType = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -403,7 +418,7 @@ pub const LayoutContext = struct {
         const ctx = c.Clay_Initialize(
             arena,
             .{ .width = self.logical_w, .height = self.logical_h },
-            .{ .errorHandlerFunction = clayErrorHandler, .userData = null },
+            .{ .errorHandlerFunction = clayErrorHandler, .userData = self },
         ) orelse return error.ClayInitFailed;
         self.clay_ctx = ctx;
 
@@ -436,6 +451,8 @@ pub const LayoutContext = struct {
     }
 
     pub fn beginLayout(self: *LayoutContext) void {
+        self.layout_truncated = false;
+        self.last_error_type = null;
         _ = self.frame_arena.reset(.retain_capacity);
         self.makeCurrent();
         c.Clay_SetLayoutDimensions(.{ .width = self.logical_w, .height = self.logical_h });
@@ -445,6 +462,17 @@ pub const LayoutContext = struct {
     pub fn endLayout(self: *LayoutContext) c.Clay_RenderCommandArray {
         self.makeCurrent();
         return c.Clay_EndLayout();
+    }
+
+    /// True if Clay hit a capacity limit or internal error since beginLayout().
+    pub fn isTruncated(self: *LayoutContext) bool {
+        self.makeCurrent();
+        return self.layout_truncated or kiln_clay_layout_overflowed();
+    }
+
+    /// Most recent Clay error in this frame, including non-truncating diagnostics.
+    pub fn lastError(self: *const LayoutContext) ?c.Clay_ErrorType {
+        return self.last_error_type;
     }
 
     pub fn elementCount(self: *LayoutContext) i32 {
@@ -482,7 +510,7 @@ pub const LayoutContext = struct {
     }
 
     /// Resolves `elem_id` from the most recent completed layout pass together with its
-    /// enclosing nested Clay clip/scroll bounds intersected with the logical viewport.
+    /// active scissor axes intersected with the logical viewport.
     /// Returns `null` if `elem_id` was not declared in the current layout frame.
     pub fn resolveElementBox(self: *LayoutContext, elem_id: c.Clay_ElementId) ?ResolvedBox {
         self.makeCurrent();
@@ -665,6 +693,117 @@ test "floating elements with percent sizing size from their attach parent" {
     try std.testing.expect(data.found);
     try std.testing.expectApproxEqAbs(@as(f32, 200.0), data.boundingBox.width, 0.5);
     try std.testing.expectApproxEqAbs(@as(f32, 75.0), data.boundingBox.height, 0.5);
+}
+
+test "attached floating trees inherit only the nearest scissor and its enabled axis" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, testMeasure, null);
+    defer ctx.deinit();
+
+    for ([_]bool{ true, false }) |horizontal| {
+        ctx.beginLayout();
+        openElement(.{
+            .id = id("outer"),
+            .layout = .{ .sizing = .{ .width = sizingFixed(40), .height = sizingFixed(40) } },
+            .clip = .{ .horizontal = true, .vertical = true },
+        });
+        openElement(.{
+            .id = id("inner"),
+            .layout = .{ .sizing = .{ .width = sizingFixed(120), .height = sizingFixed(120) } },
+            .clip = .{ .horizontal = horizontal, .vertical = !horizontal },
+        });
+        const size = c.Clay_Sizing{ .width = sizingFixed(160), .height = sizingFixed(160) };
+        openElement(.{
+            .id = id("popup"),
+            .layout = .{ .sizing = size },
+            .floating = .{ .attachTo = c.CLAY_ATTACH_TO_PARENT, .clipTo = c.CLAY_CLIP_TO_ATTACHED_PARENT, .zIndex = 5 },
+        });
+        openElement(.{ .id = id("content"), .layout = .{ .sizing = size }, .backgroundColor = rgba(10, 20, 30, 255) });
+        for (0..4) |_| closeElement();
+        const commands = ctx.endLayout();
+        var starts: usize = 0;
+        for (commands.internalArray[0..@intCast(commands.length)]) |cmd| {
+            if (cmd.zIndex != 5 or cmd.commandType != c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) continue;
+            starts += 1;
+            try std.testing.expectEqual(horizontal, cmd.renderData.clip.horizontal);
+            try std.testing.expectEqual(!horizontal, cmd.renderData.clip.vertical);
+            try std.testing.expectEqual(@as(f32, 120), cmd.boundingBox.width);
+        }
+        try std.testing.expectEqual(1, starts);
+        for ([_]c.Clay_ElementId{ id("popup"), id("content") }) |target| {
+            const box = ctx.resolveElementBox(target).?;
+            try std.testing.expectEqual(@as(f32, if (horizontal) 120 else 400), box.clip_w);
+            try std.testing.expectEqual(@as(f32, if (horizontal) 300 else 120), box.clip_h);
+            try std.testing.expect(ctx.pointHitsElement(target.id, 90, 90));
+            try std.testing.expectEqual(horizontal, ctx.pointHitsElement(target.id, 90, 140));
+            try std.testing.expectEqual(!horizontal, ctx.pointHitsElement(target.id, 140, 90));
+        }
+    }
+}
+
+test "clip walk reaches the outermost of 64 nested containers" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{}, testMeasure, null);
+    defer ctx.deinit();
+    ctx.beginLayout();
+    for (0..64) |i| {
+        openElement(.{
+            .id = idIndexed("panel", @intCast(i)),
+            .layout = .{ .sizing = .{ .width = sizingFixed(if (i == 0) 30 else 100), .height = sizingFixed(100) } },
+            .clip = .{ .horizontal = true },
+        });
+    }
+    const target = id("deep");
+    openElement(.{ .id = target, .layout = .{ .sizing = .{ .width = sizingFixed(100), .height = sizingFixed(100) } } });
+    for (0..65) |_| closeElement();
+    _ = ctx.endLayout();
+    try std.testing.expect(!ctx.isTruncated());
+    try std.testing.expectEqual(@as(f32, 30), ctx.resolveElementBox(target).?.clip_w);
+    try std.testing.expect(ctx.pointHitsElement(target.id, 20, 20));
+    try std.testing.expect(!ctx.pointHitsElement(target.id, 50, 20));
+}
+
+test "Clay render command overflow and diagnostics belong to the current layout context" {
+    const small = try LayoutContext.init(std.testing.allocator, .{ .max_elements = 16 }, testMeasure, null);
+    defer small.deinit();
+    const other = try LayoutContext.init(std.testing.allocator, .{}, testMeasure, null);
+    defer other.deinit();
+    small.beginLayout();
+    for (0..8) |i| {
+        openElement(.{ .id = idIndexed("clip", @intCast(i)), .clip = .{ .vertical = true } });
+        closeElement();
+    }
+    _ = small.endLayout();
+    other.beginLayout();
+    for (0..2) |_| {
+        openElement(.{ .id = id("duplicate") });
+        closeElement();
+    }
+    _ = other.endLayout();
+    try std.testing.expect(small.isTruncated());
+    try std.testing.expectEqual(c.CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED, small.lastError().?);
+    try std.testing.expect(!other.isTruncated());
+    try std.testing.expectEqual(c.CLAY_ERROR_TYPE_DUPLICATE_ID, other.lastError().?);
+    small.beginLayout();
+    try std.testing.expect(!small.isTruncated());
+    try std.testing.expectEqual(null, small.lastError());
+    _ = small.endLayout();
+}
+
+test "text measurement overflow clears before measuring the next valid frame" {
+    const ctx = try LayoutContext.init(std.testing.allocator, .{ .max_elements = 16 }, testMeasure, null);
+    defer ctx.deinit();
+    ctx.beginLayout();
+    text("one two three four five six seven eight nine ten " ++
+        "one two three four five six seven eight nine ten " ++
+        "one two three four five six seven eight nine ten eleven twelve", .{ .fontSize = 12 });
+    _ = ctx.endLayout();
+    try std.testing.expect(ctx.isTruncated());
+    try std.testing.expectEqual(c.CLAY_ERROR_TYPE_TEXT_MEASUREMENT_CAPACITY_EXCEEDED, ctx.lastError().?);
+
+    ctx.beginLayout();
+    text("valid", .{ .fontSize = 12 });
+    try std.testing.expect(ctx.endLayout().length > 0);
+    try std.testing.expect(!ctx.isTruncated());
+    try std.testing.expectEqual(null, ctx.lastError());
 }
 
 test "LayoutContext supports concurrent multi-threaded layout sessions via thread-local Clay context" {

@@ -127,7 +127,7 @@ pub const ResolvedNode = struct {
     value: []const u8,
     /// Unclipped Clay (or projected viewport) bounding box in logical coordinates.
     bounds: Bounds,
-    /// Intersection of `bounds` with all enclosing Clay clip/scroll containers and the viewport.
+    /// Intersection of `bounds` with the active Clay scissor axes and the viewport.
     visible_bounds: Bounds,
     visible: bool,
     clipped: bool,
@@ -308,7 +308,7 @@ pub const SemanticTree = struct {
     /// Number of nodes already present in `nodes` when `resolve()` ran, so `viewportWriter()`
     /// does not treat pre-resolve rank-0 nodes as painting above ranked Clay elements.
     pre_resolve_len: usize = 0,
-    /// Set to `true` whenever any arena allocation in this frame's semantic tree fails
+    /// Set to `true` when Clay truncates the layout or a semantic arena allocation fails
     /// (`dupe`, `annotate`, `resolve`, `appendResolved`, `SemanticWriter.emit`).
     /// Reset to `false` on `reset()`. Privacy-sensitive capture/probe paths fail closed while `true`.
     truncated: bool = false,
@@ -509,6 +509,7 @@ pub const SemanticTree = struct {
     /// Resolves all pending Clay annotations against post-layout bounding boxes, nested Clay
     /// scissor/scroll clip ancestors, and exact Clay `zIndex` + tree pre-order paint order.
     pub fn resolve(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
+        if (layout.isTruncated()) self.truncated = true;
         self.capturePaintRanks(layout);
         self.pre_resolve_len = self.nodes.items.len;
         const pending_len = self.pending.items.len;
@@ -896,6 +897,122 @@ test "SemanticTree resolves Clay bounds and emits clean JSON" {
     defer std.testing.allocator.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"id\":\"export.render_4k\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"actions\":[\"click\"]") != null);
+}
+
+test "unclipped floating secrets escape the parent scissor but retain local clips" {
+    const session = @import("../headless/session.zig");
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, dummyMeasure, null);
+    defer layout.deinit();
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    layout.beginLayout();
+    clay_mod.openElement(.{
+        .id = clay_mod.id("parent"),
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(40) } },
+        .clip = .{ .horizontal = true, .vertical = true },
+    });
+    const popup = clay_mod.id("popup");
+    clay_mod.openElement(.{
+        .id = popup,
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(150), .height = clay_mod.sizingFixed(80) } },
+        .floating = .{ .attachTo = clay.CLAY_ATTACH_TO_PARENT, .clipTo = clay.CLAY_CLIP_TO_NONE, .offset = .{ .x = 90, .y = 80 }, .zIndex = 1 },
+    });
+    tree.annotate(popup, .{ .id = "popup", .role = .dialog, .privacy = .secret });
+    const child = testFixed("child", 50, 80);
+    tree.annotate(child, .{ .id = "child", .role = .input, .privacy = .secret, .actions = .{ .click = true } });
+    clay_mod.closeElement();
+    clay_mod.openElement(.{
+        .id = clay_mod.id("local"),
+        .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(30) } },
+        .clip = .{ .vertical = true },
+    });
+    const field = testFixed("field", 100, 80);
+    tree.annotate(field, .{ .id = "field", .role = .input, .privacy = .secret, .actions = .{ .click = true } });
+    for (0..4) |_| clay_mod.closeElement();
+    _ = layout.endLayout();
+    tree.resolve(layout);
+
+    try std.testing.expect(!tree.truncated);
+    for ([_]clay.Clay_ElementId{ popup, child }) |target| {
+        const box = layout.resolveElementBox(target).?;
+        try std.testing.expectEqual(@as(f32, 400), box.clip_w);
+        try std.testing.expectEqual(@as(f32, 300), box.clip_h);
+        try std.testing.expect(layout.pointHitsElement(target.id, 100, 120));
+    }
+    const node = tree.find("popup").?;
+    try std.testing.expect(node.visible and !node.clipped);
+    try std.testing.expectEqual([4]usize{ 180, 160, 480, 320 }, session.nodePhysicalRect(node.*, 800, 600, 2).?);
+    try std.testing.expectEqualStrings("child", tree.hitTest(100, 120).?.id);
+    const local = tree.find("field").?;
+    try std.testing.expect(local.visible and local.clipped);
+    try std.testing.expectEqual([4]usize{ 280, 160, 480, 220 }, session.nodePhysicalRect(local.*, 800, 600, 2).?);
+    try std.testing.expect(layout.pointHitsElement(field.id, 160, 100));
+    try std.testing.expect(!layout.pointHitsElement(field.id, 160, 120));
+    try std.testing.expect(tree.hitTest(160, 120) == null);
+}
+
+test "single-axis semantic clips leave overflow on the other axis visible and interactive" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 400, .height = 300 }, dummyMeasure, null);
+    defer layout.deinit();
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    for ([_]bool{ true, false }) |horizontal| {
+        tree.reset();
+        layout.beginLayout();
+        clay_mod.openElement(.{
+            .id = clay_mod.id("clip"),
+            .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(100), .height = clay_mod.sizingFixed(100) } },
+            .clip = .{ .horizontal = horizontal, .vertical = !horizontal },
+        });
+        const target = testFixed("target", 160, 160);
+        tree.annotate(target, .{ .id = "target", .role = .button, .actions = .{ .click = true } });
+        clay_mod.closeElement();
+        clay_mod.closeElement();
+        _ = layout.endLayout();
+        tree.resolve(layout);
+
+        const node = tree.find("target").?;
+        try std.testing.expect(node.visible and node.clipped);
+        try std.testing.expectEqual(@as(f32, if (horizontal) 100 else 160), node.visible_bounds.w);
+        try std.testing.expectEqual(@as(f32, if (horizontal) 160 else 100), node.visible_bounds.h);
+        try std.testing.expectEqual(horizontal, tree.hitTest(50, 130) != null);
+        try std.testing.expectEqual(!horizontal, tree.hitTest(130, 50) != null);
+        try std.testing.expectEqual(horizontal, layout.pointHitsElement(target.id, 50, 130));
+        try std.testing.expectEqual(!horizontal, layout.pointHitsElement(target.id, 130, 50));
+    }
+}
+
+test "element overflow truncates semantics even without annotations and the next frame resolves fresh IDs" {
+    const layout = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .max_elements = 16 }, dummyMeasure, null);
+    defer layout.deinit();
+    var tree = SemanticTree.init(std.testing.allocator);
+    defer tree.deinit();
+
+    layout.beginLayout();
+    for (0..20) |i| {
+        clay_mod.openElement(.{ .id = clay_mod.idIndexed("item", @intCast(i)) });
+        clay_mod.closeElement();
+    }
+    // The element warning is already set before EndLayout reports the error.
+    try std.testing.expect(layout.isTruncated());
+    _ = layout.endLayout();
+    tree.resolve(layout);
+    try std.testing.expect(layout.isTruncated() and tree.truncated);
+    try std.testing.expectEqual(clay.CLAY_ERROR_TYPE_ELEMENTS_CAPACITY_EXCEEDED, layout.lastError().?);
+
+    tree.reset();
+    layout.beginLayout();
+    try std.testing.expect(!layout.isTruncated());
+    try std.testing.expectEqual(null, layout.lastError());
+    const target = testFixed("fresh", 80, 40);
+    tree.annotate(target, .{ .id = "fresh", .role = .button, .actions = .{ .click = true } });
+    clay_mod.closeElement();
+    _ = layout.endLayout();
+    tree.resolve(layout);
+    try std.testing.expect(!layout.isTruncated() and !tree.truncated);
+    try std.testing.expectEqualStrings("fresh", tree.hitTest(20, 20).?.id);
 }
 
 test "SemanticTree intersects nested Clay clip/scroll containers for visible and hitTest" {
@@ -1428,6 +1545,7 @@ test "SemanticTree paint-order resolution and canRouteToViewportElement handle a
                 .clipTo = clay.CLAY_CLIP_TO_ATTACHED_PARENT,
             },
         });
+        tree.annotate(float_ov, .{ .id = "clip.float", .role = .panel, .privacy = .secret });
         clay_mod.closeElement();
         clay_mod.closeElement();
         clay_mod.closeElement();
@@ -1436,6 +1554,9 @@ test "SemanticTree paint-order resolution and canRouteToViewportElement handle a
         _ = layout.endLayout();
         tree.resolve(layout);
 
+        const secret = tree.find("clip.float").?;
+        try std.testing.expect(secret.visible and !secret.clipped);
+        try std.testing.expectEqual(@as(f32, 180), secret.visible_bounds.w);
         try std.testing.expect(!layout.pointHitsElement(vp_id.id, 150, 30));
         try std.testing.expect(!tree.canRouteToViewportElement(layout, vp_id.id, 150, 30));
     }
