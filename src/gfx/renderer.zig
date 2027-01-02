@@ -36,6 +36,9 @@ const host_mod = @import("../host/host.zig");
 /// Matches Clay's scroll container cap, the deepest nesting its own clip elements can produce.
 const SCISSOR_STACK_MAX: usize = 64;
 const FRAME_RING_SLOTS: usize = 3;
+/// Uniform buffer ring depth for clip/group tables so back-to-back updates never stall on
+/// drivers that sync `glBufferSubData` against in-flight GPU frames (notably macOS GL-on-Metal).
+const UBO_RING_SLOTS: usize = 8;
 /// Textures per instanced image draw (GL units `1..8`); unit 0 belongs to the text atlas.
 const IMAGE_SLOTS: usize = shaders.IMAGE_TEXTURE_SLOTS;
 const TEXTURE_UNITS: usize = 1 + IMAGE_SLOTS;
@@ -90,6 +93,65 @@ const ImageInstance = extern struct {
 comptime {
     if (@sizeOf(ImageInstance) != 56) @compileError("ImageInstance must stay exactly 56 bytes");
 }
+
+/// Ring of full-size uniform buffers with per-slot dirty tracking so each update rotates
+/// onto an unreferenced buffer while still uploading only the changed byte range.
+const UboRing = struct {
+    bufs: [UBO_RING_SLOTS]gl.GLuint = @splat(0),
+    dirty: [UBO_RING_SLOTS]frame_tables.DirtyRange = @splat(.{}),
+    idx: usize = 0,
+
+    fn init(self: *UboRing, initial: anytype) void {
+        gl.glGenBuffers(UBO_RING_SLOTS, &self.bufs);
+        for (self.bufs) |ubo| {
+            gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, ubo);
+            gl.glBufferData(gl.GL_UNIFORM_BUFFER, TABLE_BYTES, initial, gl.GL_DYNAMIC_DRAW);
+        }
+        self.dirty = @splat(.{});
+        self.idx = 0;
+    }
+
+    fn deinit(self: *UboRing) void {
+        if (self.bufs[0] != 0) gl.glDeleteBuffers(UBO_RING_SLOTS, &self.bufs);
+        self.bufs = @splat(0);
+    }
+
+    fn current(self: *const UboRing) gl.GLuint {
+        return self.bufs[self.idx];
+    }
+
+    fn sync(
+        self: *UboRing,
+        binding: gl.GLuint,
+        pending: frame_tables.DirtyRange,
+        entries: anytype,
+        base_index: u32,
+    ) usize {
+        if (!pending.any()) return 0;
+        for (&self.dirty) |*d| {
+            if (!d.any()) {
+                d.* = pending;
+            } else {
+                d.lo = @min(d.lo, pending.lo);
+                d.hi = @max(d.hi, pending.hi);
+            }
+        }
+        self.idx = (self.idx + 1) % UBO_RING_SLOTS;
+        var slot_dirty = self.dirty[self.idx];
+        self.dirty[self.idx] = .{};
+        const ubo = self.bufs[self.idx];
+        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding, ubo);
+        const max_hi = base_index + @as(u32, @intCast(entries.len));
+        slot_dirty.hi = @min(slot_dirty.hi, max_hi);
+        if (slot_dirty.lo < base_index) slot_dirty.lo = base_index;
+        if (!slot_dirty.any()) return 0;
+        const Elem = std.meta.Elem(@TypeOf(entries));
+        const bytes = std.mem.sliceAsBytes(entries[slot_dirty.lo - base_index .. slot_dirty.hi - base_index]);
+        // `glBindBufferBase` already binds `ubo` to the generic `GL_UNIFORM_BUFFER` target.
+        gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, @intCast(slot_dirty.lo * @sizeOf(Elem)), @intCast(bytes.len), bytes.ptr);
+        return bytes.len;
+    }
+};
 
 /// One instanced image draw: a span of `ImageInstance`s and the textures its slots refer to.
 const ImageGroup = struct {
@@ -573,8 +635,8 @@ pub const Renderer = struct {
     text_vao: gl.GLuint = 0,
     rect_vao: gl.GLuint = 0,
     image_vao: gl.GLuint = 0,
-    clip_ubo: gl.GLuint = 0,
-    group_ubo: gl.GLuint = 0,
+    clip_ubos: UboRing = .{},
+    group_ubos: UboRing = .{},
 
     // Frame tables addressed by every instance's `meta`
     owners: frame_tables.FrameOwnerTable = .{},
@@ -774,14 +836,11 @@ pub const Renderer = struct {
         return self;
     }
 
-    /// Creates the two full-size uniform buffers and points the built-in programs' blocks at them.
+    /// Creates the two uniform buffer rings and points the built-in programs' blocks at them.
     fn initFrameTables(self: *Renderer) void {
         const clips: [frame_tables.MAX_GPU_CLIPS]frame_tables.ClipEntry = @splat(.{});
-        inline for (.{ .{ &self.clip_ubo, &clips }, .{ &self.group_ubo, &self.groups.entries } }) |t| {
-            gl.glGenBuffers(1, t[0]);
-            gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, t[0].*);
-            gl.glBufferData(gl.GL_UNIFORM_BUFFER, TABLE_BYTES, t[1], gl.GL_DYNAMIC_DRAW);
-        }
+        self.clip_ubos.init(&clips);
+        self.group_ubos.init(&self.groups.entries);
         for ([_]gl.GLuint{ self.prog_sdf_rect, self.prog_text, self.prog_image }) |prog| {
             inline for (.{
                 .{ shaders.CLIP_BLOCK_NAME, shaders.CLIP_BLOCK_BINDING },
@@ -820,9 +879,8 @@ pub const Renderer = struct {
             }
             if (self.quad_vbo != 0) gl.glDeleteBuffers(1, &self.quad_vbo);
             if (self.frame_vbos[0] != 0) gl.glDeleteBuffers(FRAME_RING_SLOTS, &self.frame_vbos);
-            inline for (.{ &self.clip_ubo, &self.group_ubo }) |ubo| {
-                if (ubo.* != 0) gl.glDeleteBuffers(1, ubo);
-            }
+            self.clip_ubos.deinit();
+            self.group_ubos.deinit();
             inline for (.{ &self.quad_vao, &self.text_vao, &self.rect_vao, &self.image_vao }) |vao| {
                 if (vao.* != 0) gl.glDeleteVertexArrays(1, vao);
             }
@@ -877,8 +935,8 @@ pub const Renderer = struct {
         gl_mod.resetPolygonMode();
         gl.glEnable(gl.GL_BLEND);
         gl.glBlendEquation(gl.GL_FUNC_ADD);
-        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, shaders.CLIP_BLOCK_BINDING, self.clip_ubo);
-        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, shaders.GROUP_BLOCK_BINDING, self.group_ubo);
+        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, shaders.CLIP_BLOCK_BINDING, self.clip_ubos.current());
+        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, shaders.GROUP_BLOCK_BINDING, self.group_ubos.current());
         self.invalidateGlState();
         self.setPremulBlend(false);
         self.blend_enabled = true;
@@ -2884,7 +2942,7 @@ pub const Renderer = struct {
         return layout;
     }
 
-    /// Brings the clip and group uniform buffers up to date, touching only entries that changed.
+    /// Brings the clip and group uniform buffer rings up to date, touching only changed ranges.
     fn uploadFrameTables(self: *Renderer, uploads: FrameUploads) void {
         const clip_end = @min(self.clips.len(), self.gpu_clip_limit);
         const clips: frame_tables.DirtyRange = switch (uploads.clips) {
@@ -2893,18 +2951,14 @@ pub const Renderer = struct {
             .all => .{ .lo = 1, .hi = clip_end },
         };
         // The list leaves out the constant entry 0, which is written once at init.
-        if (clips.any()) self.uploadTable(self.clip_ubo, clips.lo, std.mem.sliceAsBytes(self.clips.entries.items[clips.lo - 1 .. clips.hi - 1]));
+        const clip_bytes = self.clip_ubos.sync(shaders.CLIP_BLOCK_BINDING, clips, self.clips.entries.items, 1);
         if (uploads.clips != .none) self.clips.dirty = .{};
-        const groups = self.groups.dirty;
-        if (!uploads.groups or !groups.any()) return;
-        self.uploadTable(self.group_ubo, groups.lo, std.mem.sliceAsBytes(self.groups.entries[groups.lo..groups.hi]));
-        self.groups.dirty = .{};
-    }
-
-    fn uploadTable(self: *Renderer, ubo: gl.GLuint, first: u32, bytes: []const u8) void {
-        gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, ubo);
-        gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, @intCast(first * @sizeOf(frame_tables.ClipEntry)), @intCast(bytes.len), bytes.ptr);
-        if (self.diagnostics) |d| d.uploaded_ubo_bytes += bytes.len;
+        var group_bytes: usize = 0;
+        if (uploads.groups and self.groups.dirty.any()) {
+            group_bytes = self.group_ubos.sync(shaders.GROUP_BLOCK_BINDING, self.groups.dirty, &self.groups.entries, 0);
+            self.groups.dirty = .{};
+        }
+        if (self.diagnostics) |d| d.uploaded_ubo_bytes += clip_bytes + group_bytes;
     }
 
     /// `skip_textured` drops the draws that name cached textures, for a replay after those changed.
