@@ -53,24 +53,19 @@ fn fitTextReference(allocator: std.mem.Allocator, atlas: *const text.atlas.TextA
     while (sz > min_size and atlas.measureText(s, font_id, sz, 0).width > max_w) sz -= @min(2, sz - min_size);
     if (atlas.measureText(s, font_id, sz, 0).width <= max_w) return .{ .text = s, .size = sz };
 
-    var ellipsis = atlas.lineMeasure(font_id, sz, 0);
-    ellipsis.extend("\u{2026}");
-    var line = atlas.lineMeasure(font_id, sz, 0);
+    // Measure every candidate as the whole string it would return.
+    var best: []const u8 = "\u{2026}";
     var end: usize = 0;
     while (end < s.len) {
-        const next = @min(s.len, end + (std.unicode.utf8ByteSequenceLength(s[end]) catch 1));
-        line.extend(s[end..next]);
-        if (!(@ceil(@max(line.advance + ellipsis.advance, 0.0)) <= max_w)) break;
-        end = next;
+        const start = end;
+        _ = text.atlas.TextAtlas.nextCodepointSafe(s, &end);
+        if ((std.unicode.utf8ByteSequenceLength(s[start]) catch 1) > s.len - start) break;
+        const candidate = try std.mem.concat(allocator, u8, &.{ s[0..end], "\u{2026}" });
+        if (!(atlas.measureText(candidate, font_id, sz, 0).width <= max_w)) break;
+        const dangling = std.mem.endsWith(u8, s[0..end], "\u{00B7}") or std.mem.findScalar(u8, " ,:-", s[end - 1]) != null;
+        if (!dangling) best = candidate;
     }
-    while (end > 0) {
-        if (std.mem.endsWith(u8, s[0..end], "\u{00B7}")) {
-            end -= 2;
-        } else if (std.mem.findScalar(u8, " ,:-", s[end - 1]) != null) {
-            end -= 1;
-        } else break;
-    }
-    return .{ .text = try std.mem.concat(allocator, u8, &.{ s[0..end], "\u{2026}" }), .size = sz };
+    return .{ .text = best, .size = sz };
 }
 
 fn expectFitMatchesReference(arena: *std.heap.ArenaAllocator, atlas: *const text.atlas.TextAtlas, s: []const u8, font_id: u16, size: u16, min_size: u16, max_w: f32) !void {
@@ -81,6 +76,8 @@ fn expectFitMatchesReference(arena: *std.heap.ArenaAllocator, atlas: *const text
     errdefer std.debug.print("fitText(\"{s}\", font={d}, size={d}, min={d}, max_w={d})\n", .{ s, font_id, size, min_size, max_w });
     try std.testing.expectEqual(want.size, got.size);
     try std.testing.expectEqualStrings(want.text, got.text);
+    if (atlas.measureText("\u{2026}", font_id, got.size, 0).width <= max_w)
+        try std.testing.expect(atlas.measureText(got.text, font_id, got.size, 0).width <= max_w);
 }
 
 /// Sweeps every width where a shrink candidate starts or stops fitting, plus a coarse grid below that.
@@ -184,6 +181,72 @@ test "fitText pins sizes, UTF-8 boundaries, and trailing punctuation trimming" {
     // Allocation failure still yields a drawable ellipsis.
     const oom = text.wrap.fitText(std.testing.failing_allocator, atlas, title, 1, 14, 14, 30.0);
     try std.testing.expectEqualStrings("\u{2026}", oom.text);
+}
+
+test "wrapWords lines never measure wider than a fractional max_w" {
+    const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    const prose = "AVAVA To. Ty, WAVE \u{2014} Caf\u{00E9} \u{0141}\u{00F3}d\u{017A} is a compact GPU UI micro-engine, built for native speed.";
+    var widest_word: [3]f32 = @splat(0);
+    for (&widest_word, 0..) |*w, font_id| {
+        var it = std.mem.tokenizeScalar(u8, prose, ' ');
+        while (it.next()) |word| w.* = @max(w.*, atlas.measureText(word, @intCast(font_id), 15, 0).width);
+    }
+    var lines: [32][]const u8 = undefined;
+    for (widest_word, 0..) |min_w, font_id| for (0..400) |i| {
+        const max_w = min_w + @as(f32, @floatFromInt(i)) * 0.37;
+        for ([_]u16{ 14, 15 }) |size| {
+            const res = text.wrap.wrapWords(atlas, prose, @intCast(font_id), size, max_w, &lines);
+            try std.testing.expect(!res.overflow);
+            for (lines[0..res.count]) |l| try std.testing.expect(atlas.measureText(l, @intCast(font_id), size, 0).width <= max_w);
+        }
+    };
+}
+
+test "pickFaceForDpr draws from denser faces without moving layout or losing glyphs" {
+    const full = try text.atlas.TextAtlas.init(std.testing.allocator, @embedFile("full_atlas"), .{ .upload = false });
+    defer full.deinit();
+    const subset = try text.atlas.TextAtlas.init(std.testing.allocator, @embedFile("subset_atlas"), .{ .upload = false });
+    defer subset.deinit();
+
+    // 16 px at 2x and 4x lands on the 32 and 64 px faces; 1.5x prefers shrinking 32 over stretching 16.
+    for ([_]struct { dpr: f32, px: f32 }{
+        .{ .dpr = 1, .px = 16 },  .{ .dpr = 1.5, .px = 32 }, .{ .dpr = 2, .px = 32 },                 .{ .dpr = 4, .px = 64 },
+        .{ .dpr = 16, .px = 64 }, .{ .dpr = 0, .px = 16 },   .{ .dpr = std.math.nan(f32), .px = 16 }, .{ .dpr = std.math.inf(f32), .px = 16 },
+    }) |case| {
+        const picked = full.pickFaceForDpr(1, 16, case.dpr);
+        try std.testing.expectEqual(case.px, picked.face.px);
+        try std.testing.expectEqual(16.0 / case.px, picked.scale);
+        // The subset atlas only has digits at 32 and 64 px, so full-coverage 16 px text stays put.
+        try std.testing.expectEqual(@as(f32, 16), subset.pickFaceForDpr(1, 16, case.dpr).face.px);
+    }
+    // A digits-only size may still use the denser digits-only face.
+    try std.testing.expectEqual(@as(f32, 64), subset.pickFaceForDpr(1, 32, 2).face.px);
+    const tracked = full.pickFaceForDpr(text.atlas.trackedPx(1, 1.5), 16, 2);
+    try std.testing.expectEqual(@as(f32, 1.5), tracked.tracking);
+
+    var one: std.ArrayList(text.atlas.GlyphInstance) = .empty;
+    defer one.deinit(std.testing.allocator);
+    var two: std.ArrayList(text.atlas.GlyphInstance) = .empty;
+    defer two.deinit(std.testing.allocator);
+    const rgba = [4]u8{ 255, 255, 255, 255 };
+    const sample = "Kiln 2x HiDPI";
+    _ = full.appendGlyphInstancesBounded(std.testing.allocator, &one, sample, 10.3, 20.7, 24, 1, 16, 0, rgba).?;
+    _ = full.appendGlyphInstancesBoundedDpr(std.testing.allocator, &two, sample, 10.3, 20.7, 24, 1, 16, 0, rgba, 1).?;
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(one.items), std.mem.sliceAsBytes(two.items));
+
+    two.clearRetainingCapacity();
+    _ = full.appendGlyphInstancesBoundedDpr(std.testing.allocator, &two, sample, 10.3, 20.7, 24, 1, 16, 0, rgba, 2).?;
+    try std.testing.expectEqual(one.items.len, two.items.len);
+    for (one.items, two.items) |a, b| {
+        // Same place to within a logical pixel, on whole device pixels, one texel per device pixel.
+        for (a.pos, b.pos) |pa, pb| {
+            try std.testing.expect(@abs(pa - pb) <= 1.5);
+            try std.testing.expectEqual(@round(pb * 2), pb * 2);
+        }
+        const atlas_w: f32 = @floatFromInt(full.width);
+        try std.testing.expectApproxEqAbs((b.uv[2] - b.uv[0]) * atlas_w, (b.pos[2] - b.pos[0]) * 2, 1e-3);
+    }
 }
 
 test "issue #1: proportional word spaces never collapse at 12-14px and monospace stays fixed-pitch" {

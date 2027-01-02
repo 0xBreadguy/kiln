@@ -50,9 +50,11 @@ fn withDither(comptime body: []const u8) []const u8 {
 /// - `b`: box half-size in logical px.
 /// - `r`: per-corner radii `(tl, tr, br, bl)`, each clamped to `min(b.x, b.y)`.
 ///
-/// Returns `d < 0` inside and `d > 0` outside. Kiln's edge convention is a 1.1 px anti-aliasing
-/// band centred on the edge: `coverage = 1.0 - smoothstep(-0.55, 0.55, d)`. Use the same band in
-/// consumer shaders so custom-pass shapes butt up against built-in rects without a seam.
+/// Returns `d < 0` inside and `d > 0` outside, in logical px. Kiln's edge convention is a 1.1
+/// device-px anti-aliasing band centred on the edge: `coverage = 1.0 - smoothstep(-hw, hw, d)` with
+/// `hw = 0.55 / max(px_scale, 1.0)` and `px_scale` = device px per logical px (`PassFrame.fb_w /
+/// PassFrame.logical_w`), so `hw` is `0.55` at 1x. Use the same band in consumer shaders so
+/// custom-pass shapes butt up against built-in rects without a seam.
 ///
 /// The text is a complete GLSL ES 3.00 function ending in a newline: splice it into a fragment
 /// shader after the `precision` statement (`"...precision highp float;\n" ++ SD_ROUNDED_BOX_GLSL ++ ...`).
@@ -109,6 +111,9 @@ pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define 
     \\}
 ;
 
+/// Instanced SDF rect fragment shader. Outputs premultiplied RGBA (blend with `GL_ONE,
+/// GL_ONE_MINUS_SRC_ALPHA`): fill, border, and glow are weighted by their own coverage once, so a
+/// translucent border keeps its exact alpha whether or not there is a fill underneath.
 pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
     \\#define uBoxSize vGeometry.xy
     \\#define uGlowMargin vGeometry.z
@@ -123,6 +128,8 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\#define uFillFrac vParams.y
     \\#define uFillAccent vFillAccent
     \\
+    \\uniform highp float uPxScale; // device px per logical px
+    \\
     \\out vec4 fragColor;
     \\
     \\
@@ -134,8 +141,8 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\    highp vec2 p = vLocalPx - center;
     \\    highp float d = sdRoundedBox(p, halfSize, uRadii);
     \\
-    \\    float aa = 1.1;
-    \\    float fillMask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, d);
+    \\    float hw = 0.55 / max(uPxScale, 1.0);
+    \\    float fillMask = 1.0 - smoothstep(-hw, hw, d);
     \\
     \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
     \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
@@ -146,29 +153,33 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\        fillCol.rgb = mix(fillCol.rgb, uFillAccent.rgb, barMask * uFillAccent.a);
     \\    }
     \\
-    \\    vec4 col = vec4(fillCol.rgb, fillCol.a * fillMask);
+    \\    float fillCover = fillMask;
+    \\    vec4 col = vec4(0.0);
     \\    if (uBorderWidth > 0.05 && uBorderColor.a > 0.001) {
-    \\        float innerEdge = 1.0 - smoothstep(-uBorderWidth - aa * 0.5, -uBorderWidth + aa * 0.5, d);
-    \\        float borderMask = clamp(fillMask - innerEdge, 0.0, 1.0);
-    \\        col.rgb = mix(col.rgb, uBorderColor.rgb, borderMask * uBorderColor.a);
-    \\        col.a = max(col.a, borderMask * uBorderColor.a);
+    \\        float innerEdge = 1.0 - smoothstep(-uBorderWidth - hw, -uBorderWidth + hw, d);
+    \\        float ba = clamp(fillMask - innerEdge, 0.0, 1.0) * uBorderColor.a;
+    \\        col = vec4(uBorderColor.rgb * ba, ba);
+    \\        fillCover = max(fillMask - ba, 0.0);
     \\    }
+    \\    float fa = fillCol.a * fillCover;
+    \\    col += vec4(fillCol.rgb * fa, fa);
     \\
     \\    if (uGlowStrength > 0.001 && d > -1.0) {
     \\        float spread = max(uGlowSpread, 4.0);
     \\        float glow = exp(-max(d, 0.0) / (spread * 0.42)) * (1.0 - smoothstep(spread * 0.55, spread * 1.15, d));
     \\        float outerOnly = 1.0 - fillMask;
     \\        float ga = glow * uGlowStrength * outerOnly;
-    \\        vec3 outRgb = (col.rgb * col.a + uGlowColor * ga) / max(col.a + ga, 0.0001);
-    \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
+    \\        col += vec4(uGlowColor * ga, ga);
+    \\        col /= max(col.a, 1.0);
     \\    }
     \\
     \\    if (col.a < 0.002) {
     \\        fragColor = vec4(0.0);
     \\        return;
     \\    }
-    \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
-    \\    fragColor = col;
+    \\    // +-1 LSB of dither, faded out below 25% alpha and never brighter than full coverage.
+    \\    vec3 dithered = col.rgb + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) * min(col.a * 4.0, 1.0);
+    \\    fragColor = vec4(clamp(dithered, vec3(0.0), max(col.rgb, vec3(col.a))), col.a);
     \\}
 );
 
@@ -247,7 +258,8 @@ pub const ALPHA_HOLE_FRAG_SRC =
     \\}
 ;
 
-/// Rounded-corner texture composite for `GpuViewport` `.texture` handoff.
+/// Rounded-corner texture composite for `GpuViewport` `.texture` handoff. Premultiplied textures
+/// (`uPremultiplied`) scale RGB and alpha by the mask and opacity; straight textures scale alpha only.
 pub const VIEWPORT_BLIT_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -260,6 +272,8 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\uniform vec4 uRadii; // tl, tr, br, bl
     \\uniform float uFlipY;
     \\uniform float uOpacity;
+    \\uniform float uPremultiplied; // 1.0 when uTex holds premultiplied RGBA
+    \\uniform float uPxScale;       // device px per logical px
     \\
     \\out vec4 fragColor;
     \\
@@ -272,7 +286,12 @@ pub const VIEWPORT_BLIT_FRAG_SRC =
     \\    float mask = 1.0;
     \\    if (any(notEqual(uRadii, vec4(0.0)))) {
     \\        float d = sdRoundedBox(vLocalPx - uBoxSize * 0.5, uBoxSize * 0.5, uRadii);
-    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\        float hw = 0.55 / max(uPxScale, 1.0);
+    \\        mask = 1.0 - smoothstep(-hw, hw, d);
+    \\    }
+    \\    if (uPremultiplied > 0.5) {
+    \\        fragColor = vec4(tex.rgb * mask * uOpacity, tex.a * mask * uOpacity);
+    \\        return;
     \\    }
     \\    float a = tex.a * mask * uOpacity;
     \\    if (a < 0.002) {
@@ -329,7 +348,7 @@ pub const IMAGE_VERT_SRC =
 /// `switch` and every fetch uses `textureGrad` with derivatives taken before the branch.
 /// Output is premultiplied RGBA so straight-alpha and premultiplied textures share one draw
 /// (`glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`).
-/// Rounded corners use the same 1.1 px `smoothstep(-0.55, 0.55, d)` band as the viewport blit.
+/// Rounded corners use the same 1.1 device-px `smoothstep(-hw, hw, d)` band as the viewport blit.
 pub const IMAGE_FRAG_SRC =
     \\#version 300 es
     \\precision highp float;
@@ -342,6 +361,7 @@ pub const IMAGE_FRAG_SRC =
     \\flat in vec2 vAux;
     \\
     \\uniform sampler2D uTex[8];
+    \\uniform float uPxScale; // device px per logical px
     \\
     \\out vec4 fragColor;
     \\
@@ -367,7 +387,8 @@ pub const IMAGE_FRAG_SRC =
     \\    float mask = 1.0;
     \\    if (any(notEqual(vRadii, vec4(0.0)))) {
     \\        float d = sdRoundedBox(vLocalPx - vBoxSize * 0.5, vBoxSize * 0.5, vRadii);
-    \\        mask = 1.0 - smoothstep(-0.55, 0.55, d);
+    \\        float hw = 0.55 / max(uPxScale, 1.0);
+    \\        mask = 1.0 - smoothstep(-hw, hw, d);
     \\    }
     \\    fragColor = tex * vec4(vTint.rgb * vTint.a, vTint.a) * mask;
     \\}
@@ -780,12 +801,13 @@ test "adaptGlsl strips tab-separated precision qualifiers and preserves 1-based 
     }
 }
 
-test "SDF_RECT_FRAG_SRC stays byte-identical so the v0.3.1 program-binary cache key is preserved" {
-    // Refactoring the shared `SD_ROUNDED_BOX_GLSL` helper must never change this source: its bytes
-    // feed `programCacheKey` and the on-disk `glProgramBinary` cache shipped with v0.3.1.
-    try std.testing.expectEqual(@as(usize, 3310), SDF_RECT_FRAG_SRC.len);
-    try std.testing.expectEqual(@as(u64, 0xded6e3a429a8e3e6), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
-    try std.testing.expect(std.mem.find(u8, SDF_RECT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.find(u8, VIEWPORT_BLIT_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
-    try std.testing.expect(std.mem.find(u8, IMAGE_FRAG_SRC, SD_ROUNDED_BOX_GLSL) != null);
+test "SDF_RECT_FRAG_SRC is pinned so only deliberate shader changes invalidate the program-binary cache" {
+    // These bytes feed `programCacheKey`: refactoring the shared `SD_ROUNDED_BOX_GLSL` helper must not
+    // silently discard every consumer's on-disk `glProgramBinary` cache. Update the pin with the shader.
+    try std.testing.expectEqual(@as(usize, 3517), SDF_RECT_FRAG_SRC.len);
+    try std.testing.expectEqual(@as(u64, 0x23a34cdcf3f42b5d), std.hash.Wyhash.hash(0, SDF_RECT_FRAG_SRC));
+    for ([_][]const u8{ SDF_RECT_FRAG_SRC, VIEWPORT_BLIT_FRAG_SRC, IMAGE_FRAG_SRC }) |src| {
+        try std.testing.expect(std.mem.find(u8, src, SD_ROUNDED_BOX_GLSL) != null);
+        try std.testing.expect(std.mem.find(u8, src, "float hw = 0.55 / max(uPxScale, 1.0);") != null);
+    }
 }

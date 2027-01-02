@@ -8,7 +8,10 @@
 //! Usage:
 //!   kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
 //!       (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
-//!       [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+//!       [--subset <chars>] [--subset-sizes <sizes> <chars>] [--scales <s1,s2,...>] ...
+//!
+//! `--scales 1,2` also bakes every size of that font (subset sizes included) at 2x, so
+//! `TextAtlas.pickFaceForDpr` has a native face to draw from on HiDPI displays.
 const std = @import("std");
 const builtin = @import("builtin");
 const kiln = @import("kiln");
@@ -78,7 +81,7 @@ const KERN_N = atlas_mod.KERN_N;
 const GLYPHS_PER_FACE = atlas_mod.GLYPHS_PER_FACE;
 
 const FaceInput = struct { px: f32, subset: ?atlas_mod.GlyphSet = null };
-const FontInput = struct { path: []const u8, faces: std.ArrayList(FaceInput), subset: ?atlas_mod.GlyphSet = null };
+const FontInput = struct { path: []const u8, faces: std.ArrayList(FaceInput), subset: ?atlas_mod.GlyphSet = null, scales: ?[]const f32 = null };
 
 const BakedSpec = struct { font_id: u16, px: f32, glyphs: atlas_mod.GlyphSet };
 
@@ -101,6 +104,40 @@ fn parseSizes(allocator: std.mem.Allocator, sizes_str: []const u8) ![]const f32 
     }
     if (sizes.items.len == 0) return error.InvalidFontSpec;
     return sizes.items;
+}
+
+fn parseScales(allocator: std.mem.Allocator, scales_str: []const u8) ![]const f32 {
+    var scales: std.ArrayList(f32) = .empty;
+    var it = std.mem.splitScalar(u8, scales_str, ',');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t");
+        if (trimmed.len == 0) continue;
+        const scale = try std.fmt.parseFloat(f32, trimmed);
+        if (!std.math.isFinite(scale) or scale <= 0.0) return error.InvalidScale;
+        try scales.append(allocator, scale);
+    }
+    if (scales.items.len == 0) return error.InvalidScale;
+    return scales.items;
+}
+
+/// Replaces `font.faces` with every face at every scale, rounded to whole px (a scale of exactly 1
+/// keeps the size as written). Sizes that collide bake once with the union of their glyphs, so a
+/// scaled face always covers the face it was scaled from.
+fn expandScales(allocator: std.mem.Allocator, font: *FontInput) !void {
+    const scales = font.scales orelse return;
+    if (scales.len == 1 and scales[0] == 1.0) return;
+    var out: std.ArrayList(FaceInput) = .empty;
+    for (scales) |scale| for (font.faces.items) |face| {
+        const px = if (scale == 1.0) face.px else @round(face.px * scale);
+        if (px < 6.0 or px > 256.0) return error.InvalidFontSize;
+        const glyphs = face.subset orelse font.subset orelse atlas_mod.GlyphSet.full;
+        for (out.items) |*prev| {
+            if (prev.px != px) continue;
+            prev.subset.?.setUnion(glyphs);
+            break;
+        } else try out.append(allocator, .{ .px = px, .subset = glyphs });
+    };
+    font.faces = out;
 }
 
 fn readBe(comptime T: type, blob: []const u8, off: usize) T {
@@ -287,7 +324,7 @@ fn validateSfntBounds(blob: []const u8) !void {
 const USAGE_FMT =
     \\usage: kiln-bake-atlas --out <out.bin> [--width 2048] [--max-height 2048] [--min-space-em 0.27] \
     \\  (--font <path.ttf>:<sz1,sz2,...> | --font-file <path.ttf> --sizes <sz1,sz2,...>) \
-    \\  [--subset <chars>] [--subset-sizes <sizes> <chars>] ...
+    \\  [--subset <chars>] [--subset-sizes <sizes> <chars>] [--scales <s1,s2,...>] ...
     \\limits: width in 4..{d} (mult of 4), max-height in 8..{d} (mult of 8), fonts <= {d}, total faces <= 256
     \\
 ;
@@ -402,6 +439,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 }
                 if (!matched) try font.faces.append(allocator, .{ .px = px, .subset = subset });
             }
+        } else if (std.mem.eql(u8, a, "--scales")) {
+            if (fonts.items.len == 0) return error.ScalesWithoutFont;
+            const font = &fonts.items[fonts.items.len - 1];
+            if (font.scales != null) return error.DuplicateScales;
+            font.scales = try parseScales(allocator, try nextArg(args, &arg_i));
         } else {
             std.debug.print("unknown arg: {s}\n", .{a});
             return error.InvalidArguments;
@@ -424,6 +466,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const font_min_space_units = try allocator.alloc(c_int, font_count);
     var specs: std.ArrayList(BakedSpec) = .empty;
 
+    for (fonts.items) |*font| try expandScales(allocator, font);
     for (fonts.items, 0..) |f, fi| {
         blobs[fi] = try std.Io.Dir.cwd().readFileAlloc(io, f.path, allocator, .limited(32 * 1024 * 1024));
         try validateSfntBounds(blobs[fi]);

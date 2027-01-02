@@ -154,6 +154,18 @@ pub const BakedFace = struct {
     /// Non-negative when all printable ASCII glyphs (32..126) share identical `xadvance`.
     mono_advance: f32 = -1.0,
     glyphs: [GLYPHS_PER_FACE]GlyphMetric = @splat(.{}),
+    /// Glyphs this face really rasterized; the rest (subset exclusions, codepoints missing from the
+    /// font) alias the '?' fallback. Derived at load time, not stored in `KLA1`.
+    coverage: GlyphSet = .full,
+
+    fn bakedCoverage(face: *const BakedFace) GlyphSet {
+        var set: GlyphSet = .full;
+        const fallback = face.glyphs[FALLBACK_INDEX];
+        for (&face.glyphs, 0..) |*g, gi| {
+            if (gi != FALLBACK_INDEX and std.meta.eql(g.*, fallback)) set.unset(gi);
+        }
+        return set;
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -460,6 +472,7 @@ pub const TextAtlas = struct {
         };
 
         for (self.faces) |*face| {
+            face.coverage = face.bakedCoverage(); // before `min_space_em` edits any advance
             const first_adv = face.glyphs[0].xadvance;
             var is_mono = first_adv >= 0.0;
             for (1..ASCII_COUNT) |gi| {
@@ -575,14 +588,47 @@ pub const TextAtlas = struct {
         };
     }
 
+    /// `pickFace` for drawing at `dpr` device px per logical px: prefers the baked face nearest
+    /// `font_size * dpr`, with `scale` still mapping it to logical px. Faces missing a glyph the 1x
+    /// face has are skipped, so a digits-only display size never turns HiDPI text into '?'.
+    /// Measure with `pickFace` / `measureText`: layout must not depend on `dpr`.
+    pub fn pickFaceForDpr(self: *const TextAtlas, font_id: u16, font_size: u16, dpr: f32) Picked {
+        var picked = self.pickFace(font_id, font_size);
+        const density = sanitizeDpr(dpr);
+        if (density == 1.0) return picked;
+        const base = picked.face;
+        const logical_px = picked.scale * base.px;
+        const target_px = logical_px * density;
+        const slot: usize = @min(@as(usize, @intFromFloat(@round(target_px))), self.lookup_stride - 1);
+        picked.face = &self.faces[self.face_indices[@as(usize, base.font_id) * self.lookup_stride + slot]];
+        if (!picked.face.coverage.supersetOf(base.coverage)) {
+            picked.face = base;
+            for (self.faces) |*f| {
+                if (f.font_id == base.font_id and f.coverage.supersetOf(base.coverage) and
+                    faceDistance(f.px, target_px) < faceDistance(picked.face.px, target_px)) picked.face = f;
+            }
+        }
+        picked.scale = logical_px / picked.face.px;
+        return picked;
+    }
+
+    /// Density below 1x, NaN, or infinity draws like 1x; the cap keeps pixel math in range.
+    fn sanitizeDpr(dpr: f32) f32 {
+        return if (std.math.isFinite(dpr)) std.math.clamp(dpr, 1.0, 16.0) else 1.0;
+    }
+
+    /// Shrinking a larger face looks better than stretching a smaller one.
+    fn faceDistance(px: f32, target_px: f32) f32 {
+        return if (px >= target_px) px - target_px else (target_px - px) * 1.6;
+    }
+
     /// Face selection uses pixel size alone, independent of baked subset coverage.
     fn nearestFace(self: *const TextAtlas, want_fid: usize, target_px: f32) usize {
         var best_idx: usize = 0;
         var best_diff: f32 = 1e9;
         for (self.faces, 0..) |*f, idx| {
             if (f.font_id != want_fid) continue;
-            const raw = f.px - target_px;
-            const diff = if (raw >= 0) raw else -raw * 1.6;
+            const diff = faceDistance(f.px, target_px);
             if (diff < best_diff) {
                 best_diff = diff;
                 best_idx = idx;
@@ -591,7 +637,9 @@ pub const TextAtlas = struct {
         return best_idx;
     }
 
-    fn nextCodepointSafe(bytes: []const u8, idx: *usize) ?u21 {
+    /// Decodes the codepoint at `idx` and steps past it exactly like measuring and drawing do: an
+    /// invalid byte yields '?' and advances by one, an incomplete trailing sequence yields one '?'.
+    pub fn nextCodepointSafe(bytes: []const u8, idx: *usize) ?u21 {
         if (idx.* >= bytes.len) return null;
         const b0 = bytes[idx.*];
         const seq_len = std.unicode.utf8ByteSequenceLength(b0) catch {
@@ -642,6 +690,10 @@ pub const TextAtlas = struct {
         row: *const [KERN_N]i16 = &no_kern_row,
         advance: f32 = 0,
         truncated: bool = false,
+        /// Fixed-pitch faces count ASCII glyphs and sum only the rest, so a line measures the same
+        /// however many `extend()` calls built it.
+        mono_glyphs: usize = 0,
+        mono_rest: f32 = 0,
 
         inline fn scan(line: *LineMeasure, bytes: []const u8, comptime unscaled: bool) void {
             const face = line.picked.face;
@@ -664,21 +716,32 @@ pub const TextAtlas = struct {
             if (bytes.len != 0) line.truncated = (std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1) > bytes.len - last;
         }
 
-        pub fn extend(line: *LineMeasure, bytes: []const u8) void {
+        fn extendMono(line: *LineMeasure, bytes: []const u8) void {
             const face = line.picked.face;
-            const unscaled = line.picked.scale == 1.0;
-            if (!line.has_kern and unscaled and face.mono_advance >= 0.0) {
-                var all_ascii = true;
-                for (bytes) |b| if (b < 32 or b > 126) {
-                    all_ascii = false;
-                    break;
-                };
-                if (all_ascii) {
-                    line.advance += @as(f32, @floatFromInt(bytes.len)) * (face.mono_advance + line.spacing);
-                    line.truncated = false;
-                    return;
+            var all_ascii = true;
+            for (bytes) |b| if (b < 32 or b > 126) {
+                all_ascii = false;
+                break;
+            };
+            if (all_ascii) {
+                line.mono_glyphs += bytes.len;
+                if (bytes.len != 0) line.truncated = false;
+            } else {
+                var i: usize = 0;
+                var last: usize = 0;
+                while (i < bytes.len) {
+                    last = i;
+                    const gi = nextGlyph(bytes, &i);
+                    if (gi < ASCII_COUNT) line.mono_glyphs += 1 else line.mono_rest += face.glyphs[gi].xadvance + line.spacing;
                 }
+                line.truncated = (std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1) > bytes.len - last;
             }
+            line.advance = @as(f32, @floatFromInt(line.mono_glyphs)) * (face.mono_advance + line.spacing) + line.mono_rest;
+        }
+
+        pub fn extend(line: *LineMeasure, bytes: []const u8) void {
+            const unscaled = line.picked.scale == 1.0;
+            if (!line.has_kern and unscaled and line.picked.face.mono_advance >= 0.0) return line.extendMono(bytes);
             if (unscaled) line.scan(bytes, true) else line.scan(bytes, false);
         }
 
@@ -765,6 +828,11 @@ pub const TextAtlas = struct {
         return target.stride();
     }
 
+    /// Rounds a logical coordinate to the device pixel grid.
+    inline fn snapPx(v: f32, dpr: f32) f32 {
+        return if (dpr == 1.0) @round(v) else @round(v * dpr) / dpr;
+    }
+
     noinline fn emitGlyphsGeneral(
         comptime target: EmitTarget,
         allocator: std.mem.Allocator,
@@ -778,6 +846,7 @@ pub const TextAtlas = struct {
         baseline_y: f32,
         ls: f32,
         scale: f32,
+        dpr: f32,
         rgba: [4]u8,
     ) ?InkBounds {
         const kern_scale = face.unit_scale * scale;
@@ -795,7 +864,7 @@ pub const TextAtlas = struct {
             if (has_kern) pen_x += stepKern(table, &row, gi, kern_scale);
             const g = &face.glyphs[gi];
             if (g.w > 0.0 and g.h > 0.0) {
-                const gx0 = @round(pen_x + g.xoff * scale);
+                const gx0 = snapPx(pen_x + g.xoff * scale, dpr);
                 const gy0 = if (scale == 1.0) baseline_y + @round(g.yoff) else baseline_y + g.yoff * scale;
                 if (!reserved) {
                     out.ensureUnusedCapacity(allocator, target.stride()) catch
@@ -808,22 +877,23 @@ pub const TextAtlas = struct {
         return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
     }
 
-    fn appendTextBounded(self: *const TextAtlas, comptime target: EmitTarget, allocator: std.mem.Allocator, out: *ListForTarget(target), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, rgba: [4]u8) ?InkBounds {
+    fn appendTextBounded(self: *const TextAtlas, comptime target: EmitTarget, allocator: std.mem.Allocator, out: *ListForTarget(target), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, rgba: [4]u8, raw_dpr: f32) ?InkBounds {
         if (text.len == 0) return null;
-        const picked = self.pickFace(font_id, font_size);
+        const dpr = sanitizeDpr(raw_dpr);
+        const picked = self.pickFaceForDpr(font_id, font_size, dpr);
         const face = picked.face;
         const scale = picked.scale;
         const table = &self.kern[picked.kern_font];
         const has_kern = self.has_kerning[picked.kern_font];
         const top_pad = (box_h - (face.ascent - face.descent) * scale) * 0.5;
-        var pen_x = @round(x);
-        const baseline_y = @round(y + top_pad + face.ascent * scale);
+        var pen_x = snapPx(x, dpr);
+        const baseline_y = snapPx(y + top_pad + face.ascent * scale, dpr);
         const ls = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking;
         const reserved = if (std.math.mul(usize, text.len, target.stride())) |cap| blk: {
             if (out.capacity - out.items.len < cap) out.ensureUnusedCapacity(allocator, cap) catch break :blk false;
             break :blk true;
         } else |_| false;
-        if (!has_kern and scale == 1.0 and reserved) {
+        if (!has_kern and scale == 1.0 and dpr == 1.0 and reserved) {
             const base = out.items.ptr + out.items.len;
             var count: usize = 0;
             var min_x: f32 = std.math.inf(f32);
@@ -844,7 +914,7 @@ pub const TextAtlas = struct {
             out.items.len += count;
             return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
         }
-        return emitGlyphsGeneral(target, allocator, out, face, table, has_kern, reserved, text, pen_x, baseline_y, ls, scale, rgba);
+        return emitGlyphsGeneral(target, allocator, out, face, table, has_kern, reserved, text, pen_x, baseline_y, ls, scale, dpr, rgba);
     }
 
     pub fn appendColoredQuads(self: *const TextAtlas, allocator: std.mem.Allocator, verts: *std.ArrayList(ColoredVertex), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, color: [4]f32) void {
@@ -854,11 +924,19 @@ pub const TextAtlas = struct {
     pub fn appendColoredQuadsBounded(self: *const TextAtlas, allocator: std.mem.Allocator, verts: *std.ArrayList(ColoredVertex), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, color: [4]f32) ?InkBounds {
         var rgba: [4]u8 = undefined;
         for (&rgba, color) |*byte, channel| byte.* = @intFromFloat(@round(std.math.clamp(channel, 0.0, 1.0) * 255.0));
-        return self.appendTextBounded(.colored_quads, allocator, verts, text, x, y, box_h, font_id, font_size, letter_spacing, rgba);
+        return self.appendTextBounded(.colored_quads, allocator, verts, text, x, y, box_h, font_id, font_size, letter_spacing, rgba, 1.0);
     }
 
     pub fn appendGlyphInstancesBounded(self: *const TextAtlas, allocator: std.mem.Allocator, instances: *std.ArrayList(GlyphInstance), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, rgba: [4]u8) ?InkBounds {
-        return self.appendTextBounded(.glyph_instances, allocator, instances, text, x, y, box_h, font_id, font_size, letter_spacing, rgba);
+        return self.appendGlyphInstancesBoundedDpr(allocator, instances, text, x, y, box_h, font_id, font_size, letter_spacing, rgba, 1.0);
+    }
+
+    /// `appendGlyphInstancesBounded` for a framebuffer with `dpr` device px per logical px: samples the
+    /// face `pickFaceForDpr` chooses and snaps glyphs to device pixels. Positions stay logical and
+    /// advances match `measureText`, so text never reflows with density. `dpr <= 1` is identical to
+    /// `appendGlyphInstancesBounded`.
+    pub fn appendGlyphInstancesBoundedDpr(self: *const TextAtlas, allocator: std.mem.Allocator, instances: *std.ArrayList(GlyphInstance), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, rgba: [4]u8, dpr: f32) ?InkBounds {
+        return self.appendTextBounded(.glyph_instances, allocator, instances, text, x, y, box_h, font_id, font_size, letter_spacing, rgba, dpr);
     }
 };
 

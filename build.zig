@@ -13,6 +13,9 @@ pub const FontBakeEntry = struct {
     subset: ?[]const u8 = null,
     /// Size-specific subsets override or extend the base sizes under this font ID.
     subset_sizes: []const FontSubset = &.{},
+    /// Comma-separated display densities to bake every size (and subset size) for. "1,2" adds native
+    /// 2x faces that the renderer picks by itself on HiDPI displays; layout still uses the 1x sizes.
+    scales: []const u8 = "1",
 };
 
 pub const BakeAtlasOptions = struct {
@@ -46,6 +49,7 @@ pub fn addBakeAtlasStep(
         run.addArgs(&.{ "--sizes", font.sizes });
         if (font.subset) |chars| run.addArgs(&.{ "--subset", chars });
         for (font.subset_sizes) |sub| run.addArgs(&.{ "--subset-sizes", sub.sizes, sub.chars });
+        run.addArgs(&.{ "--scales", font.scales });
     }
     return out_file;
 }
