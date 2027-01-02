@@ -1505,9 +1505,9 @@ pub const Renderer = struct {
         }
     }
 
-    /// Draws each active rounded corner once, scissored to `max(r, adj_x) x max(r, adj_y)` so neither
-    /// gaps (when `r < bw`) nor translucent double-blends can occur. Returns `{tl, tr, br, bl}` corner
-    /// `[x_extent, y_extent]` pairs for tiling the straight strips.
+    /// Draws each active rounded corner once at `min(adj_x, adj_y)` scissored to a device-pixel-aligned
+    /// quadrant so corner arcs and straight strips share an exact pixel boundary without double-blending.
+    /// Returns `{tl, tr, br, bl}` corner `[x_extent, y_extent]` pairs for tiling the straight strips.
     fn drawAsymmetricCorners(self: *Renderer, bb: clay.Clay_BoundingBox, w: clay.Clay_BorderWidth, radii: [4]f32, col: [4]u8) [4][2]f32 {
         var ext: [4][2]f32 = @splat(.{ 0.0, 0.0 });
         if (@max(radii[0], radii[1], radii[2], radii[3]) <= 0.0) return ext;
@@ -1518,6 +1518,7 @@ pub const Renderer = struct {
             .{ .r = @min(radii[2], max_r), .wx = w.right, .wy = w.bottom, .rx = bb.x + bb.width, .ry = bb.y + bb.height },
             .{ .r = @min(radii[3], max_r), .wx = w.left, .wy = w.bottom, .rx = bb.x, .ry = bb.y + bb.height },
         };
+        const scale = @max(self.px_scale, 1.0);
         const saved = self.pending_clip;
         for (specs, 0..) |c, idx| {
             if (c.r <= 0.0) continue;
@@ -1528,10 +1529,17 @@ pub const Renderer = struct {
             }
             const sx = @min(@max(c.r, @as(f32, @floatFromInt(c.wx))), bb.width * 0.5);
             const sy = @min(@max(c.r, @as(f32, @floatFromInt(c.wy))), bb.height * 0.5);
-            ext[idx] = .{ sx, sy };
-            const x0 = if (idx == 1 or idx == 2) c.rx - sx else c.rx;
-            const y0 = if (idx == 2 or idx == 3) c.ry - sy else c.ry;
-            const quad = self.scissorToPixelRect(.{ x0, y0, x0 + sx, y0 + sy });
+            // Snap the inner split boundary to a device pixel so corner scissor and adjacent strip meet cleanly.
+            const raw_split_x = if (idx == 1 or idx == 2) c.rx - sx else c.rx + sx;
+            const raw_split_y = if (idx == 2 or idx == 3) c.ry - sy else c.ry + sy;
+            const split_x = @round(raw_split_x * scale) / scale;
+            const split_y = @round(raw_split_y * scale) / scale;
+            ext[idx] = .{ @abs(split_x - c.rx), @abs(split_y - c.ry) };
+            const x0 = @min(c.rx, split_x);
+            const x1 = @max(c.rx, split_x);
+            const y0 = @min(c.ry, split_y);
+            const y1 = @max(c.ry, split_y);
+            const quad = self.scissorToPixelRect(.{ x0, y0, x1, y1 });
             self.queueClip(intersectPixelClip(saved, .{ quad.x, quad.y, quad.w, quad.h }));
             self.drawSdfRect(bb, 0, .{ .border_col = col, .border_w = @floatFromInt(bw), .radii = radii });
             self.queueClip(saved);
