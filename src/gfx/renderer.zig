@@ -13,11 +13,12 @@
 //! overlaps a pending primitive in a later lane (which Clay painted earlier but the batch would
 //! draw later); in that case the batch is flushed first so paint order is preserved.
 //!
-//! Clips and groups: instances of the built-in lanes carry a clip id and a group id into two uniform
-//! blocks (`frame_tables.zig`), so a Clay scissor costs no draw call and moving a group uploads no
-//! instances. Lanes of different groups do not share a batch where paint order could change once one of
-//! them moves. The hardware scissor still applies to everything a consumer draws, to clips past the GPU
-//! table, and to a clip that cuts through the rounded corner of an ancestor.
+//! Clips and groups: instances of the built-in lanes—and opt-in `CustomPass`es with `use_gpu_clip = true`—
+//! carry a clip id and a group id into two uniform blocks (`frame_tables.zig`), so a Clay scissor costs
+//! no draw call and moving a group uploads no instances. Lanes of different groups do not share a batch
+//! where paint order could change once one of them moves. The hardware scissor still applies to default
+//! `CustomPass`es (`use_gpu_clip = false`), `GpuViewport`, `AppCustomDraw`, clips past the GPU table,
+//! and clips that cut through the rounded corner of an ancestor.
 const std = @import("std");
 const builtin = @import("builtin");
 const gl_mod = @import("gl.zig");
@@ -1928,10 +1929,11 @@ pub const Renderer = struct {
     /// subtree it opens. A group splits the batch around it wherever text or images painted before it
     /// could end up underneath.
     ///
-    /// Groups move the rect, scrim, image, and text lanes. Consumer drawing (`CustomPass` instances,
-    /// viewports, `app_custom`, alpha holes) stays where the layout put it, but a clip that moves still cuts
-    /// it. Groups do not nest: the innermost tag wins. Semantic bounds and hit-testing keep describing the
-    /// layout; `collectPrivateMaskRects()` follows `.secret` and `.hidden` content to where it is painted.
+    /// Groups move the rect, scrim, image, text lanes, and opt-in `CustomPass`es (`use_gpu_clip = true`).
+    /// Default consumer drawing (`use_gpu_clip = false` `CustomPass`es, viewports, `app_custom`, alpha
+    /// holes) stays where the layout put it, though a clip that moves still cuts it. Groups do not nest:
+    /// the innermost tag wins. Semantic bounds and hit-testing keep describing the layout;
+    /// `collectPrivateMaskRects()` follows `.secret` and `.hidden` content to where it is painted.
     pub fn setElementGroup(self: *Renderer, elem_id: u32, group_id: u8) !void {
         const rested = try self.groups.tag(self.allocator, elem_id, group_id) orelse return;
         self.clips.moveGroup(rested, &self.groups);
@@ -2004,8 +2006,9 @@ pub const Renderer = struct {
     }
 
     /// Rounds the corners (`tl, tr, br, bl` in logical px) of the clip a Clay `.clip` element opens, from
-    /// the next `render()` on; null restores the plain rect. Applies to the rect, scrim, image, and text
-    /// lanes. Consumer drawing and clips past the 255 the GPU table holds keep the rectangular scissor.
+    /// the next `render()` on; null restores the plain rect. Applies to the rect, scrim, image, text
+    /// lanes, and opt-in `CustomPass`es (`use_gpu_clip = true`). Default consumer drawing and clips past
+    /// the 255 the GPU table holds keep the rectangular scissor.
     /// Clips nested inside stay within the rounding. One that cuts through a rounded corner, or moves apart
     /// from it, takes a batch of its own and has its own corners square.
     pub fn setElementClipRadii(self: *Renderer, elem_id: u32, radii: ?[4]f32) !void {
@@ -2880,10 +2883,11 @@ pub const Renderer = struct {
                 .batch_index = item.batch_index,
                 .flush_reason = self.batch_reasons.items[item.batch_index],
             };
-            if (map) |*m| if (!nameHit(m, item, &hit)) {
-                if (!hit.clipped_out) redacted = true;
-                continue;
-            };
+            if (map) |*m| {
+                const privacy = m.privacy(.of(item));
+                if (privacy != .public and !hit.clipped_out) redacted = true;
+                if (!nameHit(m, item, &hit, privacy)) continue;
+            }
             try hits.append(allocator, hit);
         }
         return .{
@@ -2895,18 +2899,18 @@ pub const Renderer = struct {
     }
 
     /// Fills `semantic_id`. Returns false when the hit must be withheld.
-    fn nameHit(map: *const frame_tables.PrivacyMap, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit) bool {
+    fn nameHit(map: *const frame_tables.PrivacyMap, item: frame_tables.PaintItem, hit: *frame_tables.ExplainHit, privacy: semantics_mod.Privacy) bool {
         const sem = map.sem;
         const nodes = sem.nodes.items;
         const is_text = item.lane == .text;
-        switch (map.privacy(.of(item))) {
+        switch (privacy) {
             .public => if (frame_tables.nodeForPaint(sem, item.clay_id, item.layout_box, is_text)) |i| {
                 // A viewport without an annotation finds the nodes projected into it.
                 if (nodes[i].privacy != .hidden) hit.semantic_id = nodes[i].id;
             },
             .secret => {
                 const i = frame_tables.nodeForClayId(sem, item.clay_id) orelse return false;
-                if (is_text or nodes[i].privacy != .secret) return false;
+                if (is_text or item.lane == .custom_pass or nodes[i].privacy != .secret) return false;
                 hit.semantic_id = nodes[i].id;
                 hit.color_rgba = @splat(0);
             },
@@ -3026,19 +3030,19 @@ pub const Renderer = struct {
     pub fn clipKeeps(self: *const Renderer, item: frame_tables.PaintItem, x: f32, y: f32) bool {
         // The hardware scissor has no corners.
         if (!frame_tables.boxContains(self.clips.entry(item.clip_id).rect, x, y)) return false;
-        return if (self.roundedClipForItem(item)) |shape| shape.contains(x, y) else true;
+        return if (self.roundedClipForItem(item, item.clip_id)) |shape| shape.contains(x, y) else true;
     }
 
-    /// Rounded shape the shaders cut `item` with on top of its clip rect, or null. Includes
-    /// opt-in `CustomPass` (`use_gpu_clip = true`) items as well as built-in lanes.
-    pub fn roundedClipForItem(self: *const Renderer, item: frame_tables.PaintItem) ?frame_tables.ClipEntry {
+    /// Rounded shape the shaders cut `item` with under `clip_id`, on top of its clip rect, or null.
+    /// Includes opt-in `CustomPass` (`use_gpu_clip = true`) items as well as built-in lanes.
+    pub fn roundedClipForItem(self: *const Renderer, item: frame_tables.PaintItem, clip_id: u32) ?frame_tables.ClipEntry {
         const supports_rounded = switch (item.lane) {
             .sdf_rect, .scrim, .image, .text => true,
             .custom_pass => item.index < self.pass_marks.items.len and self.pass_marks.items[item.index].gpu_clip,
             else => false,
         };
         if (!supports_rounded) return null;
-        return self.roundedClipMask(item.clip_id);
+        return self.roundedClipMask(clip_id);
     }
 
     /// Rounded shape the shaders cut `lane` with under clip `clip_id`, on top of its rect, or null.

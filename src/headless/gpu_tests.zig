@@ -3302,17 +3302,23 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
             if (self.prog != 0) gl.glDeleteProgram(self.prog);
         }
 
+        const EmitSpec = struct {
+            color: [4]u8,
+            overflow_right: f32 = 0,
+        };
+
         fn emit(raw: *anyopaque, r: *kiln.gfx.renderer.Renderer, box: kiln.gfx.viewport.LogicalRect, _: u32, data: ?*const anyopaque, frame: *const pass_mod.PassFrame) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            const col: *const [4]u8 = @ptrCast(@alignCast(data.?));
+            const spec: *const EmitSpec = @ptrCast(@alignCast(data.?));
             const meta = r.activeFrameMeta();
             std.debug.assert(meta[2] == frame.clip_id and meta[3] == frame.group_id);
+            const paint_box = kiln.gfx.viewport.LogicalRect{ .x = box.x, .y = box.y, .w = box.w + spec.overflow_right, .h = box.h };
             const inst = Inst{
-                .rect = .{ box.x, box.y, box.w, box.h },
-                .color = col.*,
+                .rect = .{ paint_box.x, paint_box.y, paint_box.w, paint_box.h },
+                .color = spec.color,
                 .meta = if (self.pass.use_gpu_clip) meta else .{ 0, 0, 0, 0 },
             };
-            r.queuePassInstance(&self.pass, box, std.mem.asBytes(&inst));
+            r.queuePassInstance(&self.pass, paint_box, std.mem.asBytes(&inst));
         }
 
         fn draw(raw: *anyopaque, run: pass_mod.PassRun, frame: *const pass_mod.PassFrame) void {
@@ -3343,9 +3349,10 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     legacy_pass.init(false);
     defer legacy_pass.deinit();
 
-    const red = [4]u8{ 220, 40, 40, 255 };
-    const green = [4]u8{ 40, 210, 80, 255 };
-    const blue = [4]u8{ 40, 120, 230, 255 };
+    const red = GpuPass.EmitSpec{ .color = .{ 220, 40, 40, 255 } };
+    // Overflow 20px past the 30px semantic box inside the 50px clip so privacy relies on PassMark's group_id.
+    const green = GpuPass.EmitSpec{ .color = .{ 40, 210, 80, 255 }, .overflow_right = 20 };
+    const blue = GpuPass.EmitSpec{ .color = .{ 40, 120, 230, 255 } };
 
     // 1. Two distinct rounded clips + a moved group batch into 1 pass_draws call for use_gpu_clip=true.
     const card_a = cl.id("gp.card_a");
@@ -3373,7 +3380,7 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     cl.closeElement();
     cl.closeElement();
 
-    // Card B at (10,70) 50x40 in group 3, containing a .secret CustomPass element.
+    // Card B at (10,80) 50x40 in group 3, containing a 30px .secret element whose CustomPass overflows +20px right.
     cl.openElement(.{
         .id = card_b,
         .layout = .{ .sizing = .{ .width = cl.sizingFixed(50), .height = cl.sizingFixed(40) } },
@@ -3382,7 +3389,7 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     const el_b = c.layout.allocCustom(custom_mod.CustomElement.customPass(&gpu_pass.pass, &green));
     cl.openElement(.{
         .id = secret_el,
-        .layout = .{ .sizing = .{ .width = cl.sizingFixed(50), .height = cl.sizingFixed(40) } },
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(30), .height = cl.sizingFixed(40) } },
         .custom = .{ .customData = el_b },
     });
     c.sem.annotate(secret_el, .{ .id = "gp.secret", .role = .custom, .label = "Secret pass", .privacy = .secret });
@@ -3438,7 +3445,13 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     try std.testing.expect(c.rig.px(30, 145)[2] > 200);
     for (bg, c.rig.px(150, 145)) |want, got| try expectNearU8(want, got, 1);
 
-    // 3. collectPrivateMaskRects covers the moved secret CustomPass pose; verifyPaintContracts enforces it.
+    // 3. collectPrivateMaskRects covers the moved overflow (+20px) of the secret CustomPass, and
+    // explain() at the moved pose sets redacted=true while withholding the secret custom_pass hit.
+    var ex_secret = try r.explain(std.testing.allocator, 170.5, 100.5, &c.sem);
+    defer ex_secret.deinit(std.testing.allocator);
+    try std.testing.expect(ex_secret.redacted);
+    for (ex_secret.hits) |h| try std.testing.expect(h.lane != .custom_pass);
+
     const raw_fb = try readRig(&c.rig);
     defer std.testing.allocator.free(raw_fb);
     var leak_rep = try r.verifyPaintContracts(std.testing.allocator, &c.sem, .{
@@ -3449,12 +3462,67 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
 
     const masks = try r.collectPrivateMaskRects(std.testing.allocator, &c.sem);
     defer std.testing.allocator.free(masks);
+    var covered_overflow = false;
     for (masks) |m| {
+        if (m.privacy == .secret and m.bounds.x <= 170 and m.bounds.x + m.bounds.w >= 175) covered_overflow = true;
         kiln.headless.session.maskBoundsPixelsXY(raw_fb, c.rig.egl.width, c.rig.egl.height, 1.0, 1.0, m.bounds, m.privacy, clear);
     }
+    try std.testing.expect(covered_overflow);
     var masked_rep = try r.verifyPaintContracts(std.testing.allocator, &c.sem, .{
         .framebuffer = .{ .rgba = raw_fb, .width = c.rig.egl.width, .height = c.rig.egl.height },
     });
     defer masked_rep.deinit(std.testing.allocator);
     try std.testing.expect(masked_rep.ok);
+
+    // 4. Nested square clip cutting a rounded ancestor's corner + gpu_clip_limit=1 fallback.
+    const outer_round = cl.id("gp.outer_round");
+    const inner_sq = cl.id("gp.inner_sq");
+    try r.setElementClipRadii(outer_round.id, .{ 24, 24, 24, 24 });
+    c.begin();
+    cl.openElement(.{
+        .id = outer_round,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(80), .height = cl.sizingFixed(80) } },
+        .clip = .{ .horizontal = true, .vertical = true },
+    });
+    cl.openElement(.{
+        .id = inner_sq,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(50), .height = cl.sizingFixed(50) } },
+        .clip = .{ .horizontal = true, .vertical = true },
+    });
+    const el_nested = c.layout.allocCustom(custom_mod.CustomElement.customPass(&gpu_pass.pass, &red));
+    cl.openElement(.{
+        .id = cl.id("gp.nested_item"),
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(80), .height = cl.sizingFixed(80) } },
+        .custom = .{ .customData = el_nested },
+    });
+    cl.closeElement();
+    cl.closeElement();
+    cl.closeElement();
+    c.end();
+    // Rounded outer corner (12,12) is clipped by shader; square inner edge (65,30) is cut by hardware scissor; (35,35) is red.
+    for (bg, c.rig.px(12, 12)) |want, got| try expectNearU8(want, got, 1);
+    for (bg, c.rig.px(65, 30)) |want, got| try expectNearU8(want, got, 1);
+    try std.testing.expect(c.rig.px(35, 35)[0] > 200);
+
+    // gpu_clip_limit=1 forces hardware scissor fallback cleanly.
+    const saved_limit = r.gpu_clip_limit;
+    r.gpu_clip_limit = 1;
+    defer r.gpu_clip_limit = saved_limit;
+    c.begin();
+    cl.openElement(.{
+        .id = inner_sq,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
+        .clip = .{ .horizontal = true, .vertical = true },
+    });
+    const el_fb = c.layout.allocCustom(custom_mod.CustomElement.customPass(&gpu_pass.pass, &red));
+    cl.openElement(.{
+        .id = cl.id("gp.fb_item"),
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(80), .height = cl.sizingFixed(80) } },
+        .custom = .{ .customData = el_fb },
+    });
+    cl.closeElement();
+    cl.closeElement();
+    c.end();
+    try std.testing.expect(c.rig.px(25, 25)[0] > 200);
+    for (bg, c.rig.px(60, 25)) |want, got| try expectNearU8(want, got, 1);
 }

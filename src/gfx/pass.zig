@@ -117,10 +117,13 @@ pub const CustomPass = struct {
     retention: Retention = .retained,
     /// Opt into Addressable Frame shader clipping and group transforms (`ClipBlock` binding 0 and
     /// `GroupBlock` binding 1; see `shaders.FRAME_VERT_GLSL`, `shaders.FRAME_FRAG_GLSL`, and
-    /// `shaders.bindFrameBlocks()`). When true, instances batch across GPU-evaluated clips without
-    /// hardware `glScissor` splits, follow parent group transforms/opacity on `replayPatched()`, and
-    /// are tracked at their transformed pose by `explain()`, `verifyPaintContracts()`, and
-    /// `collectPrivateMaskRects()`. Defaults to `false` (rectangular `glScissor`, no group motion).
+    /// `shaders.bindFrameBlocks()`). Shaders opting in must apply BOTH the clip and group transform
+    /// (not clip-only), and passes that call `pushGroup()`/`beginGroup()` inside `emit` must read
+    /// `Renderer.activeFrameMeta()` (or `activeClipId()`/`activeGroupId()`) after the push. When true,
+    /// instances batch across GPU-evaluated clips without hardware `glScissor` splits, follow parent
+    /// group transforms/opacity on `replayPatched()`, and are tracked at their transformed pose by
+    /// `explain()`, `verifyPaintContracts()`, and `collectPrivateMaskRects()`. Defaults to `false`
+    /// (rectangular `glScissor`, no group motion).
     use_gpu_clip: bool = false,
 };
 
