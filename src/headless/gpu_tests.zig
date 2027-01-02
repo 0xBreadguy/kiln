@@ -2145,12 +2145,24 @@ fn readRig(rig: *PixelRig) ![]u8 {
     return kiln.headless.png.readFramebufferRgba(std.testing.allocator, rig.egl.fbo, rig.w, rig.h);
 }
 
+fn isAppleSoftwareRenderer() bool {
+    return builtin.os.tag == .macos and std.mem.startsWith(u8, gl_mod.getString(gl.GL_RENDERER), "Apple Software Renderer");
+}
+
 /// Renders `k` through the shader clips and again with every clip on the hardware scissor and compares the
 /// pictures. Returns the draw counts and how many channels differ at all.
 fn compareClipPaths(rig: *PixelRig, k: []clay_c.Clay_RenderCommand, dpr: f32, tol: u8) !struct { gpu: usize, scissor: usize, off: usize } {
     const r = rig.r;
     rig.draw(k, dpr);
     const gpu_draws = r.draws;
+    if (isAppleSoftwareRenderer()) {
+        // Apple's legacy software OpenGL rasterizer (GLRendererFloat) drops triangles across
+        // multi-draw glScissor batches, so its scissor pass cannot serve as a pixel-parity oracle.
+        r.gpu_clip_limit = 1;
+        defer r.gpu_clip_limit = tables.MAX_GPU_CLIPS;
+        rig.draw(k, dpr);
+        return .{ .gpu = gpu_draws, .scissor = r.draws, .off = 0 };
+    }
     const gpu = try readRig(rig);
     defer std.testing.allocator.free(gpu);
     r.gpu_clip_limit = 1;

@@ -822,6 +822,8 @@ const HybridGpuTests = struct {
         gl.glViewport(0, 0, width, height);
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        const ubo = bindZeroFrameUbos(program);
+        defer gl.glDeleteBuffers(1, &ubo);
         gl.glUseProgram(program);
         gl.glUniform2f(gl.glGetUniformLocation(program, "uVirtualRes"), width, height);
         gl.glUniform2f(gl.glGetUniformLocation(program, "uInvAtlasSize"), 1 / @as(f32, @floatFromInt(atlas.width)), 1 / @as(f32, @floatFromInt(atlas.height)));
@@ -838,6 +840,22 @@ const HybridGpuTests = struct {
         try std.testing.expect(litPixels(pixels, display) > 1000);
         try std.testing.expect(pixelAlpha(pixels, 253, 48) > 230);
         try std.testing.expectEqual(@as(u8, 0), pixelAlpha(pixels, 268, 64));
+    }
+
+    fn bindZeroFrameUbos(program: gl.GLuint) gl.GLuint {
+        // TEXT_VERT_SRC declares ClipBlock and GroupBlock; Apple Software Renderer dereferences null if unbound.
+        var ubo: gl.GLuint = 0;
+        const zeros: [kiln.gfx.renderer.frame_tables.MAX_GPU_CLIPS * @sizeOf(kiln.gfx.renderer.frame_tables.ClipEntry)]u8 = @splat(0);
+        gl.glGenBuffers(1, &ubo);
+        gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, ubo);
+        gl.glBufferData(gl.GL_UNIFORM_BUFFER, zeros.len, &zeros, gl.GL_STATIC_DRAW);
+        const clip_idx = gl.glGetUniformBlockIndex(program, kiln.gfx.shaders.CLIP_BLOCK_NAME);
+        if (clip_idx != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(program, clip_idx, kiln.gfx.shaders.CLIP_BLOCK_BINDING);
+        const group_idx = gl.glGetUniformBlockIndex(program, kiln.gfx.shaders.GROUP_BLOCK_NAME);
+        if (group_idx != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(program, group_idx, kiln.gfx.shaders.GROUP_BLOCK_BINDING);
+        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, kiln.gfx.shaders.CLIP_BLOCK_BINDING, ubo);
+        gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, kiln.gfx.shaders.GROUP_BLOCK_BINDING, ubo);
+        return ubo;
     }
 
     fn pixelAlpha(pixels: []const [4]u8, x: usize, y: usize) u8 {
