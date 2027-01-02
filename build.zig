@@ -348,6 +348,27 @@ pub fn build(b: *std.Build) void {
     const demo_step = b.step("demo", "Run kiln-demo (interactive SDL3, --verify-headless, or --ndjson)");
     demo_step.dependOn(&run_demo.step);
 
+    const live_demo = b.addExecutable(.{
+        .name = "kiln-live-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/live_mcp_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_mod },
+                .{ .name = "kiln-agent", .module = agent_mod },
+            },
+        }),
+    });
+    live_demo.root_module.addAnonymousImport("demo_atlas", .{ .root_source_file = demo_atlas });
+    linkDesktop(live_demo, target);
+    const install_live_demo = b.addInstallArtifact(live_demo, .{});
+    b.step("build-live-demo", "Build interactive SDL3 + kiln-agent live MCP starter").dependOn(&install_live_demo.step);
+    const run_live_demo = b.addRunArtifact(live_demo);
+    run_live_demo.step.dependOn(&install_live_demo.step);
+    run_live_demo.addPassthruArgs();
+    b.step("live-demo", "Run kiln-live-demo (interactive SDL3 window, or `-- --mcp` to attach over stdio)").dependOn(&run_live_demo.step);
+
     // -------------------------------------------------------------------------
     // 6. `zig build bench` — ReleaseFast Benchmark & Correctness Harness
     // -------------------------------------------------------------------------

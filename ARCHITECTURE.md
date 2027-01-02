@@ -81,8 +81,9 @@ kiln/
 │   │   ├── list_nav.zig             # List highlight/selection, wrap/clamp, page, typeahead
 │   │   └── tab_focus.zig            # Opt-in linear Tab / Shift+Tab focus ring with modal barriers
 │   └── agent/
-│       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`) & client/discovery
-│       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + CustomTool registry)
+│       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`/`pollDrain`) & listen-probing client/discovery
+│       ├── live_host.zig            # Drop-in `LiveHost`, offscreen `LiveCaptureFbo`, and macOS `AppNapGuard`
+│       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + inline PNG + CustomTool registry)
 ├── tools/
 │   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
 │   ├── bench.zig                    # ReleaseFast benchmarks; gates correctness, quality, and draw counts, not elapsed time (`zig build bench`, `bench-bin`; `--strobe-metrics`)
@@ -96,6 +97,7 @@ kiln/
 ├── examples/
 │   ├── minimal_ui.zig               # Minimal pure-CPU counter example (`CpuDriver`, zero EGL; `zig build examples`)
 │   ├── controls_inspector.zig       # Multi-control inspector (`kiln-behaviors`, clipping, privacy, batched `act`)
+│   ├── live_mcp_demo.zig            # Interactive SDL3 + `kiln-agent` `LiveHost` + `--mcp` attach starter (`zig build build-live-demo`)
 │   ├── demo_viewport.zig            # Interactive SDL3 + headless multi-pass HDR viewport demo & verifier
 │   ├── gpu_checks_renderer.zig      # Headless GPU checks for images, CustomPass, batching, and replay
 │   └── gpu_checks_tex_banding.zig   # Headless GPU checks for TextureCache uploads/mipmaps/ETC2 gate and dark-gradient dithering
@@ -156,8 +158,8 @@ Custom render payloads use a tagged union (`union(CustomKind)`) rather than a ba
 
 | `CustomKind` variant | Payload type | Purpose |
 | --- | --- | --- |
-| `.sdf_rect` | `SdfRect` | Rounded SDF box with vertical gradient, border, outer glow, and optional progress `fill_fraction` / `fill_accent`. |
-| `.scrim` | `ScrimGradient` | Smoothstep horizontal or vertical dithered scrim gradient. |
+| `.sdf_rect` | `SdfRect` | Rounded SDF box with vertical gradient, border, outer glow (with optional `glow_offset`), and optional progress `fill_fraction` / `fill_accent`. |
+| `.scrim` | `ScrimGradient` | Smoothstep horizontal or vertical dithered scrim gradient, batched in the instanced `SdfInstance` rect lane. |
 | `.alpha_hole` | `AlphaHole` | Writes `rgba(0,0,0,0)` with blending disabled to punch through to an underlying native surface. |
 | `.gpu_viewport` | `viewport.GpuViewport` | Two-phase offscreen multi-pass GPU viewport region. |
 | `.app_custom` | `AppCustomDraw` | Single-element paint-order callback escape hatch (one draw call + GL state reset per element). |
@@ -182,10 +184,10 @@ Instance buffers bind via `glBindVertexBuffer` when `caps.separate_vertex_bindin
 Within each open batch, primitives accumulate in four lanes submitted in fixed order:
 
 ```text
-rects → images → custom pass → text
+rects (including scrims) → images → custom pass → text
 ```
 
-Per-lane 8×8 `SpatialLayer` tile indices track pending bounds. A primitive joins the open batch unless it overlaps a pending primitive in a later lane, switches to a different `CustomPass` pointer, changes the scissor clip, or encounters a non-batched draw (`scrim`, `alpha_hole`, `gpu_viewport`, `app_custom`). Unused lanes cost a single null-extent branch.
+Per-lane 8×8 `SpatialLayer` tile indices track pending bounds. A primitive joins the open batch unless it overlaps a pending primitive in a later lane, switches to a different `CustomPass` pointer, exceeds the 8-texture slot cap, changes the scissor clip, or encounters a non-batched draw (`alpha_hole`, `gpu_viewport`, `app_custom`). Unused lanes cost a single null-extent branch. Built-in SDF rects, images, and viewport blits output premultiplied RGBA (`GL_ONE, GL_ONE_MINUS_SRC_ALPHA`) with device-pixel AA (`uPxScale`); Clay per-side borders use a single-owner tile layout when widths differ. `Renderer.frameTruncated()` reports any truncated frame, and `Renderer.setDiagnostics()` / `diagnostics()` / `replayInvalidationCause()` expose opt-in batch flush reasons, uploaded bytes, engine vs. consumer draw counts, and invalidation causes.
 
 The instanced image lane (`IMAGE_VERT_SRC` / `IMAGE_FRAG_SRC`) packs up to `IMAGE_TEXTURE_SLOTS` (8) distinct textures per draw call onto GL texture units `1..8`, keeping unit `0` reserved for the text atlas and viewport blit. The image shader outputs premultiplied RGBA so straight-alpha and premultiplied textures share one draw call.
 
@@ -214,6 +216,8 @@ pub const PassRun = struct {
     vbo: u32,
     byte_offset: usize,
     instance_count: u32,
+    textures: [shaders.IMAGE_TEXTURE_SLOTS]u32 = @splat(0),
+    texture_count: u8 = 0,
 };
 
 pub const Retention = enum(u8) { retained, dynamic };
@@ -234,8 +238,8 @@ pub const CustomPass = struct {
 };
 ```
 
-- During `Renderer.render()`, Kiln calls `emit` in paint order. Inside `emit`, the consumer calls paint-ordered `Renderer.queueSdfRect`, `queueImage`, `queueText`, and `queuePassInstance` (valid only while `frame_open` is true; re-entrant `render()` / `replay*()` calls are rejected).
-- Adjacent instances for the same `CustomPass` pointer merge into a single `PassRun`. Kiln binds VAO `0` before calling `draw`, applies the active GL scissor clip, and restores baseline GL state afterward.
+- During `Renderer.render()`, Kiln calls `emit` in paint order. Inside `emit`, the consumer calls paint-ordered `Renderer.queueSdfRect`, `queueImage`, `queueText`, `queuePassInstance`, `queuePassInstanceChecked`, `queuePassInstanceTextured` (8-slot auto-binding on units `1..8`, automatic run splitting, stale-safe replay), and `isVisible()` (valid only while `frame_open` is true; re-entrant `render()` / `replay*()` calls are rejected). Texture deletions during `emit` or replay are deferred until after the frame finishes submitting.
+- Adjacent instances for the same `CustomPass` pointer merge into a single `PassRun`. Kiln binds VAO `0` before calling `draw`, applies the active GL scissor clip, binds any `run.textures[0..run.texture_count]` onto `GL_TEXTURE1..8`, and restores baseline GL state afterward. Consumers can use `pass.initVao(Instance, &vao, frame.caps.separate_vertex_bindings)` and `pass.bindRun(Instance, vao, run, frame.caps.separate_vertex_bindings)` instead of hand-writing GLES 3.0 / 3.1 attribute setup.
 
 ### Two-Phase `GpuViewport` (`src/gfx/viewport.zig`)
 
@@ -307,9 +311,9 @@ pub const GpuViewport = struct {
 
 - Kiln binds VAO `0` before every `prepare()`, `composite()`, `CustomPass.draw()`, and `AppCustomDraw.draw()`. After each one, and before every retained replay, it calls `restoreBaselineGlState()` (rebinds `main_fbo` and selects its color attachment 0, or the back buffer, for drawing and reading, restores `glViewport(0, 0, fb_w, fb_h)`, re-enables all `glColorMask` channels, disables `GL_DEPTH_TEST`/`GL_STENCIL_TEST`/`GL_CULL_FACE`/`GL_SCISSOR_TEST`/`GL_RASTERIZER_DISCARD`/`GL_SAMPLE_COVERAGE`/`GL_SAMPLE_ALPHA_TO_COVERAGE`, resets desktop `glPolygonMode`, enables straight-alpha `GL_FUNC_ADD` `GL_BLEND`, calls `invalidateGlState()`) and restores the active scissor clip. Sampler objects are unbound lazily when Kiln next binds a texture to an invalidated unit. Pixel-store state is reset at the calls that depend on it instead: every Kiln `glReadPixels` (`gl.resetPixelPack()`) and texture upload (`gl.resetPixelUnpack()`).
 - **`invalidateGlState()` requires a current GL context:** in addition to clearing cached program, VAO, texture, blend, and scissor bindings, it calls `glActiveTexture(GL_TEXTURE0)` so unit `0` stays active for texture uploads and the text atlas.
-- **Gate retained replays on `renderer.retainedFrameValid()`:** call `replayStable()` or `replayPatched()` only when `retainedFrameValid()` returns `true`. It returns `false` before the first `render()`, after `invalidateRetained()`, `resize()` (when dimensions change), or `setMainFbo()` (when the FBO changes), while a frame is active, when `hasDynamicContent()` is `true` (`.dynamic` `GpuViewport` or `.dynamic` `CustomPass`), or when the retained frame references textures (built-in images or a `draw`-bearing `CustomPass`) and `TextureCache.revision_counter` has advanced (any upload, removal, or eviction). Emit-only `CustomPass`es without images and `AppCustomDraw` callbacks (which rerun on every replay) stay replayable across unrelated texture uploads. Calls before the first `render()` or after `invalidateRetained()` / `resize()` / `setMainFbo()` are ignored safely; if `replayStable()` is still invoked after a texture mutation, built-in image draws are skipped rather than sampling a stale GL texture name (consumer `CustomPass.draw` callbacks still execute and may sample stale names if the gate is bypassed).
+- **Gate retained replays on `renderer.retainedFrameValid()` (or `retainedGeometryValid()` for live-clock replays):** call `replayStable()` or `replayPatched()` only when `retainedFrameValid()` returns `true` (never true on a truncated frame). For frames whose layout geometry is unchanged but whose `.dynamic` `GpuViewport` / `CustomPass` shaders advance with time (or whose `.keyed` viewport was invalidated via `invalidateViewport(id)`), gate on `retainedGeometryValid()` and call `replayStableEx(clear_color, ReplayParams)` / `replayPatchedEx(clear_color, ReplayParams)` to update `time_secs`/`dt_secs`/`frame_index` and re-run `GpuViewport.prepare()` for unchanged boxes without re-running Clay layout.
 - **`replayStable()` / `replayPatched()` preserve `transparent_clear`:** both replay paths retain `params.transparent_clear` from the last `render()`, ignoring their `clear_color` argument and clearing to `(0, 0, 0, 0)` whenever the last `render()` used `transparent_clear = true`.
-- **`replayPatched()`:** `findRectSlot(elem_id)` plus `patchRectColor()` / `patchRectFillFraction()` updates retained `SdfInstance` slots in place and re-uploads the retained instance VBO via non-blocking buffer orphaning (`glBufferData(NULL)` + unsynchronized `glMapBufferRange`, rotating the ring when no `CustomPass` holds a `PassRun.vbo` reference) so layout, batch construction, and in-flight VBO CPU↔GPU stalls are all skipped.
+- **`replayPatched()`:** `findRectSlot(elem_id)` plus `patchRectColor()` / `patchRectFillFraction()` updates retained `SdfInstance` slots (including batched scrims) in place and re-uploads the retained instance VBO via non-blocking buffer orphaning (`glBufferData(NULL)` + unsynchronized `glMapBufferRange`, rotating the ring when no `CustomPass` holds a `PassRun.vbo` reference) so layout, batch construction, and in-flight VBO CPU↔GPU stalls are all skipped.
 
 ### `ProgramCache` (`KSH1`) & `TextureCache`
 
@@ -328,7 +332,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 
 - `output_name` (default `"kiln_atlas.bin"`), `width` (default `2048`), `max_height` (default `2048`).
 - `min_space_em` (default `0.27`): minimum word-space (`U+0020`/`U+00A0`) advance in ems for proportional fonts to prevent small-px space collapse (`0` disables).
-- `fonts: []const FontBakeEntry`: each entry takes `path`, comma-separated `sizes`, optional `scales` (default `"1"`, e.g. `"1,2"` for HiDPI Retina faces selected via `TextAtlas.pickFaceForDpr` with device-pixel snapping and unchanged logical layout advances), optional per-font UTF-8 `subset` (`--subset`), and optional per-size `subset_sizes: []const FontSubset` (`--subset-sizes <sizes> <chars>`). Subsets automatically include the `'?'` fallback glyph.
+- `fonts: []const FontBakeEntry`: each entry takes `path`, comma-separated `sizes`, optional `scales` (default `"1"`, e.g. `"1,2"` for HiDPI Retina faces selected via `TextAtlas.pickFaceForDpr` with device-pixel snapping and unchanged logical layout advances), optional `extra_codepoints` (`--extra-codepoints`, merged atlas-wide up to 4,096 extra BMP/supplementary scalars such as `→ ✓ ⌘ −`), optional per-font UTF-8 `subset` (`--subset`), and optional per-size `subset_sizes: []const FontSubset` (`--subset-sizes <sizes> <chars>`). Subsets automatically include the `'?'` fallback glyph.
 
 ### `KLA1` Format & Runtime (`src/text/atlas.zig`, `src/text/eac_r11_codec.zig`)
 
@@ -336,7 +340,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 - **Container:** `KLA1` magic + `AtlasHeader` + LZ4-compressed face metrics and kerning + chunked LZ4 (64 KiB chunks, Wyhash-checked) `GL_COMPRESSED_R11_EAC` 4×4 blocks (4 bpp — half the size of `GL_R8`). Any block containing a transparent pixel constrains `base_codeword` so transparent texels decode to exact `0`, preventing `GL_LINEAR` gutter bleed.
 - **Upload is explicit:** `InitOptions.upload` alone decides whether `TextAtlas.init()` creates a GL texture, in `zig test` binaries too: `true` (default) uploads and returns `error.NoGlContext` when no context is current or `error.GlAtlasUploadFailed` when GL rejects the texture; `false` loads metrics only. Passing comptime-known options with `.upload = false` also keeps GL symbols out of the link, so pure-CPU tests and `CpuDriver` never need libGL.
 - **Memory & Fallback:** `preloadAtlas()` can inflate the EAC stream on a background thread before any GL context exists. `TextAtlas.uploadGl()` uploads via `glTexStorage2D` + `glCompressedTexSubImage2D`, or decodes via `eac_r11.decodeImage()` into `GL_R8` when desktop OpenGL lacks `GL_COMPRESSED_R11_EAC`. Transient CPU buffers are freed immediately after upload and re-inflated from `source_blob` on demand across context recreations.
-- **Measurement, Wrapping, Tracking:** `TextAtlas.LineMeasure` drives linear-time `wrapWords` (zero-alloc) and `fitText` (`src/text/wrap.zig`). `trackedPx` / `trackedEm` encode signed quarter-pixel tracking inside Clay's 16-bit `fontId` (bits `0..5` base font index, bit `6` tracking flag, bits `8..15` signed `i8` quarter-pixels).
+- **Measurement, Wrapping, Tracking:** `TextAtlas.LineMeasure` drives linear-time `wrapWords` (zero-alloc), `fitText`, and `clampLines` (`src/text/wrap.zig`). `trackedPx` / `trackedEm` encode signed quarter-pixel tracking inside Clay's 16-bit `fontId` (bits `0..5` base font index, bit `6` tracking flag, bits `8..15` signed `i8` quarter-pixels).
 
 ---
 
@@ -353,7 +357,7 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
   - `rgba16_from_half_float` (8 B/px `rgba64le` from `GL_RGBA16F`), using either the self-tested (`EXACT_65536`) GPU quantization + Y-flip shader (`pushTextureAndPop()` / zero-copy `pushTextureAndMap()`) or multi-threaded CPU conversion (`convertHalfFloatToRgba16Le()`).
   - `p010` (3 B/px 10-bit 4:2:0 semi-planar BT.709 studio-range; requires even width & height) via self-tested GPU packing (`pushTextureAndPop()` / `pushTextureAndMap()`).
   - `nv12` (1.5 B/px 8-bit 4:2:0 semi-planar BT.709 studio-range; requires `width % 4 == 0` and even height) via self-tested GPU packing (`pushTextureAndPop()` / `pushTextureAndMap()`).
-- **`kiln.headless.png` (`src/headless/png.zig`):** Pure-Zig parallel PNG encoder (sampled Up/Sub row filter, sparse edge-triggered LZ77 over a 32 KiB window with distance-1/4 runs and dense-window guard, per-band length-limited RLE Huffman + 3-way dynamic/fixed/stored RFC 1950/1951 deflate, single-IDAT GF(2) CRC-32 coalescing, SIMD Adler-32 + combine, slicing-by-8 CRC-32 on `kiln.pool`) and stateful `PngStreamEncoder`, which caches 16-row deflate bands across frames (including boundary-row checks for the Up filter) so unchanged regions skip filtering, LZ77, Huffman coding, and CRC-32. All RGBA8 encoders emit a 13-byte `sRGB` chunk (perceptual intent `0`) immediately after `IHDR` by default so color-managed viewers interpret output as IEC 61966-2-1 sRGB; callers can select another `SrgbIntent` or omit the chunk (`srgb = null`) via `EncodeOptions` (`encodePngWithOptions`, `encodePngBottomUpWithOptions`, `PngStreamEncoder.initWithOptions`).
+- **`kiln.headless.png` (`src/headless/png.zig`):** Pure-Zig parallel PNG encoder (sampled Up/Sub row filter, sparse edge-triggered LZ77 over a 32 KiB window with distance-1/4 runs and dense-window guard, per-band length-limited RLE Huffman + 3-way dynamic/fixed/stored RFC 1950/1951 deflate, single-IDAT GF(2) CRC-32 coalescing, SIMD Adler-32 + combine, slicing-by-8 CRC-32 on `kiln.pool`), host-only pure-Zig RGBA PNG decoder (`decodePng` / `DecodedPng`), and stateful `PngStreamEncoder`, which caches 16-row deflate bands across frames (including boundary-row checks for the Up filter) so unchanged regions skip filtering, LZ77, Huffman coding, and CRC-32. All RGBA8 encoders emit a 13-byte `sRGB` chunk (perceptual intent `0`) immediately after `IHDR` by default so color-managed viewers interpret output as IEC 61966-2-1 sRGB; callers can select another `SrgbIntent` or omit the chunk (`srgb = null`) via `EncodeOptions` (`encodePngWithOptions`, `encodePngBottomUpWithOptions`, `PngStreamEncoder.initWithOptions`).
 - **`SemanticTree` (`src/layout/semantics.zig`):** Layout code calls `semantics.annotate(clay_id, Annotation)` into a reusable frame arena. After `Clay_EndLayout()`, `resolve()` attaches exact Clay bounding boxes intersected across all nested Clay scissor/scroll clip ancestors (`bounds` + `visible_bounds`, accurate `visible`/`clipped`), sorts resolved nodes into exact Clay `zIndex` + tree pre-order paint order, tracks `modal` occlusion barriers, applies `privacy` (`public` / `secret` / `hidden`), surfaces `truncated: bool` (set on any arena OOM in `annotate`, `dupe`, `resolve`, `appendResolved`, or `SemanticWriter.emit` and cleared on `reset()` so readback capture/probe fails closed), supports ambiguity-safe `resolveTarget()` (`id` or `label`), post-layout `hitTest(x, y)`, and viewport occlusion gating via `canRouteToViewport(x, y)`, `canRouteToViewportElement(layout, vp_elem_id, x, y)`, and strict targeted `canRouteToViewportTarget(layout, vp_elem_id, x, y)` (non-interactive, non-disabled, non-modal HUD nodes pass through unless inside a capturing floating Clay root or container). `ViewportHooks.describe` uses `SemanticTree.viewportWriter()` + `finish()` so projected viewport children are placed at the owning viewport's Clay paint rank in O(N + K) and inherit modal occlusion (`SemanticWriter.occluded`, defaulting to `false` for direct struct construction) relative to later floating or post-resolve modals; occluded nodes never establish a new modal barrier or steal focus from active controls. `AgentSession.dispatchPointer()` (and `HeadlessDriver.dispatchPointer()`) gate `route_viewport_input` on semantic role/occlusion (returning `target_occluded` when a targeted viewport's `from` point is covered by an overlay) and latch active press/drag capture consistently from `pointer_down` through `pointer_up` without leaking captured events to `app.on_event`. `Role` is a non-exhaustive `enum(u8)` (`button`, `slider`, `toggle`, `input`, `tab`, `list_item`, `viewport`, `viewport_object`, `text`, `dialog`, `panel`, `custom`, `image`, `progress`, `list`, `grid`, `link`, `_`) with `Role.name()` returning stable snake_case wire strings (`"custom"` for unnamed values) and `Role.isViewport()` matching `.viewport` / `.viewport_object`, so future `v1.x` minor releases can add roles without breaking consumer `switch` statements that include an `else` prong.
 
 - **`AgentSession` live-host hooks (`src/headless/session.zig`):**
@@ -376,8 +380,11 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 | `seek` | `{"op":"seek","frames":30}` or `{"op":"seek","time_ms":2500.0}` or `{"op":"seek","settle":true,"max_frames":180}` | `{"ok":true,"frame":73,"time_ms":1216.67,"settled":true,"steps_taken":14}` (`frames` capped at `3600`, `max_frames` capped at `600`; includes `"truncated":true` only when `SemanticTree.truncated == true`). |
 | `resize` | `{"op":"resize","width":3840,"height":2160,"dpr":2.0}` | `{"ok":true,"viewport":{"w":3840,"h":2160,"dpr":2.00}}` (includes `"truncated":true` only when `SemanticTree.truncated == true`). |
 | `export_frame` | `{"op":"export_frame","width":3840,"height":2160,"time_ms":1000.0,"png":"captures/4k.png"}` | `{"ok":true,"frame":61,"png":"captures/4k.png","render_ms":18.40}` (at 60 Hz, calls the app update and renders frame 60, then reports the post-step clock index 61. Restores the prior viewport and clock after capture. App-owned update effects persist. Fails closed with `"semantic_tree_truncated"` after restoring viewport/clock if `SemanticTree.truncated == true`). |
+| `query` | `{"op":"query","role":"button","text":"Save","id_prefix":"nav.","visible":true,"limit":20}` | `{"ok":true,"frame":61,"count":1,"nodes":[...]}` (filters without stepping; `include_hidden` includes clipped nodes while keeping `.privacy == .hidden` nodes omitted and `.secret` values redacted). |
+| `wait` | `{"op":"wait","until":"settled","max_frames":180}` (or `exists` / `gone` / `visible` / `value` with `target`) | `{"ok":true,"frame":65,"time_ms":1083.33,"settled":true,"steps_taken":4}` (honors `AppCallbacks.is_quiescent` and tick budgets; returns `"wait_timeout"` when the condition is still false). |
+| `assert` | `{"op":"assert","target":"Save","exists":true,"role":"button","visible":true}` | `{"ok":true,"frame":65}` or `{"ok":false,"error":"assertion_failed","mismatches":["focused"]}` (checks current semantic state without stepping). |
 
-`snapshot` with `png` and `export_frame` need a GPU-backed session: `HeadlessDriver`, or a live host that supplies `BackendHooks.capture_png`. Semantics-only backends such as `CpuDriver` answer `{"ok":false,"error":"capture_unsupported"}`. Pixel `probe` values come back only when the backend supplies `BackendHooks.probe_pixel`.
+`snapshot` with `png` and `export_frame` need a GPU-backed session: `HeadlessDriver`, or a live host that supplies `BackendHooks.capture_png`. Semantics-only backends such as `CpuDriver` answer `{"ok":false,"error":"capture_unsupported"}`. Pixel `probe` values come back only when the backend supplies `BackendHooks.probe_pixel`. MCP `kiln_snapshot` and `kiln_export_frame` also support `"inline_image":true` when `ServerConfig.capture_dir` is configured, appending a base64 `image/png` content block read through the same safe relative-path jail. `CpuDriver` runs `GpuViewport.describe()` with matching scissor/modal semantics and exposes `drag`, `wheel`, `focus`, `hover`, and `lastCommands()`.
 
 ### Output Path Confinement
 
