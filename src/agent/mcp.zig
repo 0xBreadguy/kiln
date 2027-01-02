@@ -39,6 +39,10 @@ pub const CustomToolOutput = struct {
     allocator: std.mem.Allocator,
     inline_png_bytes: ?[]u8 = null,
     inline_capture_rel: ?[]u8 = null,
+    /// Serialized JSON-RPC request `id` and active `ServerConfig.max_line_bytes`, populated by
+    /// `McpServer` so handlers can check exact inline PNG line budgets without hardcoding envelopes.
+    id_raw: []const u8 = "null",
+    max_line_bytes: usize = DEFAULT_MAX_LINE_BYTES,
 
     pub fn deinit(self: *CustomToolOutput) void {
         if (self.inline_png_bytes) |b| self.allocator.free(b);
@@ -47,12 +51,29 @@ pub const CustomToolOutput = struct {
         self.inline_capture_rel = null;
     }
 
+    /// Returns true when a PNG of `png_len` bytes fits within both `MAX_INLINE_PNG_BYTES` (8 MiB)
+    /// and the active JSON-RPC `max_line_bytes` envelope alongside `text_payload`.
+    pub fn canFitInlinePng(self: *const CustomToolOutput, text_payload: []const u8, png_len: usize) bool {
+        if (png_len > MAX_INLINE_PNG_BYTES) return false;
+        const trimmed = std.mem.trimEnd(u8, text_payload, "\r\n");
+        return inlineImageResponseLineLen(self.id_raw, trimmed, png_len) <= self.max_line_bytes;
+    }
+
     /// Attaches trusted PNG bytes to be base64-encoded as an MCP `image/png` block.
     /// Replaces any previously attached image.
     pub fn attachPngBytes(self: *CustomToolOutput, png_bytes: []const u8) error{OutOfMemory}!void {
         const copy = try self.allocator.dupe(u8, png_bytes);
         self.deinit();
         self.inline_png_bytes = copy;
+    }
+
+    /// Attaches `png_bytes` only when `canFitInlinePng(text_payload, png_bytes.len)` holds.
+    /// Returns `false` without mutating any attachment when the inline image would exceed the line
+    /// or byte budget so callers can preserve their `ok: true` text response and degrade gracefully.
+    pub fn tryAttachPngBytes(self: *CustomToolOutput, text_payload: []const u8, png_bytes: []const u8) error{OutOfMemory}!bool {
+        if (!self.canFitInlinePng(text_payload, png_bytes.len)) return false;
+        try self.attachPngBytes(png_bytes);
+        return true;
     }
 
     /// Attaches a PNG relative to `ServerConfig.capture_dir`, read through the same strict
@@ -83,7 +104,8 @@ pub const CustomTool = struct {
     ctx: ?*anyopaque = null,
     handler: CustomToolHandler = unusedCustomToolHandler,
     /// Optional structured handler that can attach an inline `image/png` block via
-    /// `CustomToolOutput.attachPngBytes` or `attachCapturePng`. Preferred over `handler` when non-null.
+    /// `CustomToolOutput.attachPngBytes`, `tryAttachPngBytes` / `canFitInlinePng`, or
+    /// `attachCapturePng`. Preferred over `handler` when non-null.
     rich_handler: ?CustomToolHandlerWithOutput = null,
 };
 
@@ -527,7 +549,12 @@ pub const McpServer = struct {
     fn runLocalTool(self: *McpServer, custom: ?CustomTool, input: []const u8, id_raw: []const u8, writer: *std.Io.Writer, inline_image: bool) !void {
         var out: ToolOutput = .{ .allocator = self.allocator, .limit = self.cfg.max_line_bytes };
         defer self.allocator.free(out.writer.buffer);
-        var rich_out: CustomToolOutput = .{ .text = &out.writer, .allocator = self.allocator };
+        var rich_out: CustomToolOutput = .{
+            .text = &out.writer,
+            .allocator = self.allocator,
+            .id_raw = id_raw,
+            .max_line_bytes = self.cfg.max_line_bytes,
+        };
         defer rich_out.deinit();
         const result = if (custom) |ct|
             if (ct.rich_handler) |rh|
@@ -2834,6 +2861,15 @@ test "McpServer rich CustomTool inline PNG and exact preflight line-size check" 
             try out.text.writeAll("{\"ok\":true,\"out_path\":\"sheet.png\"}");
             try out.attachCapturePng("sheet.png");
         }
+        fn gracefulTool(raw: ?*anyopaque, _: std.mem.Allocator, _: []const u8, out: *CustomToolOutput) anyerror!void {
+            const img: *const []const u8 = @ptrCast(@alignCast(raw.?));
+            const base_text = "{\"ok\":true,\"note\":\"a\\\"b\\nc\\x01\"}";
+            if (try out.tryAttachPngBytes(base_text, img.*)) {
+                try out.text.writeAll(base_text);
+            } else {
+                try out.text.writeAll("{\"ok\":true,\"inline_image_error\":\"inline_image_too_large\"}");
+            }
+        }
     };
     var dummy: u8 = 0;
     const png_slice: []const u8 = png;
@@ -2841,6 +2877,7 @@ test "McpServer rich CustomTool inline PNG and exact preflight line-size check" 
         .{ .name = "render_bytes", .description = "Return PNG bytes", .ctx = @ptrCast(@constCast(&png_slice)), .rich_handler = Handlers.bytesTool },
         .{ .name = "render_bad", .description = "Return bad PNG", .rich_handler = Handlers.badBytesTool },
         .{ .name = "render_path", .description = "Return jailed PNG", .rich_handler = Handlers.pathTool },
+        .{ .name = "render_graceful", .description = "Degrade when PNG exceeds line budget", .ctx = @ptrCast(@constCast(&png_slice)), .rich_handler = Handlers.gracefulTool },
     };
 
     const long_id = "\"request-id-with-extra-length-0123456789abcdef0123456789abcdef\"";
@@ -2888,4 +2925,24 @@ test "McpServer rich CustomTool inline PNG and exact preflight line-size check" 
     defer parsed_path.deinit();
     try std.testing.expect(!parsed_path.value.object.get("result").?.object.get("isError").?.bool);
     try std.testing.expectEqual(@as(usize, 2), parsed_path.value.object.get("result").?.object.get("content").?.array.items.len);
+
+    // tryAttachPngBytes succeeds at exact_len and degrades gracefully (ok:true text only) at exact_len - 1.
+    const graceful_req = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"tools/call\",\"params\":{{\"name\":\"render_graceful\",\"arguments\":{{}}}}}}", .{long_id});
+    defer std.testing.allocator.free(graceful_req);
+    out.clearRetainingCapacity();
+    try mcp_fit.processLine(graceful_req, &out.writer);
+    var parsed_g_fit = try parseTestJsonRpcLine(out.written());
+    defer parsed_g_fit.deinit();
+    try std.testing.expect(!parsed_g_fit.value.object.get("result").?.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), parsed_g_fit.value.object.get("result").?.object.get("content").?.array.items.len);
+
+    out.clearRetainingCapacity();
+    try mcp_tight.processLine(graceful_req, &out.writer);
+    var parsed_g_tight = try parseTestJsonRpcLine(out.written());
+    defer parsed_g_tight.deinit();
+    const tight_res = parsed_g_tight.value.object.get("result").?.object;
+    try std.testing.expect(!tight_res.get("isError").?.bool);
+    const tight_content = tight_res.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tight_content.len);
+    try std.testing.expect(std.mem.find(u8, tight_content[0].object.get("text").?.string, "\"inline_image_error\":\"inline_image_too_large\"") != null);
 }

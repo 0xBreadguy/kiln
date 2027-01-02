@@ -75,7 +75,11 @@ pub const LiveHost = struct {
     }
 };
 
-fn maskCapturePixels(allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rgba: []u8, width: i32, height: i32, dpr: f32, sem: *const kiln.layout.semantics.SemanticTree, clear_color: [4]f32) void {
+/// Applies group-aware privacy masking (`.secret` hatch, `.hidden` clear-color fill) to a top-down
+/// RGBA8 capture buffer in memory (`rgba` must hold at least `width * height * 4` bytes). Falls
+/// back to layout-space masking when `renderer` is `null`, and redacts the full frame when
+/// `sem.truncated` is true or mask collection returns an error.
+pub fn maskCapturePixels(allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rgba: []u8, width: i32, height: i32, dpr: f32, sem: *const kiln.layout.semantics.SemanticTree, clear_color: [4]f32) void {
     if (sem.truncated or renderer == null) {
         kiln.headless.session.maskPrivatePixels(rgba, width, height, dpr, sem, clear_color);
         return;
@@ -113,6 +117,58 @@ fn createCaptureColorTex(comptime gl_api: type, fb_w: i32, fb_h: i32) gl_api.GLu
     gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_WRAP_T, gl_api.GL_CLAMP_TO_EDGE);
     gl_api.glTexImage2D(gl_api.GL_TEXTURE_2D, 0, gl_api.GL_RGBA8, fb_w, fb_h, 0, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, null);
     return tex;
+}
+
+fn captureFboToPng(
+    allocator: std.mem.Allocator,
+    fbo: anytype,
+    width: i32,
+    height: i32,
+    renderer: ?*const kiln.gfx.renderer.Renderer,
+    rel_path: []const u8,
+    output_dir: std.Io.Dir,
+    sem: *const kiln.layout.semantics.SemanticTree,
+    dpr: f32,
+    clear_color: [4]f32,
+) !void {
+    try kiln.headless.png.validateSafeRelativePath(rel_path);
+    const rgba = try kiln.headless.png.readFramebufferRgba(allocator, fbo, width, height);
+    defer allocator.free(rgba);
+    maskCapturePixels(allocator, renderer, rgba, width, height, dpr, sem, clear_color);
+    const png_bytes = try kiln.headless.png.encodePng(allocator, width, height, rgba);
+    defer allocator.free(png_bytes);
+    try kiln.headless.png.writeBytesAtomicInDir(output_dir, rel_path, png_bytes);
+}
+
+fn verifyCaptureFbo(
+    allocator: std.mem.Allocator,
+    fbo: anytype,
+    width: i32,
+    height: i32,
+    renderer: *kiln.gfx.renderer.Renderer,
+    sem: *const kiln.layout.semantics.SemanticTree,
+    dpr: f32,
+    clear_color: [4]f32,
+    params: kiln.headless.session.VerifyPaintParams,
+    writer: *std.Io.Writer,
+) !void {
+    if (fbo == 0 or width <= 0 or height <= 0) return error.InvalidDimensions;
+    const rgba = try kiln.headless.png.readFramebufferRgba(allocator, fbo, width, height);
+    defer allocator.free(rgba);
+    maskCapturePixels(allocator, renderer, rgba, width, height, dpr, sem, clear_color);
+    var rep = try renderer.verifyPaintContracts(allocator, sem, .{
+        .min_contrast = params.min_contrast orelse 3.0,
+        .min_body_contrast = params.min_body_contrast,
+        .max_clipped = params.max_clipped orelse 0.1,
+        .framebuffer = .{
+            .rgba = rgba,
+            .width = width,
+            .height = height,
+            .clear_color = clear_color,
+        },
+    });
+    defer rep.deinit(allocator);
+    try rep.writeJson(writer);
 }
 
 /// Offscreen RGBA8 capture target. Instantiate only in a GL binary; CPU tests never call these methods.
@@ -172,13 +228,14 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
         }
 
         pub fn captureMaskedPngWithRenderer(self: *const Self, allocator: std.mem.Allocator, renderer: ?*const kiln.gfx.renderer.Renderer, rel_path: []const u8, output_dir: std.Io.Dir, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32) !void {
-            try kiln.headless.png.validateSafeRelativePath(rel_path);
-            const rgba = try kiln.headless.png.readFramebufferRgba(allocator, self.fbo, self.width, self.height);
-            defer allocator.free(rgba);
-            maskCapturePixels(allocator, renderer, rgba, self.width, self.height, dpr, sem, clear_color);
-            const png_bytes = try kiln.headless.png.encodePng(allocator, self.width, self.height, rgba);
-            defer allocator.free(png_bytes);
-            try kiln.headless.png.writeBytesAtomicInDir(output_dir, rel_path, png_bytes);
+            try captureFboToPng(allocator, self.fbo, self.width, self.height, renderer, rel_path, output_dir, sem, dpr, clear_color);
+        }
+
+        /// Reads this FBO into top-down RGBA8, applies group-aware privacy masking (`maskCapturePixels`),
+        /// evaluates `renderer.verifyPaintContracts()` with `params` overrides, and writes the JSON
+        /// report to `writer` — matching `HeadlessDriver.verifyPaintWithOptionsCb`.
+        pub fn verifyPaintWithOptions(self: *const Self, allocator: std.mem.Allocator, renderer: *kiln.gfx.renderer.Renderer, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32, params: kiln.headless.session.VerifyPaintParams, writer: *std.Io.Writer) !void {
+            try verifyCaptureFbo(allocator, self.fbo, self.width, self.height, renderer, sem, dpr, clear_color, params, writer);
         }
     };
 }
@@ -189,7 +246,8 @@ pub const AppNapGuard = struct {
     lib: ?*anyopaque = null,
 
     pub const Options = struct {
-        /// Human-readable reason shown in macOS Activity Monitor / `pmset`.
+        /// Non-empty human-readable reason shown in macOS Activity Monitor / `pmset`.
+        /// Passing an empty string returns an inactive guard without calling `NSProcessInfo`.
         reason: [*:0]const u8 = "Kiln live host",
         /// Opt into `NSActivityLatencyCritical` (`0xFF00000000`). Defaults to `false` to avoid
         /// unnecessary power draw while still preventing App Nap throttling.
@@ -286,6 +344,7 @@ const MacosObjc = struct {
 };
 
 fn beginMacos(opts: AppNapGuard.Options) AppNapGuard {
+    if (opts.reason[0] == 0) return .{};
     const lib = MacosDl.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1) orelse return .{};
     var keep_lib = false;
     defer if (!keep_lib) {
@@ -333,6 +392,9 @@ test "AppNapGuard options mask out logout-blocking bits and guard stays balanced
     } else {
         try std.testing.expect(!guard.isActive());
     }
+    var empty_guard = AppNapGuard.beginWithOptions(.{ .reason = "" });
+    defer empty_guard.deinit();
+    try std.testing.expect(!empty_guard.isActive());
     try std.testing.expectEqual(DEFAULT_LIVE_TICK_BUDGET, @as(u32, 120));
 }
 
@@ -408,4 +470,14 @@ test "LiveCaptureFbo type instantiates without pulling GL into this CPU test bin
     const Fbo = LiveCaptureFbo(FakeGl);
     const fbo = Fbo{};
     try std.testing.expectEqual(@as(u32, 0), fbo.fbo);
+
+    // maskCapturePixels is exported and masks layout-space private regions without GL.
+    var sem = kiln.layout.semantics.SemanticTree.init(std.testing.allocator);
+    defer sem.deinit();
+    var w = kiln.layout.semantics.SemanticWriter{ .tree = &sem, .clip_bounds = .{ .x = 0, .y = 0, .w = 8, .h = 8 } };
+    w.emit(.{ .id = "hid", .role = .text, .privacy = .hidden }, .{ .x = 0, .y = 0, .w = 4, .h = 4 });
+    var rgba: [8 * 8 * 4]u8 = @splat(0xEE);
+    maskCapturePixels(std.testing.allocator, null, &rgba, 8, 8, 1.0, &sem, .{ 0.0, 0.0, 0.0, 1.0 });
+    try std.testing.expectEqual([4]u8{ 0, 0, 0, 255 }, rgba[0..4].*);
+    try std.testing.expectEqual([4]u8{ 0xEE, 0xEE, 0xEE, 0xEE }, rgba[4 * 4 ..][0..4].*);
 }
