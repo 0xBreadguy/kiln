@@ -1,5 +1,5 @@
-//! Manifest-driven pre-baked glyph atlas (`KLA1` format: LZ4 metadata/kerning +
-//! chunked LZ4 `GL_COMPRESSED_R11_EAC` 4x4 blocks with Wyhash integrity check).
+//! Pre-baked KLA1 coverage and KLA2 hybrid glyph/icon atlases. Both use LZ4
+//! metadata and chunked LZ4 `GL_COMPRESSED_R11_EAC` blocks with a Wyhash check.
 //!
 //! Runtime features:
 //! - Zero `.ttf` bytes and zero `stb_truetype` in target binaries.
@@ -153,6 +153,8 @@ pub const BakedFace = struct {
     ascent: f32,
     descent: f32,
     line_gap: f32,
+    /// Distance in baked texels represented by the full SDF channel range.
+    sdf_spread_px: f32 = 0.0,
     /// Non-negative when all printable ASCII glyphs (32..126) share identical `xadvance`.
     mono_advance: f32 = -1.0,
     glyphs: [GLYPHS_PER_FACE]GlyphMetric = @splat(.{}),
@@ -188,9 +190,32 @@ pub const BakedFace = struct {
 };
 
 // -----------------------------------------------------------------------------
-// KLA1 container format
+// KLA1 and KLA2 container formats
 // -----------------------------------------------------------------------------
+pub const BakedShape = struct {
+    name_hash: u64,
+    name_offset: u32,
+    name_len: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+    /// Dimensions of the sampled rectangle, including SDF padding, in baked texels.
+    w: f32,
+    h: f32,
+    viewbox_w: f32,
+    viewbox_h: f32,
+    sdf_spread_px: f32,
+};
+
 pub const ATLAS_MAGIC = "KLA1";
+pub const ATLAS_MAGIC_KLA2 = "KLA2";
+pub const MAX_SHAPES = 4096;
+pub const MAX_SHAPE_NAME_LEN = 255;
+const kla2_version: u32 = 1;
+const shape_record_len = 36;
+pub const AtlasFormat = enum { kla1, kla2 };
+
 pub const FACE_RECORD_LEN: usize = 2 + 5 * 4 + GLYPHS_PER_FACE * 10;
 
 // Legacy headers have no flags word. Bit 31 of the encoded width announces a
@@ -216,6 +241,17 @@ pub const AtlasHeader = struct {
     compressed_bitmap_len: u32,
     flags: u32 = 0,
     extra_codepoint_count: u32 = 0,
+    format: AtlasFormat = .kla1,
+    shape_count: u32 = 0,
+    string_len: u32 = 0,
+
+    fn metadataLen(hdr: AtlasHeader) usize {
+        const extras = hdr.extra_codepoint_count;
+        const legacy = extendedMetadataByteLen(hdr.font_count, hdr.face_count, extras);
+        if (hdr.format == .kla1) return legacy;
+        return legacy + @as(usize, hdr.face_count) * (4 + (GLYPHS_PER_FACE + extras) * 4) +
+            @as(usize, hdr.shape_count) * shape_record_len + hdr.string_len;
+    }
 };
 
 pub fn metadataByteLen(font_count: usize, face_count: usize) usize {
@@ -239,9 +275,26 @@ fn packInt(comptime T: type, value: f32) !T {
 }
 
 pub fn writeAtlasPrefix(allocator: std.mem.Allocator, writer: *std.Io.Writer, geometry: AtlasHeader, faces: []const BakedFace, kern: []const [KERN_N * KERN_N]i16) !void {
+    try writeAtlasPrefixWithShapes(allocator, writer, geometry, faces, kern, &.{}, &.{});
+}
+
+/// KLA2 uses the nine KLA1 header words without the extended-width bit, followed by
+/// version, extra scalar count, shape count and name byte count (all little-endian u32).
+/// Its metadata extends the KLA1 face records with spread and wider dimensions/offsets,
+/// then appends shape records sorted by (Wyhash, name) and their concatenated UTF-8 names.
+pub fn writeAtlasPrefixWithShapes(allocator: std.mem.Allocator, writer: *std.Io.Writer, geometry: AtlasHeader, faces: []const BakedFace, kern: []const [KERN_N * KERN_N]i16, shapes: []const BakedShape, names: []const u8) !void {
     const codepoints = if (faces.len == 0) &.{} else faces[0].extra_codepoints;
-    if (codepoints.len > MAX_EXTRA_CODEPOINTS) return error.BadTextAtlas;
-    const meta_len = extendedMetadataByteLen(kern.len, faces.len, codepoints.len);
+    if (codepoints.len > MAX_EXTRA_CODEPOINTS or kern.len > MAX_FONTS or faces.len > 256 or
+        shapes.len > MAX_SHAPES or names.len > shapes.len * MAX_SHAPE_NAME_LEN) return error.BadTextAtlas;
+    const wide = geometry.format == .kla2;
+    if (!wide and shapes.len != 0) return error.BadTextAtlas;
+    var hdr = geometry;
+    hdr.font_count = @intCast(kern.len);
+    hdr.face_count = @intCast(faces.len);
+    hdr.extra_codepoint_count = @intCast(codepoints.len);
+    hdr.shape_count = @intCast(shapes.len);
+    hdr.string_len = @intCast(names.len);
+    const meta_len = hdr.metadataLen();
     const metadata = try allocator.alloc(u8, meta_len);
     defer allocator.free(metadata);
     var out: std.Io.Writer = .fixed(metadata);
@@ -257,36 +310,59 @@ pub fn writeAtlasPrefix(allocator: std.mem.Allocator, writer: *std.Io.Writer, ge
         if (!std.mem.eql(u32, face.extra_codepoints, codepoints) or face.extra_glyphs.len != codepoints.len) return error.BadTextAtlas;
         try out.writeInt(u16, face.font_id, .little);
         for ([_]f32{ face.px, face.unit_scale, face.ascent, face.descent, face.line_gap }) |v| try out.writeInt(u32, @bitCast(v), .little);
-        for (&face.glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah);
-        for (face.extra_glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah);
+        if (wide) try out.writeInt(u32, @bitCast(face.sdf_spread_px), .little);
+        if (!wide and face.sdf_spread_px != 0) return error.BadTextAtlas;
+        for (&face.glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah, wide);
+        for (face.extra_glyphs) |*g| try writeMetric(&out, g, face.unit_scale, aw, ah, wide);
     }
     for (kern) |*table| for (table) |k| try out.writeInt(i16, k, .little);
+    for (shapes) |shape| try writeShape(&out, shape, aw, ah);
+    try out.writeAll(names);
     if (out.end != meta_len) return error.BadTextAtlas;
 
     var compressed = try lz4.compress(allocator, metadata);
     defer compressed.deinit(allocator);
-    var hdr = geometry;
-    hdr.font_count = @intCast(kern.len);
-    hdr.face_count = @intCast(faces.len);
     hdr.compressed_metadata_len = @intCast(compressed.items.len);
-    if (codepoints.len != 0) hdr.atlas_w |= extended_width_bit;
-    try writer.writeAll(ATLAS_MAGIC);
+    if (!wide and codepoints.len != 0) hdr.atlas_w |= extended_width_bit;
+    try writer.writeAll(if (wide) ATLAS_MAGIC_KLA2 else ATLAS_MAGIC);
     inline for (legacy_header_fields) |field_name| try writer.writeInt(u32, @field(hdr, field_name), .little);
-    if (codepoints.len != 0) try writer.writeInt(u32, @intCast(codepoints.len), .little);
+    if (wide) {
+        for ([_]u32{ kla2_version, hdr.extra_codepoint_count, hdr.shape_count, hdr.string_len }) |value|
+            try writer.writeInt(u32, value, .little);
+    } else if (codepoints.len != 0) {
+        try writer.writeInt(u32, @intCast(codepoints.len), .little);
+    }
     try writer.writeAll(compressed.items);
 }
 
-fn writeMetric(out: *std.Io.Writer, g: *const GlyphMetric, unit_scale: f32, aw: f32, ah: f32) !void {
+fn writeMetric(out: *std.Io.Writer, g: *const GlyphMetric, unit_scale: f32, aw: f32, ah: f32, wide: bool) !void {
     const advance = try packInt(i16, g.xadvance / unit_scale);
     if (@as(u32, @bitCast(@as(f32, @floatFromInt(advance)) * unit_scale)) != @as(u32, @bitCast(g.xadvance)))
         return error.AtlasMetricNotExact;
     try out.writeInt(u16, try packInt(u16, g.u0 * aw), .little);
     try out.writeInt(u16, try packInt(u16, g.v0 * ah), .little);
-    try out.writeInt(u8, try packInt(u8, g.w), .little);
-    try out.writeInt(u8, try packInt(u8, g.h), .little);
-    try out.writeInt(i8, try packInt(i8, g.xoff), .little);
-    try out.writeInt(i8, try packInt(i8, g.yoff), .little);
+    if (wide) {
+        try out.writeInt(u16, try packInt(u16, g.w), .little);
+        try out.writeInt(u16, try packInt(u16, g.h), .little);
+        try out.writeInt(i16, try packInt(i16, g.xoff), .little);
+        try out.writeInt(i16, try packInt(i16, g.yoff), .little);
+    } else {
+        try out.writeInt(u8, try packInt(u8, g.w), .little);
+        try out.writeInt(u8, try packInt(u8, g.h), .little);
+        try out.writeInt(i8, try packInt(i8, g.xoff), .little);
+        try out.writeInt(i8, try packInt(i8, g.yoff), .little);
+    }
     try out.writeInt(i16, advance, .little);
+}
+
+fn writeShape(out: *std.Io.Writer, shape: BakedShape, aw: f32, ah: f32) !void {
+    try out.writeInt(u64, shape.name_hash, .little);
+    try out.writeInt(u32, shape.name_offset, .little);
+    try out.writeInt(u32, shape.name_len, .little);
+    for ([_]f32{ shape.u0 * aw, shape.v0 * ah, shape.w, shape.h }) |v|
+        try out.writeInt(u16, try packInt(u16, v), .little);
+    for ([_]f32{ shape.viewbox_w, shape.viewbox_h, shape.sdf_spread_px }) |v|
+        try out.writeInt(u32, @bitCast(v), .little);
 }
 
 const BlobReader = struct {
@@ -315,28 +391,98 @@ pub const ParsedAtlas = struct {
 
 pub fn parseAtlasBlob(blob: []const u8) !ParsedAtlas {
     var r = BlobReader{ .bytes = blob };
-    if (!std.mem.eql(u8, try r.take(4), ATLAS_MAGIC)) return error.BadTextAtlas;
+    const magic = try r.take(4);
+    const format: AtlasFormat = if (std.mem.eql(u8, magic, ATLAS_MAGIC)) .kla1 else if (std.mem.eql(u8, magic, ATLAS_MAGIC_KLA2)) .kla2 else return error.BadTextAtlas;
     var hdr: AtlasHeader = undefined;
     inline for (legacy_header_fields) |field_name| @field(hdr, field_name) = try r.int(u32);
+    hdr.format = format;
     hdr.flags = 0;
     hdr.extra_codepoint_count = 0;
-    if (hdr.atlas_w & extended_width_bit != 0) {
-        hdr.atlas_w &= ~extended_width_bit;
-        hdr.flags = ATLAS_FLAG_EXTRA_CODEPOINTS;
-        hdr.extra_codepoint_count = try r.int(u32);
-        if (hdr.extra_codepoint_count == 0 or hdr.extra_codepoint_count > MAX_EXTRA_CODEPOINTS) return error.BadTextAtlas;
-    }
-    if (hdr.atlas_w == 0 or hdr.atlas_w > MAX_ATLAS_DIM or hdr.atlas_w % 4 != 0 or
-        hdr.atlas_h == 0 or hdr.atlas_h > MAX_ATLAS_DIM or hdr.atlas_h % 8 != 0 or
-        hdr.used_rows >= hdr.atlas_h or
-        hdr.font_count == 0 or hdr.font_count > MAX_FONTS or
-        hdr.face_count == 0 or hdr.face_count > 256 or
-        hdr.compressed_metadata_len == 0)
-        return error.BadTextAtlas;
+    hdr.shape_count = 0;
+    hdr.string_len = 0;
+    try readAtlasHeaderExtension(&r, &hdr);
+    if (!validAtlasGeometry(hdr)) return error.BadTextAtlas;
     const metadata = try r.take(hdr.compressed_metadata_len);
     const compressed = try r.take(hdr.compressed_bitmap_len);
     if (r.pos != blob.len) return error.BadTextAtlas;
+    if (format == .kla2) {
+        try validateLz4Size(metadata, hdr.metadataLen());
+        try validateTextureStream(compressed, eac_r11.byteSize(hdr.atlas_w, hdr.atlas_h));
+    }
     return .{ .header = hdr, .metadata = metadata, .compressed = compressed };
+}
+
+fn readAtlasHeaderExtension(r: *BlobReader, hdr: *AtlasHeader) !void {
+    if (hdr.format == .kla2) {
+        if (try r.int(u32) != kla2_version) return error.BadTextAtlas;
+        hdr.extra_codepoint_count = try r.int(u32);
+        hdr.shape_count = try r.int(u32);
+        hdr.string_len = try r.int(u32);
+        if (hdr.shape_count > MAX_SHAPES or hdr.string_len < hdr.shape_count or
+            hdr.string_len > hdr.shape_count * MAX_SHAPE_NAME_LEN) return error.BadTextAtlas;
+        if (hdr.face_count < hdr.font_count or hdr.overflow_glyphs != 0) return error.BadTextAtlas;
+        const max_missing = @as(u64, hdr.face_count) * (GLYPHS_PER_FACE + @as(u64, hdr.extra_codepoint_count));
+        if (hdr.missing_glyphs > max_missing) return error.BadTextAtlas;
+    } else if (hdr.atlas_w & extended_width_bit != 0) {
+        hdr.atlas_w &= ~extended_width_bit;
+        hdr.extra_codepoint_count = try r.int(u32);
+        if (hdr.extra_codepoint_count == 0) return error.BadTextAtlas;
+    }
+    if (hdr.extra_codepoint_count > MAX_EXTRA_CODEPOINTS) return error.BadTextAtlas;
+    if (hdr.extra_codepoint_count != 0) hdr.flags = ATLAS_FLAG_EXTRA_CODEPOINTS;
+}
+
+fn validAtlasGeometry(hdr: AtlasHeader) bool {
+    return hdr.atlas_w > 0 and hdr.atlas_w <= MAX_ATLAS_DIM and hdr.atlas_w % 4 == 0 and
+        hdr.atlas_h > 0 and hdr.atlas_h <= MAX_ATLAS_DIM and hdr.atlas_h % 8 == 0 and
+        hdr.used_rows < hdr.atlas_h and hdr.font_count > 0 and hdr.font_count <= MAX_FONTS and
+        hdr.face_count > 0 and hdr.face_count <= 256 and hdr.compressed_metadata_len != 0;
+}
+
+fn lz4Length(r: *BlobReader, nibble: u8, limit: usize) !usize {
+    var len: usize = nibble;
+    if (nibble == 15) {
+        while (true) {
+            len += try r.int(u8);
+            if (len > limit) return error.BadTextAtlas;
+            if (r.bytes[r.pos - 1] != 255) break;
+        }
+    }
+    if (len > limit) return error.BadTextAtlas;
+    return len;
+}
+
+/// Check the output size without allocating or writing the inflated bytes.
+fn validateLz4Size(bytes: []const u8, output_len: usize) !void {
+    var r: BlobReader = .{ .bytes = bytes };
+    var produced: usize = 0;
+    while (r.pos < bytes.len) {
+        const token = try r.int(u8);
+        const literals = try lz4Length(&r, token >> 4, output_len - produced);
+        _ = try r.take(literals);
+        produced += literals;
+        if (r.pos == bytes.len and produced == output_len) return;
+        const offset = try r.int(u16);
+        if (offset == 0 or offset > produced or output_len - produced < 4) return error.BadTextAtlas;
+        produced += 4 + try lz4Length(&r, token & 15, output_len - produced - 4);
+    }
+    return error.BadTextAtlas;
+}
+
+fn validateTextureStream(bytes: []const u8, output_len: usize) !void {
+    if (bytes.len < 8) return error.BadTextAtlas;
+    const payload = bytes[0 .. bytes.len - 8];
+    const hash = std.mem.readInt(u64, bytes[payload.len..][0..8], .little);
+    var r: BlobReader = .{ .bytes = payload };
+    var remaining = output_len;
+    while (remaining > 0) {
+        const packed_len = try r.int(u32);
+        const raw = try r.int(u32);
+        if (raw != @min(remaining, eac_r11.CHUNK_CAPACITY)) return error.BadTextAtlas;
+        try validateLz4Size(try r.take(packed_len), raw);
+        remaining -= raw;
+    }
+    if (r.pos != payload.len or hash != std.hash.Wyhash.hash(0, payload)) return error.BadTextAtlas;
 }
 
 fn inRange(v: f32, lo: f32, hi: f32) bool {
@@ -350,11 +496,29 @@ pub fn decodeAtlasMetadata(allocator: std.mem.Allocator, parsed: ParsedAtlas, fa
 /// The extra buffers must outlive `faces`. Allocate count codepoints and
 /// count * face_count metrics using the validated header's extra_codepoint_count.
 pub fn decodeAtlasMetadataWithExtras(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16, codepoints: []u32, extra_metrics: []GlyphMetric) !void {
+    try decodeMetadata(allocator, parsed, faces, kern, codepoints, extra_metrics, null);
+}
+
+pub const ShapeStorage = struct {
+    shapes: []BakedShape,
+    names: []u8,
+};
+
+/// The shape and name buffers must outlive lookups on the decoded atlas.
+pub fn decodeAtlasMetadataWithShapes(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16, codepoints: []u32, extra_metrics: []GlyphMetric, storage: ShapeStorage) !void {
+    if (storage.shapes.len != parsed.header.shape_count or storage.names.len != parsed.header.string_len)
+        return error.BadTextAtlas;
+    try decodeMetadata(allocator, parsed, faces, kern, codepoints, extra_metrics, storage);
+}
+
+fn decodeMetadata(allocator: std.mem.Allocator, parsed: ParsedAtlas, faces: []BakedFace, kern: [][KERN_N * KERN_N]i16, codepoints: []u32, extra_metrics: []GlyphMetric, storage: ?ShapeStorage) !void {
     const header = parsed.header;
     if (faces.len != header.face_count or faces.len > 256 or kern.len != header.font_count or kern.len > MAX_FONTS or
         codepoints.len != header.extra_codepoint_count or codepoints.len > MAX_EXTRA_CODEPOINTS or
         extra_metrics.len != codepoints.len * faces.len) return error.BadTextAtlas;
-    const meta_len = extendedMetadataByteLen(kern.len, faces.len, codepoints.len);
+    if (header.shape_count > MAX_SHAPES or header.string_len > header.shape_count * MAX_SHAPE_NAME_LEN)
+        return error.BadTextAtlas;
+    const meta_len = header.metadataLen();
     const metadata = try allocator.alloc(u8, meta_len);
     defer allocator.free(metadata);
     try lz4.decompress(parsed.metadata, metadata);
@@ -365,13 +529,76 @@ pub fn decodeAtlasMetadataWithExtras(allocator: std.mem.Allocator, parsed: Parse
         try validateExtraCodepoint(cp.*, previous);
         previous = cp.*;
     }
+    var seen_fonts: std.bit_set.IntegerBitSet(MAX_FONTS) = .empty;
     for (faces, 0..) |*face, i| {
         const metrics = extra_metrics[i * codepoints.len ..][0..codepoints.len];
         face.* = try readFace(&r, header, codepoints, metrics);
+        seen_fonts.set(face.font_id);
     }
+    if (header.format == .kla2 and seen_fonts.count() != kern.len) return error.BadTextAtlas;
     for (kern) |*table| for (table) |*k| {
         k.* = try r.int(i16);
     };
+    if (header.format == .kla2) try readShapes(&r, header, storage);
+    if (r.pos != metadata.len) return error.BadTextAtlas;
+}
+
+fn readShapes(r: *BlobReader, header: AtlasHeader, storage: ?ShapeStorage) !void {
+    var records: BlobReader = .{ .bytes = try r.take(@as(usize, header.shape_count) * shape_record_len) };
+    const names = try r.take(header.string_len);
+    var next_name: usize = 0;
+    var previous_hash: u64 = 0;
+    var previous_name: []const u8 = "";
+    for (0..header.shape_count) |i| {
+        const shape = try readShape(&records, header);
+        if (shape.name_offset != next_name or shape.name_len == 0 or
+            shape.name_len > MAX_SHAPE_NAME_LEN or shape.name_len > names.len - next_name) return error.BadTextAtlas;
+        const name = names[next_name..][0..shape.name_len];
+        if (!std.unicode.utf8ValidateSlice(name) or std.mem.findScalar(u8, name, 0) != null or
+            std.hash.Wyhash.hash(0, name) != shape.name_hash) return error.BadTextAtlas;
+        if (i != 0 and (shape.name_hash < previous_hash or
+            (shape.name_hash == previous_hash and std.mem.order(u8, previous_name, name) != .lt))) return error.BadTextAtlas;
+        previous_hash = shape.name_hash;
+        previous_name = name;
+        next_name += shape.name_len;
+        if (storage) |out| out.shapes[i] = shape;
+    }
+    if (next_name != names.len) return error.BadTextAtlas;
+    if (storage) |out| @memcpy(out.names, names);
+}
+
+fn readShape(r: *BlobReader, header: AtlasHeader) !BakedShape {
+    const hash = try r.int(u64);
+    const offset = try r.int(u32);
+    const len = try r.int(u32);
+    const x = try r.int(u16);
+    const y = try r.int(u16);
+    const w = try r.int(u16);
+    const h = try r.int(u16);
+    const vw = try r.float();
+    const vh = try r.float();
+    const spread = try r.float();
+    if (!(vw > 0 and vh > 0) or !std.math.isFinite(vw) or !std.math.isFinite(vh) or
+        !validSpread(spread) or spread == 0 or w == 0 or h == 0) return error.BadTextAtlas;
+    const uv = try rectUv(header, x, y, w, h, true);
+    return .{
+        .name_hash = hash,
+        .name_offset = offset,
+        .name_len = len,
+        .u0 = uv[0],
+        .v0 = uv[1],
+        .u1 = uv[2],
+        .v1 = uv[3],
+        .w = @floatFromInt(w),
+        .h = @floatFromInt(h),
+        .viewbox_w = vw,
+        .viewbox_h = vh,
+        .sdf_spread_px = spread,
+    };
+}
+
+fn validSpread(spread: f32) bool {
+    return inRange(spread, 0, MAX_ATLAS_DIM);
 }
 
 fn readFace(r: *BlobReader, header: AtlasHeader, codepoints: []const u32, extra_metrics: []GlyphMetric) !BakedFace {
@@ -385,6 +612,8 @@ fn readFace(r: *BlobReader, header: AtlasHeader, codepoints: []const u32, extra_
     if (!inRange(px, 1.0, 512.0) or !(unit_scale > 0.0 and unit_scale <= 10.0) or
         !inRange(ascent, -2048.0, 2048.0) or !inRange(descent, -2048.0, 2048.0) or
         !inRange(line_gap, -2048.0, 2048.0) or ascent < descent) return error.BadTextAtlas;
+    const spread = if (header.format == .kla2) try r.float() else 0.0;
+    if (!validSpread(spread)) return error.BadTextAtlas;
     var face = BakedFace{
         .font_id = font_id,
         .px = px,
@@ -392,35 +621,58 @@ fn readFace(r: *BlobReader, header: AtlasHeader, codepoints: []const u32, extra_
         .ascent = ascent,
         .descent = descent,
         .line_gap = line_gap,
+        .sdf_spread_px = spread,
         .glyphs = undefined,
         .extra_codepoints = codepoints,
         .extra_glyphs = extra_metrics,
     };
-    for (&face.glyphs) |*g| g.* = try readMetric(r, header, unit_scale);
-    for (extra_metrics) |*g| g.* = try readMetric(r, header, unit_scale);
+    for (&face.glyphs) |*g| g.* = try readMetric(r, header, unit_scale, spread > 0);
+    for (extra_metrics) |*g| g.* = try readMetric(r, header, unit_scale, spread > 0);
     return face;
 }
 
-fn readMetric(r: *BlobReader, header: AtlasHeader, unit_scale: f32) !GlyphMetric {
-    const x: usize = try r.int(u16);
-    const y: usize = try r.int(u16);
-    const w: usize = try r.int(u8);
-    const h: usize = try r.int(u8);
-    const xoff: f32 = @floatFromInt(try r.int(i8));
-    const yoff: f32 = @floatFromInt(try r.int(i8));
+fn readMetric(r: *BlobReader, header: AtlasHeader, unit_scale: f32, sdf: bool) !GlyphMetric {
+    const wide = header.format == .kla2;
+    const x = try r.int(u16);
+    const y = try r.int(u16);
+    const w: u16 = if (wide) try r.int(u16) else try r.int(u8);
+    const h: u16 = if (wide) try r.int(u16) else try r.int(u8);
+    const xoff: i16 = if (wide) try r.int(i16) else try r.int(i8);
+    const yoff: i16 = if (wide) try r.int(i16) else try r.int(i8);
     const xadv = @as(f32, @floatFromInt(try r.int(i16))) * unit_scale;
     if (!std.math.isFinite(xadv) or xadv < 0.0) return error.BadTextAtlas;
-    var g: GlyphMetric = .{ .xoff = xoff, .yoff = yoff, .w = @floatFromInt(w), .h = @floatFromInt(h), .xadvance = xadv };
+    var uv: [4]f32 = @splat(0);
     if (w != 0 and h != 0) {
-        if (x + w > header.atlas_w or y + h > header.used_rows) return error.BadTextAtlas;
-        const aw: f32 = @floatFromInt(header.atlas_w);
-        const ah: f32 = @floatFromInt(header.atlas_h);
-        g.u0 = @as(f32, @floatFromInt(x)) / aw;
-        g.v0 = @as(f32, @floatFromInt(y)) / ah;
-        g.u1 = @as(f32, @floatFromInt(x + w)) / aw;
-        g.v1 = @as(f32, @floatFromInt(y + h)) / ah;
+        uv = try rectUv(header, x, y, w, h, sdf);
+    } else if (wide and (x != 0 or y != 0 or w > header.atlas_w or h > header.atlas_h)) {
+        return error.BadTextAtlas;
     }
-    return g;
+    return .{
+        .u0 = uv[0],
+        .v0 = uv[1],
+        .u1 = uv[2],
+        .v1 = uv[3],
+        .xoff = @floatFromInt(xoff),
+        .yoff = @floatFromInt(yoff),
+        .w = @floatFromInt(w),
+        .h = @floatFromInt(h),
+        .xadvance = xadv,
+    };
+}
+
+fn rectUv(header: AtlasHeader, x: u16, y: u16, w: u16, h: u16, sdf: bool) ![4]f32 {
+    const right = @as(usize, x) + w;
+    const bottom = @as(usize, y) + h;
+    if (right > header.atlas_w or bottom > header.used_rows or (sdf and (x % 4 != 0 or y % 4 != 0)))
+        return error.BadTextAtlas;
+    const aw: f32 = @floatFromInt(header.atlas_w);
+    const ah: f32 = @floatFromInt(header.atlas_h);
+    return .{
+        @as(f32, @floatFromInt(x)) / aw,
+        @as(f32, @floatFromInt(y)) / ah,
+        @as(f32, @floatFromInt(right)) / aw,
+        @as(f32, @floatFromInt(bottom)) / ah,
+    };
 }
 
 pub fn inflateAtlasEac(allocator: std.mem.Allocator, parsed: ParsedAtlas) ![]u8 {
@@ -544,6 +796,15 @@ pub const InitOptions = struct {
     min_space_em: f32 = 0.0,
 };
 
+/// One glyph in visual order. Offsets and advance are in logical pixels, with positive
+/// y_offset pointing down. Codepoints identify baked glyphs (including extra codepoints).
+pub const ShapedGlyph = struct {
+    codepoint: u32,
+    x_offset: f32 = 0,
+    y_offset: f32 = 0,
+    x_advance: f32,
+};
+
 pub const TextAtlas = struct {
     allocator: std.mem.Allocator,
     source_blob: []const u8,
@@ -555,6 +816,8 @@ pub const TextAtlas = struct {
     faces: []BakedFace,
     extra_codepoints: []const u32 = &.{},
     extra_glyphs: []const GlyphMetric = &.{},
+    shapes: []const BakedShape = &.{},
+    shape_names: []const u8 = &.{},
     kern: [][KERN_N * KERN_N]i16,
     lookup_stride: usize,
     face_indices: []u8,
@@ -592,7 +855,11 @@ pub const TextAtlas = struct {
         errdefer allocator.free(codepoints);
         const metrics = try allocator.alloc(GlyphMetric, codepoints.len * faces.len);
         errdefer allocator.free(metrics);
-        try decodeAtlasMetadataWithExtras(allocator, parsed, faces, kern, codepoints, metrics);
+        const shapes = try allocator.alloc(BakedShape, parsed.header.shape_count);
+        errdefer allocator.free(shapes);
+        const names = try allocator.alloc(u8, parsed.header.string_len);
+        errdefer allocator.free(names);
+        try decodeAtlasMetadataWithShapes(allocator, parsed, faces, kern, codepoints, metrics, .{ .shapes = shapes, .names = names });
 
         var max_px: usize = 64;
         for (faces) |*f| max_px = @max(max_px, @as(usize, @intFromFloat(@ceil(f.px))));
@@ -607,6 +874,8 @@ pub const TextAtlas = struct {
             .faces = faces,
             .extra_codepoints = codepoints,
             .extra_glyphs = metrics,
+            .shapes = shapes,
+            .shape_names = names,
             .kern = kern,
             .lookup_stride = stride,
             .face_indices = face_indices,
@@ -618,6 +887,11 @@ pub const TextAtlas = struct {
             .auto_tracking = opts.auto_tracking,
         };
 
+        self.initLookup(opts.min_space_em);
+        return self;
+    }
+
+    fn initLookup(self: *TextAtlas, min_space_em: f32) void {
         for (self.faces) |*face| {
             face.coverage = face.bakedCoverage(); // before `min_space_em` edits any advance
             const first_adv = face.glyphs[0].xadvance;
@@ -629,8 +903,8 @@ pub const TextAtlas = struct {
                 }
             }
             face.mono_advance = if (is_mono) first_adv else -1.0;
-            if (!is_mono and opts.min_space_em > 0.0 and std.math.isFinite(opts.min_space_em)) {
-                const min_adv = opts.min_space_em * face.px;
+            if (!is_mono and min_space_em > 0.0 and std.math.isFinite(min_space_em)) {
+                const min_adv = min_space_em * face.px;
                 // A subset can map space or NBSP to '?'. Keep such aliases metrically identical.
                 for ([_]usize{ 0, ASCII_COUNT }) |space_idx| {
                     const space = &face.glyphs[space_idx];
@@ -640,9 +914,8 @@ pub const TextAtlas = struct {
         }
         for (0..self.font_count) |fi| {
             self.has_kerning[fi] = std.mem.findNone(i16, &self.kern[fi], &.{0}) != null;
-            for (0..stride) |sz| self.face_indices[fi * stride + sz] = @intCast(self.nearestFace(fi, @floatFromInt(sz)));
+            for (0..self.lookup_stride) |sz| self.face_indices[fi * self.lookup_stride + sz] = @intCast(self.nearestFace(fi, @floatFromInt(sz)));
         }
-        return self;
     }
 
     /// Inflates on demand, uploads to GPU (`GL_COMPRESSED_R11_EAC` or `GL_R8` fallback),
@@ -712,6 +985,8 @@ pub const TextAtlas = struct {
         self.allocator.free(self.faces);
         self.allocator.free(self.extra_glyphs);
         self.allocator.free(self.extra_codepoints);
+        self.allocator.free(self.shapes);
+        self.allocator.free(self.shape_names);
         self.allocator.destroy(self);
     }
 
@@ -750,15 +1025,20 @@ pub const TextAtlas = struct {
         const target_px = logical_px * density;
         const slot: usize = @min(@as(usize, @intFromFloat(@round(target_px))), self.lookup_stride - 1);
         picked.face = &self.faces[self.face_indices[@as(usize, base.font_id) * self.lookup_stride + slot]];
-        if (!picked.face.coverage.supersetOf(base.coverage)) {
+        if (!compatibleFace(picked.face, base)) {
             picked.face = base;
             for (self.faces) |*f| {
-                if (f.font_id == base.font_id and f.coverage.supersetOf(base.coverage) and
-                    faceDistance(f.px, target_px) < faceDistance(picked.face.px, target_px)) picked.face = f;
+                if (compatibleFace(f, base) and faceDistance(f.px, target_px) < faceDistance(picked.face.px, target_px))
+                    picked.face = f;
             }
         }
         picked.scale = logical_px / picked.face.px;
         return picked;
+    }
+
+    fn compatibleFace(candidate: *const BakedFace, base: *const BakedFace) bool {
+        return candidate.font_id == base.font_id and (candidate.sdf_spread_px > 0) == (base.sdf_spread_px > 0) and
+            candidate.coverage.supersetOf(base.coverage);
     }
 
     /// Density below 1x, NaN, or infinity draws like 1x; the cap keeps pixel math in range.
@@ -955,6 +1235,82 @@ pub const TextAtlas = struct {
 
     pub const InkBounds = struct { x0: f32, y0: f32, x1: f32, y1: f32 };
 
+    /// Returns the UTF-8 lookup name for a shape from this atlas.
+    pub fn shapeName(self: *const TextAtlas, shape: *const BakedShape) []const u8 {
+        return self.shape_names[shape.name_offset..][0..shape.name_len];
+    }
+
+    pub fn findShape(self: *const TextAtlas, name: []const u8) ?*const BakedShape {
+        if (name.len == 0 or name.len > MAX_SHAPE_NAME_LEN) return null;
+        const hash = std.hash.Wyhash.hash(0, name);
+        var lo: usize = 0;
+        var hi = self.shapes.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const shape = &self.shapes[mid];
+            const order = if (hash == shape.name_hash)
+                std.mem.order(u8, name, self.shapeName(shape))
+            else
+                std.math.order(hash, shape.name_hash);
+            switch (order) {
+                .lt => hi = mid,
+                .gt => lo = mid + 1,
+                .eq => return shape,
+            }
+        }
+        return null;
+    }
+
+    /// Appends a padded icon quad in logical coordinates. Its inside/edge is sampled
+    /// with the same SDF shader used by display text.
+    pub fn appendShapeInstance(self: *const TextAtlas, allocator: std.mem.Allocator, instances: *std.ArrayList(GlyphInstance), name: []const u8, x: f32, y: f32, w: f32, h: f32, rgba: [4]u8, dpr: f32) ?InkBounds {
+        const shape = self.findShape(name) orelse return null;
+        const x1 = x + w;
+        const y1 = y + h;
+        if (!std.math.isFinite(x) or !std.math.isFinite(y) or !std.math.isFinite(x1) or
+            !std.math.isFinite(y1) or x1 <= x or y1 <= y) return null;
+        const range = shape.sdf_spread_px * @min(w / shape.w, h / shape.h) * dpr;
+        if (!std.math.isFinite(range) or range <= 0) return null;
+        instances.append(allocator, .{
+            .pos = .{ x, y, x1, y1 },
+            .uv_q = GlyphInstance.packUvQ(shape.u0, shape.v0, shape.u1, shape.v1, @floatFromInt(self.width), @floatFromInt(self.height)),
+            .color = rgba,
+            .sdf_px_range = range,
+        }) catch return null;
+        return .{ .x0 = x, .y0 = y, .x1 = x1, .y1 = y1 };
+    }
+
+    /// Appends pre-positioned glyphs in caller-supplied order. The run uses the
+    /// normal text baseline within box_h and preserves fractional positions and
+    /// signed advances. Callers supply kerning, tracking and shaping offsets.
+    pub fn appendShapedGlyphs(self: *const TextAtlas, allocator: std.mem.Allocator, instances: *std.ArrayList(GlyphInstance), glyphs: []const ShapedGlyph, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, rgba: [4]u8, raw_dpr: f32) ?InkBounds {
+        const dpr = sanitizeDpr(raw_dpr);
+        const picked = self.pickFaceForDpr(font_id, font_size, dpr);
+        const face = picked.face;
+        const scale = picked.scale;
+        const baseline = y + (box_h + (face.ascent + face.descent) * scale) * 0.5;
+        const aw: f32 = @floatFromInt(self.width);
+        const ah: f32 = @floatFromInt(self.height);
+        const sdf_range = face.sdf_spread_px * scale * dpr;
+        var pen_x = x;
+        var min_x: f32 = std.math.inf(f32);
+        var min_y: f32 = std.math.inf(f32);
+        var max_x: f32 = -std.math.inf(f32);
+        var max_y: f32 = -std.math.inf(f32);
+        var emitted = false;
+        for (glyphs) |glyph| {
+            const cp: u21 = if (glyph.codepoint <= 0x10FFFF) @intCast(glyph.codepoint) else '?';
+            const g = face.metric(glyphIndexForCodepoint(cp) orelse face.findExtra(cp));
+            const gx = pen_x + glyph.x_offset + g.xoff * scale;
+            const gy = baseline + glyph.y_offset + g.yoff * scale;
+            pen_x += glyph.x_advance;
+            if (g.w == 0 or g.h == 0) continue;
+            instances.ensureUnusedCapacity(allocator, 1) catch break;
+            instances.items.len += writeGlyph(.glyph_instances, instances.items.ptr + instances.items.len, g, aw, ah, gx, gy, gx + g.w * scale, gy + g.h * scale, rgba, sdf_range, &min_x, &min_y, &max_x, &max_y, &emitted);
+        }
+        return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
+    }
+
     const EmitTarget = enum {
         colored_quads,
         glyph_instances,
@@ -978,6 +1334,7 @@ pub const TextAtlas = struct {
         gx1: f32,
         gy1: f32,
         rgba: [4]u8,
+        sdf_px_range: f32,
         min_x: *f32,
         min_y: *f32,
         max_x: *f32,
@@ -995,6 +1352,7 @@ pub const TextAtlas = struct {
                 .pos = .{ gx0, gy0, gx1, gy1 },
                 .uv_q = GlyphInstance.packUvQ(g.u0, g.v0, g.u1, g.v1, atlas_w, atlas_h),
                 .color = rgba,
+                .sdf_px_range = sdf_px_range,
             },
         }
         min_x.* = @min(min_x.*, gx0);
@@ -1029,6 +1387,7 @@ pub const TextAtlas = struct {
         rgba: [4]u8,
     ) ?InkBounds {
         const kern_scale = face.unit_scale * scale;
+        const sdf_px_range = face.sdf_spread_px * scale * dpr;
         var pen_x = start_pen_x;
         var row = &no_kern_row;
         var min_x: f32 = std.math.inf(f32);
@@ -1049,7 +1408,7 @@ pub const TextAtlas = struct {
                     out.ensureUnusedCapacity(allocator, target.stride()) catch
                         return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
                 }
-                out.items.len += writeGlyph(target, out.items.ptr + out.items.len, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w * scale, gy0 + g.h * scale, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
+                out.items.len += writeGlyph(target, out.items.ptr + out.items.len, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w * scale, gy0 + g.h * scale, rgba, sdf_px_range, &min_x, &min_y, &max_x, &max_y, &emitted);
             }
             pen_x += g.xadvance * scale + ls;
         }
@@ -1088,7 +1447,7 @@ pub const TextAtlas = struct {
                 if (g.w > 0.0 and g.h > 0.0) {
                     const gx0 = @round(pen_x + g.xoff);
                     const gy0 = baseline_y + @round(g.yoff);
-                    count += writeGlyph(target, base + count, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w, gy0 + g.h, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
+                    count += writeGlyph(target, base + count, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w, gy0 + g.h, rgba, face.sdf_spread_px, &min_x, &min_y, &max_x, &max_y, &emitted);
                 }
                 pen_x += g.xadvance + ls;
             }
