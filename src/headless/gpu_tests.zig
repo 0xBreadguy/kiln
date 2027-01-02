@@ -3464,7 +3464,7 @@ test "CustomPass use_gpu_clip batches across rounded clips, follows group motion
     defer std.testing.allocator.free(masks);
     var covered_overflow = false;
     for (masks) |m| {
-        if (m.privacy == .secret and m.bounds.x <= 170 and m.bounds.x + m.bounds.w >= 175) covered_overflow = true;
+        if (m.privacy == .secret and m.bounds.x <= 170 and m.bounds.x + m.bounds.w >= 175 and m.bounds.y <= 100.5 and m.bounds.y + m.bounds.h >= 100.5) covered_overflow = true;
         kiln.headless.session.maskBoundsPixelsXY(raw_fb, c.rig.egl.width, c.rig.egl.height, 1.0, 1.0, m.bounds, m.privacy, clear);
     }
     try std.testing.expect(covered_overflow);

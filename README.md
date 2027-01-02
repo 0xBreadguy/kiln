@@ -116,7 +116,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.3.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.4.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:

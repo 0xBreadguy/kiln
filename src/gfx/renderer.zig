@@ -2856,9 +2856,9 @@ pub const Renderer = struct {
     /// whose clip removed them there. Reads the retained CPU tables only: no GL calls, no readback.
     ///
     /// `sem` names the hits and applies privacy. Content of a `.hidden` node is left out, also where it
-    /// overflows the node or a group moved it; of a `.secret` node only its own box is listed, without
-    /// color. Without `sem` nothing is withheld, so pass the tree whenever the result leaves the process.
-    /// Free with `ExplainResult.deinit()`.
+    /// overflows the node or a group moved it; of a `.secret` node only its own outer box is listed, without
+    /// color (`CustomPass` instances and text are withheld). Without `sem` nothing is withheld, so pass the
+    /// tree whenever the result leaves the process. Free with `ExplainResult.deinit()`.
     pub fn explain(self: *const Renderer, allocator: std.mem.Allocator, x: f32, y: f32, sem: ?*const semantics_mod.SemanticTree) !frame_tables.ExplainResult {
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return error.InvalidPoint;
         var hits: std.ArrayList(frame_tables.ExplainHit) = .empty;
