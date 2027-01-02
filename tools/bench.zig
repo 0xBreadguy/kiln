@@ -727,6 +727,7 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, metrics: Str
     const amber = [4]u8{ 217, 119, 6, 255 };
     var prev_active: usize = (ui_frames - 1) % 400; // last frame of full rebuild loop
     var retained_buf: [120]u64 = undefined;
+    var retained_flush_buf: [120]u64 = undefined;
     for (0..retained_frames) |i| {
         const next_active = i % 400;
         const prev_track = prev_active / 20;
@@ -740,6 +741,21 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, metrics: Str
     }
     gl.glFinish();
 
+    // Measure GPU-synchronized (glFinish) dirty-patch replay separately from CPU submission.
+    const flush_iters: usize = if (gpu.is_software) 2 else 20;
+    for (0..flush_iters) |i| {
+        const next_active = (i + 1) % 400;
+        const prev_track = prev_active / 20;
+        const prev_base = [4]u8{ @intCast(34 + (prev_track * 7) % 30), 40, 54, 255 };
+        const t = BenchTimer.start(io);
+        renderer.patchRectColor(clip_slots[prev_active], prev_base, prev_base);
+        renderer.patchRectColor(clip_slots[next_active], amber, amber);
+        renderer.replayPatched(CLEAR_COL);
+        gl.glFinish();
+        retained_flush_buf[i] = t.read();
+        prev_active = next_active;
+    }
+
     // Verify last patched clip actually rendered amber at its bounding-box center.
     const last_elem = layout.getElementData(cl.idIndexed("clp", @intCast(prev_active)));
     if (!last_elem.found) return error.ClipBoundsNotFound;
@@ -752,9 +768,10 @@ fn benchDenseUiAndKeyedVp(allocator: std.mem.Allocator, io: std.Io, metrics: Str
     }
 
     const ret_us = nsToUs(medianNs(retained_buf[0..retained_frames]));
+    const ret_flush_us = nsToUs(medianNs(retained_flush_buf[0..flush_iters]));
     std.debug.print(
-        "[bench:dense_ui_retained] 400-clip dirty-patch replay: median={d:.1} us/frame ({d:.1}x vs rebuild) | draws={d} | gate=OK\n",
-        .{ ret_us, med_us / @max(ret_us, 0.1), renderer.draws },
+        "[bench:dense_ui_retained] 400-clip dirty-patch replay: cpu={d:.1} us/frame ({d:.1}x vs rebuild) | gpu_flush={d:.1} us | draws={d} | gate=OK\n",
+        .{ ret_us, med_us / @max(ret_us, 0.1), ret_flush_us, renderer.draws },
     );
     try metrics.emit("draws_dense_ui_retained", renderer.draws);
 }
@@ -907,7 +924,7 @@ fn benchTimedScene(io: std.Io, renderer: *kiln.gfx.renderer.Renderer, warmup: us
     return .{ .total_us = nsToUs(medianNs(samples_buf[0..frames])), .render_us = nsToUs(medianNs(render_buf[0..frames])) };
 }
 
-fn benchTimedReplay(io: std.Io, renderer: *kiln.gfx.renderer.Renderer, frames: usize) f64 {
+fn benchTimedReplay(io: std.Io, renderer: *kiln.gfx.renderer.Renderer, frames: usize, flush_iters: usize) struct { cpu_us: f64, flush_us: f64 } {
     var buf: [60]u64 = undefined;
     for (buf[0..frames]) |*s| {
         const timer = BenchTimer.start(io);
@@ -915,7 +932,39 @@ fn benchTimedReplay(io: std.Io, renderer: *kiln.gfx.renderer.Renderer, frames: u
         s.* = timer.read();
     }
     gl.glFinish();
-    return nsToUs(medianNs(buf[0..frames]));
+    var fbuf: [20]u64 = undefined;
+    const n = @min(flush_iters, fbuf.len);
+    for (fbuf[0..n]) |*s| {
+        const timer = BenchTimer.start(io);
+        renderer.replayStable(CLEAR_COL);
+        gl.glFinish();
+        s.* = timer.read();
+    }
+    return .{ .cpu_us = nsToUs(medianNs(buf[0..frames])), .flush_us = nsToUs(medianNs(fbuf[0..n])) };
+}
+
+fn buildClippedCardScene(layout: *kiln.layout.clay.LayoutContext, labels: []const []const u8) clay.Clay_RenderCommandArray {
+    const cl = kiln.layout.clay;
+    layout.beginLayout();
+    openDarkRoot("clip-cards", 8);
+    for (0..5) |row| {
+        openRow("clip-row", row, 180, 8);
+        for (0..8) |col| {
+            const idx = row * 8 + col;
+            cl.openElement(.{
+                .id = cl.idIndexed("clip-card", @intCast(idx)),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(8) },
+                .backgroundColor = cl.rgba(30, 36, 48, 255),
+                .cornerRadius = cl.cornerRadius(8),
+                .clip = .{ .horizontal = true, .vertical = true },
+            });
+            benchText(labels[idx], 0, 14, .{ 235, 240, 248 });
+            cl.closeElement();
+        }
+        cl.closeElement();
+    }
+    cl.closeElement();
+    return layout.endLayout();
 }
 
 fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx) !void {
@@ -926,6 +975,7 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
     const ext_warmup: usize = if (gpu.is_software) 1 else 5;
     const ext_frames: usize = if (gpu.is_software) 2 else 60;
     const ext_replay: usize = if (gpu.is_software) 2 else 60;
+    const ext_flush: usize = if (gpu.is_software) 2 else 20;
     while (gl.glGetError() != gl.GL_NO_ERROR) {}
 
     // --- 5a. Image lane: 256 Clay images across 16 textures -> two 8-unit instanced draws ---
@@ -945,10 +995,10 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
         if (!std.mem.eql(u8, &px, &benchImageColor(row))) return error.ImageLanePixelGateFailed;
     }
     if (!renderer.retainedFrameValid()) return error.ImageLaneRetainedGateFailed;
-    const img_replay_us = benchTimedReplay(io, renderer, ext_replay);
+    const img_replay = benchTimedReplay(io, renderer, ext_replay, ext_flush);
     if (renderer.image_draws != img_image_draws) return error.ImageLaneReplayGateFailed;
-    std.debug.print("[bench:image_lane] 256 images / 16 textures: median={d:.1} us/frame (render={d:.1} us) | draws={d} (image={d}) | replay={d:.1} us | gate=OK\n", .{
-        img_med.total_us, img_med.render_us, img_draws, img_image_draws, img_replay_us,
+    std.debug.print("[bench:image_lane] 256 images / 16 textures: median={d:.1} us/frame (render={d:.1} us) | draws={d} (image={d}) | replay_cpu={d:.1} us (flush={d:.1} us) | gate=OK\n", .{
+        img_med.total_us, img_med.render_us, img_draws, img_image_draws, img_replay.cpu_us, img_replay.flush_us,
     });
     try metrics.emit("draws_image_lane", img_draws);
 
@@ -972,13 +1022,37 @@ fn benchRendererExtensions(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx
     const card_px = kiln.headless.png.probePixel(gpu.egl.fbo, 1920, 1080, @trunc(card_bb.x + card_bb.width - 8), @trunc(card_bb.y + card_bb.height * 0.5));
     if (!std.mem.eql(u8, &card_px, &[4]u8{ 51, 102, 204, 255 })) return error.CustomPassPixelGateFailed;
     if (!renderer.retainedFrameValid()) return error.CustomPassRetainedGateFailed;
-    const pass_replay_us = benchTimedReplay(io, renderer, ext_replay);
-    if (pass.draw_calls != ext_frames + ext_replay) return error.CustomPassReplayGateFailed;
+    const pass_replay = benchTimedReplay(io, renderer, ext_replay, ext_flush);
+    if (pass.draw_calls != ext_frames + ext_replay + ext_flush) return error.CustomPassReplayGateFailed;
+
+    // --- 5c. Clipped cards (40 cards with .clip + text) + dpr=2.0 HiDPI probe ---
+    const ClipCtx = struct { l: *kiln.layout.clay.LayoutContext, lbls: []const []const u8 };
+    const clip_med = benchTimedScene(io, renderer, ext_warmup, ext_frames, null, ClipCtx{ .l = layout, .lbls = labels[0..40] }, struct {
+        fn build(c: ClipCtx) clay.Clay_RenderCommandArray {
+            return buildClippedCardScene(c.l, c.lbls);
+        }
+    }.build);
+    const clip_draws = renderer.draws;
+    var hidpi_params = UI_PARAMS;
+    hidpi_params.logical_w = 960;
+    hidpi_params.logical_h = 540;
+    hidpi_params.dpr = 2.0;
+    layout.setDimensions(960, 540);
+    const t_hidpi = BenchTimer.start(io);
+    renderer.render(buildClippedCardScene(layout, labels[0..40]), hidpi_params);
+    gl.glFinish();
+    const hidpi_us = nsToUs(t_hidpi.read());
+    layout.setDimensions(1920, 1080);
+
     if (gl.glGetError() != gl.GL_NO_ERROR) return error.RendererExtensionGlError;
-    std.debug.print("[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay={d:.1} us | gate=OK\n", .{
-        pass_med.total_us, pass_med.render_us, pass_draws, renderer.pass_draws, pass_replay_us,
+    std.debug.print("[bench:custom_pass] 400 cards (rect+pass+text): median={d:.1} us/frame (render={d:.1} us) | draws={d} (pass={d}) | replay_cpu={d:.1} us (flush={d:.1} us) | gate=OK\n", .{
+        pass_med.total_us, pass_med.render_us, pass_draws, renderer.pass_draws, pass_replay.cpu_us, pass_replay.flush_us,
+    });
+    std.debug.print("[bench:clipped_cards] 40 clipped cards: median={d:.1} us/frame (render={d:.1} us) | draws={d} | dpr2_flush={d:.1} us | gate=OK\n", .{
+        clip_med.total_us, clip_med.render_us, clip_draws, hidpi_us,
     });
     try metrics.emit("draws_custom_pass", pass_draws);
+    try metrics.emit("draws_clipped_cards", clip_draws);
 }
 
 const Suite = enum { readback, eac, png, ui, ext };

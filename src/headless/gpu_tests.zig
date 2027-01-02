@@ -1216,3 +1216,332 @@ test "ProgramCache reads back what it wrote, stays on the directory it opened, a
         try Link.once(&cache);
     }
 }
+
+// -----------------------------------------------------------------------------
+// Wave 0 GPU regression gates: B1/B2/B3/B4/B5/B6, A1 floating privacy, A2/A4,
+// dpr=1.5/2.0, translucent borders, and per-item clipped cards.
+// -----------------------------------------------------------------------------
+
+extern fn glIsTexture(gl.GLuint) callconv(.c) gl.GLboolean;
+
+const Wave0Rig = struct {
+    egl: kiln.headless.egl.EglHeadless,
+    r: *kiln.gfx.renderer.Renderer,
+    w: i32,
+    h: i32,
+
+    fn init(w: i32, h: i32, dpr: f32, atlas: ?[]const u8) !Wave0Rig {
+        var egl = try kiln.headless.egl.EglHeadless.init(.{ .width = w, .height = h, .format = .rgba8 });
+        errdefer egl.deinit();
+        const lw = @as(f32, @floatFromInt(w)) / dpr;
+        const lh = @as(f32, @floatFromInt(h)) / dpr;
+        const r = try kiln.gfx.renderer.Renderer.init(std.testing.allocator, .{
+            .fb_width = w,
+            .fb_height = h,
+            .logical_width = lw,
+            .logical_height = lh,
+        }, atlas);
+        r.setMainFbo(egl.fbo);
+        return .{ .egl = egl, .r = r, .w = w, .h = h };
+    }
+
+    fn deinit(self: *Wave0Rig) void {
+        self.r.deinit();
+        self.egl.deinit();
+    }
+
+    fn draw(self: *Wave0Rig, cmds: []kiln.layout.clay.c.Clay_RenderCommand, dpr: f32) void {
+        const g: f32 = 20.0 / 255.0;
+        self.r.render(
+            .{ .capacity = @intCast(cmds.len), .length = @intCast(cmds.len), .internalArray = cmds.ptr },
+            .{
+                .logical_w = @as(f32, @floatFromInt(self.w)) / dpr,
+                .logical_h = @as(f32, @floatFromInt(self.h)) / dpr,
+                .fb_w = self.w,
+                .fb_h = self.h,
+                .dpr = dpr,
+                .clear_color = .{ g, g, g, 1 },
+            },
+        );
+    }
+
+    fn px(self: *Wave0Rig, x: i32, y: i32) [4]u8 {
+        return kiln.headless.png.probePixel(self.egl.fbo, self.w, self.h, x, y);
+    }
+};
+
+fn w0CmdAt(kind: kiln.layout.clay.c.Clay_RenderCommandType, x: f32, y: f32, w: f32, h: f32) kiln.layout.clay.c.Clay_RenderCommand {
+    var c = std.mem.zeroes(kiln.layout.clay.c.Clay_RenderCommand);
+    c.commandType = kind;
+    c.boundingBox = .{ .x = x, .y = y, .width = w, .height = h };
+    return c;
+}
+
+fn w0RectCmd(x: f32, y: f32, w: f32, h: f32, col: [4]f32) kiln.layout.clay.c.Clay_RenderCommand {
+    var k = w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_RECTANGLE, x, y, w, h);
+    k.renderData = .{ .rectangle = .{ .backgroundColor = .{ .r = col[0], .g = col[1], .b = col[2], .a = col[3] } } };
+    return k;
+}
+
+fn w0BorderCmd(w: kiln.layout.clay.c.Clay_BorderWidth, a: f32) kiln.layout.clay.c.Clay_RenderCommand {
+    var k = w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_BORDER, 8, 8, 48, 48);
+    k.renderData = .{ .border = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = a }, .width = w } };
+    return k;
+}
+
+fn expectNearU8(want: i32, got: u8, tol: i32) !void {
+    if (@abs(want - @as(i32, got)) > tol) return error.TestExpectedEqual;
+}
+
+test "Wave 0 B1: translucent borders blend once in premultiplied space (hollow, filled, transparent clear)" {
+    var rig = try Wave0Rig.init(64, 64, 1.0, null);
+    defer rig.deinit();
+
+    var hollow = [_]kiln.layout.clay.c.Clay_RenderCommand{w0BorderCmd(.{ .left = 4, .right = 4, .top = 4, .bottom = 4 }, 40)};
+    rig.draw(&hollow, 1.0);
+    try expectNearU8(57, rig.px(10, 30)[0], 2);
+    try expectNearU8(20, rig.px(30, 30)[0], 0);
+
+    var filled = [_]kiln.layout.clay.c.Clay_RenderCommand{ w0RectCmd(8, 8, 48, 48, .{ 100, 100, 100, 255 }), hollow[0] };
+    rig.draw(&filled, 1.0);
+    try expectNearU8(124, rig.px(10, 30)[0], 2);
+
+    // Transparent clear preserves premultiplied RGB <= A invariant and outer glow.
+    var elem = kiln.layout.custom.CustomElement{ .kind = .sdf_rect, .payload = .{ .sdf_rect = .{
+        .fill_top = .{ 1, 1, 1, 0.5 },
+        .fill_bottom = .{ 1, 1, 1, 0.5 },
+        .glow_color = .{ 1, 1, 1 },
+        .glow_strength = 0.8,
+        .glow_spread = 12,
+    } } };
+    var k = [_]kiln.layout.clay.c.Clay_RenderCommand{w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_CUSTOM, 16, 16, 32, 32)};
+    k[0].renderData = .{ .custom = .{ .customData = &elem } };
+    rig.r.render(.{ .capacity = 1, .length = 1, .internalArray = &k }, .{ .logical_w = 64, .logical_h = 64, .fb_w = 64, .fb_h = 64, .transparent_clear = true });
+    try expectNearU8(128, rig.px(32, 32)[3], 2);
+    var glowing: usize = 0;
+    for (0..64) |y| for (0..64) |x| {
+        const p = rig.px(@intCast(x), @intCast(y));
+        try std.testing.expect(p[0] <= @as(u16, p[3]) + 1);
+        if (x < 14 and p[3] > 8) glowing += 1;
+    };
+    try std.testing.expect(glowing > 50);
+}
+
+test "Wave 0 B2/B6: per-side Clay borders and single-axis Clay clips" {
+    var rig = try Wave0Rig.init(64, 64, 1.0, null);
+    defer rig.deinit();
+
+    var top_only = [_]kiln.layout.clay.c.Clay_RenderCommand{w0BorderCmd(.{ .top = 2 }, 255)};
+    rig.draw(&top_only, 1.0);
+    try expectNearU8(255, rig.px(30, 9)[0], 2);
+    for ([_][2]i32{ .{ 8, 30 }, .{ 55, 30 }, .{ 30, 55 }, .{ 30, 11 } }) |p| try expectNearU8(20, rig.px(p[0], p[1])[0], 2);
+
+    var asymmetric = [_]kiln.layout.clay.c.Clay_RenderCommand{w0BorderCmd(.{ .left = 4, .right = 3, .top = 2, .bottom = 5 }, 40)};
+    rig.draw(&asymmetric, 1.0);
+    for ([_][2]i32{ .{ 8, 8 }, .{ 55, 8 }, .{ 8, 55 }, .{ 55, 55 }, .{ 9, 30 }, .{ 30, 53 } }) |p| try expectNearU8(57, rig.px(p[0], p[1])[0], 2);
+
+    var s = w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START, 16, 16, 16, 16);
+    s.renderData = .{ .clip = .{ .vertical = true } };
+    var clipped = [_]kiln.layout.clay.c.Clay_RenderCommand{
+        s,
+        w0RectCmd(0, 0, 64, 64, .{ 200, 200, 200, 255 }),
+        w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END, 0, 0, 0, 0),
+    };
+    rig.draw(&clipped, 1.0);
+    try expectNearU8(200, rig.px(60, 20)[0], 1);
+    try expectNearU8(20, rig.px(20, 40)[0], 0);
+}
+
+test "Wave 0 B5/A4: premultiplied GpuViewport blits and deferred mid-emit texture deletion" {
+    const Vp = struct {
+        tex: gl.GLuint,
+        premul: bool,
+        fn prepare(raw: *anyopaque, _: kiln.gfx.viewport.ViewportContext) kiln.gfx.viewport.CompositeResult {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .texture = .{ .tex_id = s.tex, .premultiplied = s.premul, .opacity = 0.5, .corner_radius = @splat(16) } };
+        }
+    };
+    const Swap = struct {
+        first: gl.GLuint = 0,
+        alive_in_emit: bool = false,
+        fn emit(raw: *anyopaque, r: *kiln.gfx.renderer.Renderer, box: kiln.gfx.viewport.LogicalRect, _: u32, _: ?*const anyopaque, _: *const kiln.gfx.pass.PassFrame) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            r.queueImage(box, .{ .key = "swap" }, @splat(255), @splat(0));
+            _ = r.textures.uploadRgba("swap", 1, 1, &.{ 0, 0, 255, 255 }, .{ .mipmaps = false }) catch unreachable;
+            s.alive_in_emit = glIsTexture(s.first) == gl.GL_TRUE;
+        }
+    };
+
+    var rig = try Wave0Rig.init(64, 64, 1.0, null);
+    defer rig.deinit();
+
+    const t = try rig.r.textures.uploadRgba("vp", 1, 1, &.{ 100, 100, 100, 255 }, .{ .mipmaps = false });
+    for ([_]bool{ true, false }) |premul| {
+        var vp = Vp{ .tex = t.tex_id, .premul = premul };
+        var e = kiln.layout.custom.CustomElement{ .kind = .gpu_viewport, .payload = .{ .gpu_viewport = .{ .id = 1, .hooks = .{ .ctx = &vp, .prepare = Vp.prepare } } } };
+        var k = [_]kiln.layout.clay.c.Clay_RenderCommand{w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_CUSTOM, 8, 8, 48, 48)};
+        k[0].renderData = .{ .custom = .{ .customData = &e } };
+        rig.draw(&k, 1.0);
+        try expectNearU8(60, rig.px(32, 32)[0], 1);
+        try expectNearU8(20, rig.px(8, 8)[0], 0);
+    }
+
+    const swap_tex = try rig.r.textures.uploadRgba("swap", 1, 1, &.{ 255, 0, 0, 255 }, .{ .mipmaps = false });
+    var swap = Swap{ .first = swap_tex.tex_id };
+    const pass = kiln.gfx.pass.CustomPass{ .ctx = &swap, .emit = Swap.emit };
+    var pe = kiln.layout.custom.CustomElement.customPass(&pass, null);
+    var pk = [_]kiln.layout.clay.c.Clay_RenderCommand{w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_CUSTOM, 8, 8, 48, 48)};
+    pk[0].renderData = .{ .custom = .{ .customData = &pe } };
+    rig.draw(&pk, 1.0);
+    try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, rig.px(32, 32));
+    try std.testing.expect(swap.alive_in_emit);
+    try std.testing.expect(glIsTexture(swap_tex.tex_id) == gl.GL_FALSE);
+    try std.testing.expect(!rig.r.retainedFrameValid());
+}
+
+test "Wave 0 B3/B4: HiDPI dpr=1.5 and dpr=2.0 device-pixel AA and 2x native glyph sampling" {
+    // dpr = 1.5 device-pixel AA edge check (logical 16..32 => device 24..48)
+    {
+        var rig = try Wave0Rig.init(96, 96, 1.5, null);
+        defer rig.deinit();
+        var c = [_]kiln.layout.clay.c.Clay_RenderCommand{w0RectCmd(16, 16, 16, 16, .{ 255, 255, 255, 255 })};
+        rig.draw(&c, 1.5);
+        try expectNearU8(255, rig.px(24, 36)[0], 3);
+        try expectNearU8(20, rig.px(23, 36)[0], 3);
+    }
+
+    // dpr = 2.0 device-pixel AA + 2x face sampling (14 px logical -> 28 px baked face)
+    {
+        var rig = try Wave0Rig.init(64, 64, 2.0, DEMO_ATLAS);
+        defer rig.deinit();
+        var rect = [_]kiln.layout.clay.c.Clay_RenderCommand{w0RectCmd(8, 8, 16, 16, .{ 255, 255, 255, 255 })};
+        rig.draw(&rect, 2.0);
+        try expectNearU8(255, rig.px(16, 32)[0], 3);
+        try expectNearU8(20, rig.px(15, 32)[0], 3);
+
+        var tk = [_]kiln.layout.clay.c.Clay_RenderCommand{w0CmdAt(kiln.layout.clay.c.CLAY_RENDER_COMMAND_TYPE_TEXT, 2, 2, 28, 18)};
+        tk[0].renderData = .{ .text = .{
+            .stringContents = .{ .length = 2, .chars = "Hi", .baseChars = "Hi" },
+            .textColor = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+            .fontId = 0,
+            .fontSize = 14,
+        } };
+        rig.draw(&tk, 2.0);
+        const atlas = rig.r.text_atlas.?;
+        try std.testing.expectEqual(@as(f32, 28), atlas.pickFaceForDpr(0, 14, 2.0).face.px);
+        const bmp = try kiln.text.atlas.inflateAtlasBitmap(std.testing.allocator, try kiln.text.atlas.parseAtlasBlob(DEMO_ATLAS));
+        defer std.testing.allocator.free(bmp);
+        const inst = rig.r.text_instances.items[0];
+        const u: usize = @intFromFloat(@round(inst.uv[0] * @as(f32, @floatFromInt(atlas.width))));
+        const v: usize = @intFromFloat(@round(inst.uv[1] * @as(f32, @floatFromInt(atlas.height))));
+        const x0: i32 = @intFromFloat(@round(inst.pos[0] * 2));
+        const y0: i32 = @intFromFloat(@round(inst.pos[1] * 2));
+        const h: usize = @intFromFloat(@round((inst.pos[3] - inst.pos[1]) * 2));
+        const w: usize = @intFromFloat(@round((inst.pos[2] - inst.pos[0]) * 2));
+        for (0..h) |y| for (0..w) |x| {
+            const cov: f32 = @as(f32, @floatFromInt(bmp[(v + y) * atlas.width + u + x])) / 255.0;
+            try expectNearU8(@intFromFloat(@round(20 + 235 * cov)), rig.px(x0 + @as(i32, @intCast(x)), y0 + @as(i32, @intCast(y)))[0], 3);
+        };
+    }
+}
+
+test "Wave 0 A1: floating secret element outside clipped parent is fully redacted in GPU snapshot probes" {
+    const FloatSecretApp = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *kiln.layout.clay.LayoutContext, sem: *kiln.layout.semantics.SemanticTree) void {
+            const cl = kiln.layout.clay;
+            cl.openElement(.{
+                .id = cl.id("root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() } },
+                .backgroundColor = cl.rgba(10, 10, 10, 255),
+            });
+            // Small clipped container at (0,0,40,40)
+            cl.openElement(.{
+                .id = cl.id("small.clip"),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(40), .height = cl.sizingFixed(40) } },
+                .clip = .{ .horizontal = true, .vertical = true },
+            });
+            // Floating secret element extending well outside (0..40) with CLIP_TO_NONE
+            const sec_id = cl.id("float.secret");
+            cl.openElement(.{
+                .id = sec_id,
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(100), .height = cl.sizingFixed(40) } },
+                .backgroundColor = cl.rgba(255, 0, 255, 255),
+                .floating = .{
+                    .offset = .{ .x = 20, .y = 60 },
+                    .zIndex = 10,
+                    .attachTo = cl.c.CLAY_ATTACH_TO_PARENT,
+                    .clipTo = cl.c.CLAY_CLIP_TO_NONE,
+                },
+            });
+            sem.annotate(sec_id, .{ .id = "float.secret", .role = .input, .label = "Secret", .value = "top-secret", .privacy = .secret });
+            cl.closeElement();
+            cl.closeElement();
+            cl.closeElement();
+        }
+    };
+
+    var app = FloatSecretApp{};
+    var driver = try kiln.headless.driver.HeadlessDriver.init(
+        std.testing.allocator,
+        .{ .width = 160, .height = 120, .dpr = 1.0 },
+        null,
+        .{ .ctx = &app, .update = FloatSecretApp.update, .layout = FloatSecretApp.layout },
+    );
+    defer driver.deinit();
+    driver.stepOne();
+
+    // Probe pixel at (90, 80) — inside the floating secret box but OUTSIDE the (0..40) clipped parent.
+    // Unmasked paint is magenta (255, 0, 255); privacy redaction must mask it to dark hatch!
+    const raw_px = kiln.headless.png.probePixel(driver.egl.fbo, 160, 120, 90, 80);
+    try std.testing.expect(raw_px[0] > 240 and raw_px[2] > 240);
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try driver.handleCommandJson("{\"op\":\"snapshot\",\"probes\":[[90,80]]}", &out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const probe_px = parsed.value.object.get("probes").?.array.items[0].array.items;
+    // Must be masked dark hatch (<= 0x2e), NEVER magenta 255!
+    try std.testing.expect(probe_px[0].integer < 64);
+    try std.testing.expect(probe_px[2].integer < 64);
+}
+
+test "Wave 0 clipped cards render with zero bleed outside clip bounds" {
+    var rig = try Wave0Rig.init(320, 240, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    const cl = kiln.layout.clay;
+    const layout = try cl.LayoutContext.init(std.testing.allocator, .{ .width = 320, .height = 240, .max_elements = 512 }, kiln.text.atlas.TextAtlas.measureCallback, rig.r.text_atlas.?);
+    defer layout.deinit();
+
+    layout.beginLayout();
+    cl.openElement(.{ .id = cl.id("root"), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM, .childGap = 4, .padding = cl.paddingAll(4) }, .backgroundColor = cl.rgba(10, 10, 10, 255) });
+    for (0..4) |row| {
+        cl.openElement(.{ .id = cl.idIndexed("row", @intCast(row)), .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingFixed(48) }, .layoutDirection = cl.c.CLAY_LEFT_TO_RIGHT, .childGap = 4 } });
+        for (0..4) |col| {
+            const idx = row * 4 + col;
+            cl.openElement(.{
+                .id = cl.idIndexed("card", @intCast(idx)),
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(72), .height = cl.sizingFixed(48) } },
+                .backgroundColor = cl.rgba(30, 40, 60, 255),
+                .clip = .{ .horizontal = true, .vertical = true },
+            });
+            cl.openElement(.{ .id = cl.idIndexed("overflow", @intCast(idx)), .layout = .{ .sizing = .{ .width = cl.sizingFixed(140), .height = cl.sizingFixed(80) } }, .backgroundColor = cl.rgba(255, 0, 0, 255) });
+            cl.closeElement();
+            cl.closeElement();
+        }
+        cl.closeElement();
+    }
+    cl.closeElement();
+    const cmds = layout.endLayout();
+    rig.r.render(cmds, .{ .logical_w = 320, .logical_h = 240, .fb_w = 320, .fb_h = 240, .clear_color = .{ 10.0 / 255.0, 10.0 / 255.0, 10.0 / 255.0, 1.0 } });
+
+    // Gap between card 0 (x=4..76) and card 1 (x=80..152) at x=78, y=24 must remain dark background (10), not red (255)!
+    const gap_px = rig.px(78, 24);
+    try expectNearU8(10, gap_px[0], 2);
+    // Inside card 0 at (20, 24) must be red (255).
+    const card_px = rig.px(20, 24);
+    try expectNearU8(255, card_px[0], 2);
+}

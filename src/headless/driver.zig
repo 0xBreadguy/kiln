@@ -276,6 +276,7 @@ pub const HeadlessDriver = struct {
             .headless = true,
             .semantics = sem,
         });
+        if (self.renderer.frameTruncated()) sem.truncated = true;
     }
 
     fn viewportInfoCb(raw: *anyopaque) session_mod.ViewportInfo {

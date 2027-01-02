@@ -3,6 +3,17 @@ const kiln = @import("kiln");
 const text = kiln.text;
 
 const DEMO_ATLAS = @embedFile("demo_atlas");
+const HIDPI_ATLAS = @embedFile("hidpi_atlas");
+
+test "FontBakeEntry.scales bakes 1x and 2x faces picked by dpr without shifting layout" {
+    const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, HIDPI_ATLAS, .{ .upload = false });
+    defer atlas.deinit();
+    try std.testing.expectEqual(@as(usize, 4), atlas.faces.len); // 14, 16, 28, 32
+    try std.testing.expectEqual(@as(f32, 14.0), atlas.pickFaceForDpr(0, 14, 1.0).face.px);
+    try std.testing.expectEqual(@as(f32, 28.0), atlas.pickFaceForDpr(0, 14, 2.0).face.px);
+    try std.testing.expectEqual(@as(f32, 32.0), atlas.pickFaceForDpr(0, 16, 2.0).face.px);
+    try std.testing.expectEqual(@as(f32, 14.0 / 28.0), atlas.pickFaceForDpr(0, 14, 2.0).scale);
+}
 
 test "KLA1 baked demo atlas loads, measures, kerns, wraps linearly, and decodes cleanly" {
     const atlas = try text.atlas.TextAtlas.init(std.testing.allocator, DEMO_ATLAS, .{ .upload = false });

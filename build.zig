@@ -183,6 +183,9 @@ pub fn build(b: *std.Build) void {
         .{ .path = regular_font, .sizes = "36" },
         .{ .path = mono_font, .sizes = "16,64,32" },
     } });
+    const hidpi_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_hidpi_atlas.bin", .width = 1024, .fonts = &.{
+        .{ .path = regular_font, .sizes = "14,16", .scales = "1,2" },
+    } });
     const mono16_atlas = addBakeAtlasStep(b, baker, .{ .output_name = "kiln_mono16_atlas.bin", .width = 512, .fonts = &.{
         .{ .path = mono_font, .sizes = "16" },
     } });
@@ -191,6 +194,7 @@ pub fn build(b: *std.Build) void {
     }, &.{
         .{ "demo_atlas", demo_atlas },     .{ "mono16_atlas", mono16_atlas },
         .{ "subset_atlas", subset_atlas }, .{ "full_atlas", full_atlas },
+        .{ "hidpi_atlas", hidpi_atlas },
     });
     addHostTest(b, test_step, "kiln-property-tests", "test/property_tests.zig", optimize, true, &.{
         .{ .name = "kiln", .module = atlas_kiln_mod },

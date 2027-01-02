@@ -67,6 +67,23 @@ jobs:
           EGL_PLATFORM: surfaceless
         run: zig build -Doptimize=ReleaseFast bench
 
+      - name: Artifact footprint report (ReleaseFast stripped)
+        run: |
+          zig build -Doptimize=ReleaseFast
+          cp zig-out/bin/kiln-headless-verify /tmp/kiln-headless-verify-stripped
+          strip /tmp/kiln-headless-verify-stripped
+          raw=$(stat -c %s zig-out/bin/kiln-headless-verify)
+          stripped=$(stat -c %s /tmp/kiln-headless-verify-stripped)
+          echo "kiln-headless-verify: raw=${raw} B, stripped=${stripped} B"
+          {
+            echo "### Kiln Linux Artifact Footprint"
+            echo "| Artifact | Bytes |"
+            echo "| --- | ---: |"
+            echo "| \`kiln-headless-verify\` (ReleaseFast unstripped) | ${raw} |"
+            echo "| \`kiln-headless-verify\` (ReleaseFast stripped) | ${stripped} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f /tmp/kiln-headless-verify-stripped
+
   wasm-core:
     name: kiln-core (wasm32-freestanding, mvp + simd128, no libc)
     runs-on: ubuntu-latest
@@ -104,7 +121,7 @@ jobs:
                 const got = probe(seed) >>> 0;
                 if (got !== want) throw new Error(`${f}: probe(${seed}) = 0x${got.toString(16)}, want 0x${want.toString(16)}`);
               }
-              console.log(`${f}: 0 imports, probe() = 0x${want.toString(16)}`);
+              console.log(`${f}: 0 imports, ${fs.statSync(f).size} B, probe() = 0x${want.toString(16)}`);
             }
           '
 
