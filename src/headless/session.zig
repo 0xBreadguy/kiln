@@ -1527,17 +1527,20 @@ pub const AgentSession = struct {
         const hook = backend.explain_pixel orelse return writeErr(writer, "explain_unsupported");
         self.ensureObserved(backend);
         if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
-        try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":", .{ x, y });
-        try hook(backend.ctx, x, y, &self.semantics, writer);
-        try writer.writeAll("}\n");
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        hook(backend.ctx, x, y, &self.semantics, &payload.writer) catch |err| return writeErr(writer, @errorName(err));
+        try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":{s}}}\n", .{ x, y, payload.written() });
     }
 
     fn execVerifyPaint(self: *AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
         const hook = backend.verify_paint orelse return writeErr(writer, "verify_paint_unsupported");
         self.ensureObserved(backend);
-        try writer.writeAll("{\"ok\":true,\"paint\":");
-        try hook(backend.ctx, &self.semantics, writer);
-        try writer.writeAll("}\n");
+        if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
+        var payload: std.Io.Writer.Allocating = .init(self.allocator);
+        defer payload.deinit();
+        hook(backend.ctx, &self.semantics, &payload.writer) catch |err| return writeErr(writer, @errorName(err));
+        try writer.print("{{\"ok\":true,\"paint\":{s}}}\n", .{payload.written()});
     }
 
     fn execSnapshot(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
@@ -1764,7 +1767,22 @@ pub const AgentSession = struct {
         return true;
     }
 
-    fn writeQueryNodeJson(writer: *std.Io.Writer, n: semantics_mod.ResolvedNode) !void {
+    fn queryParentId(self: *const AgentSession, n: semantics_mod.ResolvedNode) ?[]const u8 {
+        var parent = n.parent_id orelse return null;
+        for (0..64) |_| {
+            var hidden: ?*const semantics_mod.ResolvedNode = null;
+            for (self.semantics.nodes.items) |*candidate| {
+                if (!std.mem.eql(u8, candidate.id, parent)) continue;
+                if (candidate.privacy != .hidden) return parent;
+                if (hidden == null) hidden = candidate;
+            }
+            const ancestor = hidden orelse return parent;
+            parent = ancestor.parent_id orelse return null;
+        }
+        return null;
+    }
+
+    fn writeQueryNodeJson(self: *const AgentSession, writer: *std.Io.Writer, n: semantics_mod.ResolvedNode) !void {
         try writer.writeAll("{\"id\":");
         try std.json.Stringify.encodeJsonString(n.id, .{}, writer);
         try writer.print(",\"role\":\"{s}\",\"label\":", .{n.role.name()});
@@ -1788,6 +1806,16 @@ pub const AgentSession = struct {
         }
         try writer.writeByte(']');
         if (n.privacy != .secret) {
+            if (self.queryParentId(n)) |parent| {
+                try writer.writeAll(",\"parent_id\":");
+                try std.json.Stringify.encodeJsonString(parent, .{}, writer);
+            }
+            inline for (.{ "value_min", "value_max", "value_now" }) |field| {
+                if (@field(n, field)) |v| if (std.math.isFinite(v)) try writer.print(",\"" ++ field ++ "\":{d}", .{v});
+            }
+            inline for (.{ "checked", "selected" }) |field| {
+                if (@field(n, field)) |v| try writer.print(",\"" ++ field ++ "\":{}", .{v});
+            }
             if (n.meta_json) |m| if (m.len > 0) {
                 try writer.writeAll(",\"meta\":");
                 try writer.writeAll(m);
@@ -1809,7 +1837,7 @@ pub const AgentSession = struct {
             if (!queryNodeMatches(req, n)) continue;
             if (!first) try nodes_buf.writer.writeByte(',');
             first = false;
-            try writeQueryNodeJson(&nodes_buf.writer, n);
+            try self.writeQueryNodeJson(&nodes_buf.writer, n);
             count += 1;
         }
         try nodes_buf.writer.writeByte(']');
@@ -3902,17 +3930,42 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
         }
         fn layout(raw: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            const root = clay_mod.id("root");
+            clay_mod.openElement(.{ .id = root, .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            sem.annotate(root, .{ .id = "panel", .role = .panel });
             if (!self.hide_btn) {
                 const btn = clay_mod.id("nav.save");
                 clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
-                sem.annotate(btn, .{ .id = "nav.save", .role = .button, .label = "Save", .value = "go", .actions = .{ .click = true } });
+                sem.annotate(btn, .{
+                    .id = "nav.save",
+                    .role = .button,
+                    .label = "Save",
+                    .value = "go",
+                    .actions = .{ .click = true },
+                    .parent_id = "internal.flag",
+                    .value_min = 0,
+                    .value_max = 1,
+                    .value_now = 0.25,
+                    .checked = false,
+                    .selected = true,
+                });
                 clay_mod.closeElement();
             }
             if (self.show_secret) {
                 const sec = clay_mod.id("api.token");
                 clay_mod.openElement(.{ .id = sec, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(80), .height = clay_mod.sizingFixed(24) } } });
-                sem.annotate(sec, .{ .id = "api.token", .role = .input, .label = "Token", .value = self.secret, .privacy = .secret });
+                sem.annotate(sec, .{
+                    .id = "api.token",
+                    .role = .input,
+                    .label = "Token",
+                    .value = self.secret,
+                    .privacy = .secret,
+                    .value_min = 0,
+                    .value_max = 99,
+                    .value_now = 42,
+                    .checked = true,
+                    .selected = false,
+                });
                 clay_mod.closeElement();
             }
             const hid = clay_mod.id("internal.flag");
@@ -3953,11 +4006,17 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
     try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"nav.save\"") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") == null);
     try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
+    for ([_][]const u8{ "\"parent_id\":\"panel\"", "\"value_min\":0", "\"value_max\":1", "\"value_now\":0.25", "\"checked\":false", "\"selected\":true" }) |field| {
+        try std.testing.expect(std.mem.find(u8, out.written(), field) != null);
+    }
 
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"query\",\"role\":\"input\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "s3cr3t-value") == null);
     try std.testing.expect(std.mem.find(u8, out.written(), "[redacted]") != null);
+    for ([_][]const u8{ "\"parent_id\"", "\"value_min\"", "\"value_max\"", "\"value_now\"", "\"checked\"", "\"selected\"" }) |field| {
+        try std.testing.expect(std.mem.find(u8, out.written(), field) == null);
+    }
 
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"query\",\"include_hidden\":true,\"limit\":20}", &out.writer);
@@ -4031,7 +4090,7 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
 }
 
-test "AgentSession tracks present_ordinal and reports explain/verify_paint unsupported" {
+test "AgentSession tracks present_ordinal and stages explain and verify_paint replies" {
     const App = struct {
         fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
             return false;
@@ -4063,6 +4122,13 @@ test "AgentSession tracks present_ordinal and reports explain/verify_paint unsup
         }
         fn verify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
             try writer.writeAll("{\"ok\":true}");
+        }
+        fn failExplain(ctx: *anyopaque, _: i32, _: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            return failVerify(ctx, sem, writer);
+        }
+        fn failVerify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.writeAll("{\"partial\":");
+            return error.PaintHookFailed;
         }
     };
 
@@ -4114,6 +4180,19 @@ test "AgentSession tracks present_ordinal and reports explain/verify_paint unsup
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":true}") != null);
+
+    backend.explain_pixel = App.failExplain;
+    backend.verify_paint = App.failVerify;
+    for ([_][]const u8{ "{\"op\":\"explain\",\"x\":10,\"y\":4}", "{\"op\":\"verify_paint\"}" }) |request| {
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend, request, &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"PaintHookFailed\"}\n", out.written());
+        sess.semantics.truncated = true;
+        out.clearRetainingCapacity();
+        try sess.handleCommandJson(backend, request, &out.writer);
+        try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+        sess.semantics.truncated = false;
+    }
 }
 
 test {

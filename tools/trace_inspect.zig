@@ -83,17 +83,10 @@ fn runSummary(allocator: std.mem.Allocator, io: std.Io, path: []const u8, json: 
     defer trace.deinit();
     const sum = trace_mod.summarize(trace);
     if (json) {
-        try writeStdout(
-            io,
-            "{{\"trace_version\":1,\"format\":\"KTR1\",\"seed\":{d},\"fps_num\":{d},\"fps_den\":{d},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"atlas_hash\":\"{s}\",\"redacted\":{},\"cmds\":{d},\"checkpoints\":{d},\"draws_high_water\":{d},\"last\":{{\"sim_index\":{d},\"session_cursor\":{d},\"present_ordinal\":{d},\"record_ordinal\":{?d}}}}}\n",
-            .{
-                sum.header.seed,         sum.header.fps_num,       sum.header.fps_den,      sum.header.viewport_w,
-                sum.header.viewport_h,   sum.header.dpr,           sum.header.atlas_hash,   sum.redacted,
-                sum.cmd_count,           sum.checkpoint_count,     sum.draws_high_water,    sum.last.sim_index,
-                sum.last.session_cursor, sum.last.present_ordinal, sum.last.record_ordinal,
-            },
-        );
-        return;
+        var buf: [4096]u8 = undefined;
+        var out = std.Io.File.stdout().writerStreaming(io, &buf);
+        try writeSummaryJson(&out.interface, sum);
+        return out.interface.flush();
     }
     try writeStdout(io, "KTR1 seed={d} fps={d}/{d} viewport={d}x{d}@{d:.2} atlas={s} redacted={}\n", .{
         sum.header.seed, sum.header.fps_num, sum.header.fps_den, sum.header.viewport_w, sum.header.viewport_h, sum.header.dpr, sum.header.atlas_hash, sum.redacted,
@@ -109,6 +102,19 @@ fn runSummary(allocator: std.mem.Allocator, io: std.Io, path: []const u8, json: 
             idx, cp.sim_index, cp.session_cursor, cp.present_ordinal, cp.record_ordinal, cp.draws, cp.settled,
         });
     }
+}
+
+fn writeSummaryJson(writer: *std.Io.Writer, sum: trace_mod.TraceSummary) !void {
+    const h = sum.header;
+    try writer.print("{{\"trace_version\":{d},\"format\":", .{trace_mod.TRACE_VERSION});
+    try std.json.Stringify.encodeJsonString(trace_mod.TRACE_FORMAT, .{}, writer);
+    try writer.print(",\"seed\":{d},\"fps_num\":{d},\"fps_den\":{d},\"viewport\":{{\"w\":{d},\"h\":{d},\"dpr\":{d:.2}}},\"atlas_hash\":", .{
+        h.seed, h.fps_num, h.fps_den, h.viewport_w, h.viewport_h, h.dpr,
+    });
+    try std.json.Stringify.encodeJsonString(h.atlas_hash, .{}, writer);
+    try writer.print(",\"redacted\":{},\"cmds\":{d},\"checkpoints\":{d},\"draws_high_water\":{d},\"last\":{{\"sim_index\":{d},\"session_cursor\":{d},\"present_ordinal\":{d},\"record_ordinal\":{?d}}}}}\n", .{
+        sum.redacted, sum.cmd_count, sum.checkpoint_count, sum.draws_high_water, sum.last.sim_index, sum.last.session_cursor, sum.last.present_ordinal, sum.last.record_ordinal,
+    });
 }
 
 fn runDiff(
@@ -130,9 +136,7 @@ fn runDiff(
     defer actual.deinit();
     if (trace_mod.diffTraces(expected, actual)) |d| {
         if (json) {
-            try writeStdout(io, "{{\"ok\":false,\"step_index\":{d},\"kind\":\"{s}\",\"element_id\":\"{s}\",\"detail\":\"{s}\",\"expected_draws\":{d},\"actual_draws\":{d}}}\n", .{
-                d.step_index, @tagName(d.kind), d.element_id, d.detail, d.expected_draws, d.actual_draws,
-            });
+            try writeTraceDiffJson(io, d);
         } else {
             try writeStdout(io, "first divergence step={d} kind={s} element={s} detail={s} draws {d}->{d}\n", .{
                 d.step_index, @tagName(d.kind), d.element_id, d.detail, d.expected_draws, d.actual_draws,
@@ -145,6 +149,20 @@ fn runDiff(
         return;
     }
     if (json) try writeStdout(io, "{{\"ok\":true}}\n", .{}) else try writeStdout(io, "traces match\n", .{});
+}
+
+fn writeTraceDiffJson(io: std.Io, d: trace_mod.TraceDiff) !void {
+    var buf: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &buf);
+    const writer = &out.interface;
+    try writer.print("{{\"ok\":false,\"step_index\":{d},\"kind\":", .{d.step_index});
+    try std.json.Stringify.encodeJsonString(@tagName(d.kind), .{}, writer);
+    try writer.writeAll(",\"element_id\":");
+    try std.json.Stringify.encodeJsonString(d.element_id, .{}, writer);
+    try writer.writeAll(",\"detail\":");
+    try std.json.Stringify.encodeJsonString(d.detail, .{}, writer);
+    try writer.print(",\"expected_draws\":{d},\"actual_draws\":{d}}}\n", .{ d.expected_draws, d.actual_draws });
+    try writer.flush();
 }
 
 fn diffPngs(
@@ -163,7 +181,11 @@ fn diffPngs(
     var b = try png_mod.decodePng(allocator, b_bytes);
     defer b.deinit(allocator);
     if (a.width != b.width or a.height != b.height) {
-        try writeStdout(io, "png size mismatch {d}x{d} vs {d}x{d}\n", .{ a.width, a.height, b.width, b.height });
+        if (json) {
+            try writeStdout(io, "{{\"ok\":false,\"kind\":\"pixel_diff\",\"detail\":\"png_size_mismatch\",\"expected_size\":[{d},{d}],\"actual_size\":[{d},{d}]}}\n", .{ a.width, a.height, b.width, b.height });
+        } else {
+            try writeStdout(io, "png size mismatch {d}x{d} vs {d}x{d}\n", .{ a.width, a.height, b.width, b.height });
+        }
         std.process.exit(1);
     }
     var max_delta: u8 = 0;
