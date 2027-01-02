@@ -205,21 +205,26 @@ pub const TEXT_VERT_SRC =
     \\precision highp float;
     \\
     \\layout(location = 0) in vec4 aPosRect; // x0, y0, x1, y1
-    \\layout(location = 1) in vec4 aUvRect;  // u0, v0, u1, v1
+    \\layout(location = 1) in vec4 aUvQ;     // quarter-texel u0, v0, u1, v1
     \\layout(location = 2) in vec4 aColor;
+    \\layout(location = 3) in vec4 aMeta;    // owner_lo, owner_hi, clip_id, group_id
+    \\layout(location = 4) in float aSdfRange;
     \\
     \\uniform vec2 uVirtualRes;
+    \\uniform vec2 uInvAtlasSize;
     \\
     \\out vec2 vUv;
     \\flat out vec4 vColor;
+    \\flat out float vSdfRange;
     \\
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
     \\
     \\void main() {
     \\    vec2 c = CORNER[gl_VertexID];
     \\    vec2 pos = mix(aPosRect.xy, aPosRect.zw, c);
-    \\    vUv = mix(aUvRect.xy, aUvRect.zw, c);
+    \\    vUv = mix(aUvQ.xy, aUvQ.zw, c) * (0.25 * uInvAtlasSize);
     \\    vColor = aColor;
+    \\    vSdfRange = aSdfRange;
     \\    vec2 ndc = vec2(
     \\        (pos.x / uVirtualRes.x) * 2.0 - 1.0,
     \\        1.0 - (pos.y / uVirtualRes.y) * 2.0
@@ -236,11 +241,13 @@ pub const TEXT_FRAG_SRC =
     \\
     \\uniform sampler2D uAtlas;
     \\flat in vec4 vColor;
+    \\flat in float vSdfRange;
     \\
     \\out vec4 fragColor;
     \\
     \\void main() {
-    \\    float a = texture(uAtlas, vUv).r;
+    \\    float s = texture(uAtlas, vUv).r;
+    \\    float a = vSdfRange > 0.0 ? smoothstep(-0.55, 0.55, (s - 0.5) * vSdfRange) : s;
     \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a);
     \\}
 ;

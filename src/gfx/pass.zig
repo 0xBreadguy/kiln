@@ -112,6 +112,7 @@ fn attribSpec(comptime FieldType: type) AttribSpec {
     if (len < 1 or len > 4) @compileError("instance attribute fields hold 1 to 4 components, got " ++ @typeName(FieldType));
     return switch (Child) {
         f32 => .{ .len = len, .gl_type = gl.GL_FLOAT, .normalized = gl.GL_FALSE },
+        u16 => .{ .len = len, .gl_type = gl.GL_UNSIGNED_SHORT, .normalized = gl.GL_FALSE },
         u8 => .{ .len = len, .gl_type = gl.GL_UNSIGNED_BYTE, .normalized = gl.GL_TRUE },
         else => @compileError("unsupported instance attribute field type " ++ @typeName(FieldType)),
     };

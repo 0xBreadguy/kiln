@@ -1456,8 +1456,8 @@ test "HiDPI dpr=1.5 and dpr=2.0 device-pixel AA and 2x native glyph sampling" {
         const bmp = try kiln.text.atlas.inflateAtlasBitmap(std.testing.allocator, try kiln.text.atlas.parseAtlasBlob(DEMO_ATLAS));
         defer std.testing.allocator.free(bmp);
         const inst = rig.r.text_instances.items[0];
-        const u: usize = @intFromFloat(@round(inst.uv[0] * @as(f32, @floatFromInt(atlas.width))));
-        const v: usize = @intFromFloat(@round(inst.uv[1] * @as(f32, @floatFromInt(atlas.height))));
+        const u: usize = inst.uv_q[0] / 4;
+        const v: usize = inst.uv_q[1] / 4;
         const x0: i32 = @intFromFloat(@round(inst.pos[0] * 2));
         const y0: i32 = @intFromFloat(@round(inst.pos[1] * 2));
         const h: usize = @intFromFloat(@round((inst.pos[3] - inst.pos[1]) * 2));

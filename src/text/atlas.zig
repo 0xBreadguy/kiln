@@ -485,12 +485,53 @@ fn takePreloaded(blob: []const u8) ?[]u8 {
 
 pub const ColoredVertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]u8 };
 
-/// Compact instanced glyph payload (36 bytes/glyph vs 80 bytes for 4 expanded vertices).
+/// Compact instanced glyph/shape payload (36 bytes/instance).
+/// `uv_q` stores quarter-texel atlas coordinates (`[u0*4, v0*4, u1*4, v1*4]`), `meta` holds
+/// `[owner_lo, owner_hi, clip_id, group_id]`, and `sdf_px_range` selects bitmap coverage (`0`)
+/// vs single-channel SDF (`>0`, screen-space distance spread in pixels).
 pub const GlyphInstance = extern struct {
     pos: [4]f32, // x0, y0, x1, y1 in logical coordinates
-    uv: [4]f32, // u0, v0, u1, v1 in atlas UVs
+    uv_q: [4]u16, // quarter-texel atlas coordinates
     color: [4]u8, // normalized RGBA8
+    meta: [4]u8 = @splat(0), // [owner_lo, owner_hi, clip_id, group_id]
+    sdf_px_range: f32 = 0.0, // 0 = coverage bitmap; >0 = SDF px spread
+
+    pub inline fn packUvQ(tu0: f32, tv0: f32, tu1: f32, tv1: f32, atlas_w: f32, atlas_h: f32) [4]u16 {
+        return .{
+            quantQuarterTexel(tu0 * atlas_w),
+            quantQuarterTexel(tv0 * atlas_h),
+            quantQuarterTexel(tu1 * atlas_w),
+            quantQuarterTexel(tv1 * atlas_h),
+        };
+    }
+
+    pub inline fn uvNormalized(self: GlyphInstance, atlas_w: f32, atlas_h: f32) [4]f32 {
+        if (atlas_w <= 0 or atlas_h <= 0) return .{ 0, 0, 0, 0 };
+        return .{
+            (@as(f32, @floatFromInt(self.uv_q[0])) * 0.25) / atlas_w,
+            (@as(f32, @floatFromInt(self.uv_q[1])) * 0.25) / atlas_h,
+            (@as(f32, @floatFromInt(self.uv_q[2])) * 0.25) / atlas_w,
+            (@as(f32, @floatFromInt(self.uv_q[3])) * 0.25) / atlas_h,
+        };
+    }
+
+    pub inline fn ownerId(self: GlyphInstance) u16 {
+        return @as(u16, self.meta[0]) | (@as(u16, self.meta[1]) << 8);
+    }
+
+    pub inline fn setMeta(self: *GlyphInstance, owner_id: u16, clip_id: u8, group_id: u8) void {
+        self.meta = .{ @truncate(owner_id), @truncate(owner_id >> 8), clip_id, group_id };
+    }
 };
+
+fn quantQuarterTexel(texels: f32) u16 {
+    const q = std.math.clamp(@round(texels * 4.0), 0.0, 65535.0);
+    return @intFromFloat(q);
+}
+
+comptime {
+    if (@sizeOf(GlyphInstance) != 36) @compileError("GlyphInstance must stay exactly 36 bytes");
+}
 
 pub const InitOptions = struct {
     /// `true` uploads the atlas texture (needs a current GL context); `false` keeps metrics only.
@@ -930,6 +971,8 @@ pub const TextAtlas = struct {
         comptime target: EmitTarget,
         dst: anytype,
         g: *const GlyphMetric,
+        atlas_w: f32,
+        atlas_h: f32,
         gx0: f32,
         gy0: f32,
         gx1: f32,
@@ -948,7 +991,11 @@ pub const TextAtlas = struct {
                 .{ .pos = .{ gx1, gy1 }, .uv = .{ g.u1, g.v1 }, .color = rgba },
                 .{ .pos = .{ gx0, gy1 }, .uv = .{ g.u0, g.v1 }, .color = rgba },
             },
-            .glyph_instances => dst[0] = .{ .pos = .{ gx0, gy0, gx1, gy1 }, .uv = .{ g.u0, g.v0, g.u1, g.v1 }, .color = rgba },
+            .glyph_instances => dst[0] = .{
+                .pos = .{ gx0, gy0, gx1, gy1 },
+                .uv_q = GlyphInstance.packUvQ(g.u0, g.v0, g.u1, g.v1, atlas_w, atlas_h),
+                .color = rgba,
+            },
         }
         min_x.* = @min(min_x.*, gx0);
         min_y.* = @min(min_y.*, gy0);
@@ -968,6 +1015,8 @@ pub const TextAtlas = struct {
         allocator: std.mem.Allocator,
         out: *ListForTarget(target),
         face: *const BakedFace,
+        atlas_w: f32,
+        atlas_h: f32,
         table: *const [KERN_N * KERN_N]i16,
         has_kern: bool,
         reserved: bool,
@@ -1000,7 +1049,7 @@ pub const TextAtlas = struct {
                     out.ensureUnusedCapacity(allocator, target.stride()) catch
                         return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
                 }
-                out.items.len += writeGlyph(target, out.items.ptr + out.items.len, g, gx0, gy0, gx0 + g.w * scale, gy0 + g.h * scale, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
+                out.items.len += writeGlyph(target, out.items.ptr + out.items.len, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w * scale, gy0 + g.h * scale, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
             }
             pen_x += g.xadvance * scale + ls;
         }
@@ -1013,6 +1062,8 @@ pub const TextAtlas = struct {
         const picked = self.pickFaceForDpr(font_id, font_size, dpr);
         const face = picked.face;
         const scale = picked.scale;
+        const atlas_w: f32 = @floatFromInt(self.width);
+        const atlas_h: f32 = @floatFromInt(self.height);
         const table = &self.kern[picked.kern_font];
         const has_kern = self.has_kerning[picked.kern_font];
         const top_pad = (box_h - (face.ascent - face.descent) * scale) * 0.5;
@@ -1037,14 +1088,14 @@ pub const TextAtlas = struct {
                 if (g.w > 0.0 and g.h > 0.0) {
                     const gx0 = @round(pen_x + g.xoff);
                     const gy0 = baseline_y + @round(g.yoff);
-                    count += writeGlyph(target, base + count, g, gx0, gy0, gx0 + g.w, gy0 + g.h, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
+                    count += writeGlyph(target, base + count, g, atlas_w, atlas_h, gx0, gy0, gx0 + g.w, gy0 + g.h, rgba, &min_x, &min_y, &max_x, &max_y, &emitted);
                 }
                 pen_x += g.xadvance + ls;
             }
             out.items.len += count;
             return if (emitted) .{ .x0 = min_x, .y0 = min_y, .x1 = max_x, .y1 = max_y } else null;
         }
-        return emitGlyphsGeneral(target, allocator, out, face, table, has_kern, reserved, text, pen_x, baseline_y, ls, scale, dpr, rgba);
+        return emitGlyphsGeneral(target, allocator, out, face, atlas_w, atlas_h, table, has_kern, reserved, text, pen_x, baseline_y, ls, scale, dpr, rgba);
     }
 
     pub fn appendColoredQuads(self: *const TextAtlas, allocator: std.mem.Allocator, verts: *std.ArrayList(ColoredVertex), text: []const u8, x: f32, y: f32, box_h: f32, font_id: u16, font_size: u16, letter_spacing: u16, color: [4]f32) void {
@@ -1149,8 +1200,9 @@ test "appendGlyphInstancesBounded and monospace O(1) measureText match legacy qu
         const v2 = verts.items[idx * 4 + 2];
         try std.testing.expectEqual(v0.pos, g.pos[0..2].*);
         try std.testing.expectEqual(v2.pos, g.pos[2..4].*);
-        try std.testing.expectEqual(v0.uv, g.uv[0..2].*);
-        try std.testing.expectEqual(v2.uv, g.uv[2..4].*);
+        const uv = g.uvNormalized(@floatFromInt(atlas.width), @floatFromInt(atlas.height));
+        try std.testing.expectEqual(v0.uv, uv[0..2].*);
+        try std.testing.expectEqual(v2.uv, uv[2..4].*);
         try std.testing.expectEqual(v0.color, g.color);
     }
 }
@@ -1236,7 +1288,7 @@ test "KLA1 extended metadata round-trips a supplementary-plane glyph" {
     defer insts.deinit(allocator);
     _ = atlas.appendGlyphInstancesBounded(allocator, &insts, "🍞", 0, 0, 16, 0, 16, 0, @splat(255));
     try std.testing.expectEqual(@as(usize, 1), insts.items.len);
-    try std.testing.expectEqual([4]f32{ bread.u0, bread.v0, bread.u1, bread.v1 }, insts.items[0].uv);
+    try std.testing.expectEqual([4]f32{ bread.u0, bread.v0, bread.u1, bread.v1 }, insts.items[0].uvNormalized(@floatFromInt(atlas.width), @floatFromInt(atlas.height)));
 
     const damaged = try allocator.dupe(u8, blob.written());
     defer allocator.free(damaged);

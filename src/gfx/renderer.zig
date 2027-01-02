@@ -2228,6 +2228,11 @@ pub const Renderer = struct {
         self.loc_blit = resolveLocs(BlitLocs, self.prog_blit);
         gl.glUseProgram(self.prog_text);
         setLoc(gl.glGetUniformLocation(self.prog_text, "uAtlas"), 0);
+        if (self.text_atlas) |atlas| {
+            const iw = if (atlas.width > 0) 1.0 / @as(f32, @floatFromInt(atlas.width)) else 0.0;
+            const ih = if (atlas.height > 0) 1.0 / @as(f32, @floatFromInt(atlas.height)) else 0.0;
+            setLoc(gl.glGetUniformLocation(self.prog_text, "uInvAtlasSize"), [2]f32{ iw, ih });
+        }
         gl.glUseProgram(self.prog_blit);
         setLoc(gl.glGetUniformLocation(self.prog_blit, "uTex"), 0);
         gl.glUseProgram(self.prog_image);

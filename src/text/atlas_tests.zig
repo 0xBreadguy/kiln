@@ -29,12 +29,14 @@ test "baker adds sorted extra codepoints to each face and aliases unsupported gl
         glyphs.clearRetainingCapacity();
         _ = atlas.appendGlyphInstancesBoundedDpr(allocator, &glyphs, sample, 0, 0, 16, 0, 16, 0, @splat(255), dpr);
         try std.testing.expectEqual(@as(usize, 7), glyphs.items.len);
+        const aw: f32 = @floatFromInt(atlas.width);
+        const ah: f32 = @floatFromInt(atlas.height);
         for (glyphs.items[1..4], face.extra_glyphs[0..3]) |instance, metric| {
-            try std.testing.expectEqual([4]f32{ metric.u0, metric.v0, metric.u1, metric.v1 }, instance.uv);
-            try std.testing.expect(!std.meta.eql(instance.uv, glyphs.items[0].uv));
+            try std.testing.expectEqual([4]f32{ metric.u0, metric.v0, metric.u1, metric.v1 }, instance.uvNormalized(aw, ah));
+            try std.testing.expect(!std.meta.eql(instance.uv_q, glyphs.items[0].uv_q));
         }
         // None of the bundled fonts have a checkmark or bread glyph.
-        for (glyphs.items[4..]) |instance| try std.testing.expectEqual(glyphs.items[0].uv, instance.uv);
+        for (glyphs.items[4..]) |instance| try std.testing.expectEqual(glyphs.items[0].uv_q, instance.uv_q);
     }
     try std.testing.expectEqual(atlas.measureText("????", 0, 16, 0).width, atlas.measureText("?✓🍞☃", 0, 16, 0).width);
     const context: ?*anyopaque = atlas;
@@ -326,7 +328,9 @@ test "pickFaceForDpr draws from denser faces without moving layout or losing gly
             try std.testing.expectEqual(@round(pb * 2), pb * 2);
         }
         const atlas_w: f32 = @floatFromInt(full.width);
-        try std.testing.expectApproxEqAbs((b.uv[2] - b.uv[0]) * atlas_w, (b.pos[2] - b.pos[0]) * 2, 1e-3);
+        const atlas_h: f32 = @floatFromInt(full.height);
+        const buv = b.uvNormalized(atlas_w, atlas_h);
+        try std.testing.expectApproxEqAbs((buv[2] - buv[0]) * atlas_w, (b.pos[2] - b.pos[0]) * 2, 1e-3);
     }
 }
 
