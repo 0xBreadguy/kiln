@@ -375,6 +375,20 @@ pub fn build(b: *std.Build) void {
     const lint_step = b.step("lint", "Run Kiln AST static analyzer on src/ (pass -- --stats to print summary)");
     lint_step.dependOn(&run_lint.step);
 
+    const trace_inspect = b.addExecutable(.{
+        .name = "kiln-trace-inspect",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/trace_inspect.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "kiln", .module = atlas_kiln_mod }},
+        }),
+    });
+    const install_trace_inspect = b.addInstallArtifact(trace_inspect, .{});
+    b.step("trace-inspect", "Build and install kiln-trace-inspect CLI for KTR1 interaction traces").dependOn(&install_trace_inspect.step);
+    test_step.dependOn(&trace_inspect.step);
+
     // -------------------------------------------------------------------------
     // 4. `kiln-headless-verify` — Pure headless EGL/CGL verification binary (zero SDL3 dep)
     // -------------------------------------------------------------------------

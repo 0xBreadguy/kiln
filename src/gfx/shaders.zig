@@ -97,9 +97,9 @@ const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
     \\highp vec2 placeCorner(highp vec2 origin, highp vec2 size, highp vec2 c, highp vec4 meta, highp vec2 canvas) {
     \\    int clip = int(meta.z * 255.0 + 0.5) * 2;
     \\    int group = int(meta.w * 255.0 + 0.5) * 2;
-    \\    highp vec4 rect = uClipData[clip];
-    \\    highp vec4 xform = uGroupData[group];
-    \\    highp vec4 style = uGroupData[group + 1];
+    \\    highp vec4 rect = clip > 0 ? uClipData[clip] : vec4(-1e6, -1e6, 1e6, 1e6);
+    \\    highp vec4 xform = group > 0 ? uGroupData[group] : vec4(0.0, 0.0, 1.0, 1.0);
+    \\    highp vec4 style = group > 0 ? uGroupData[group + 1] : vec4(1.0, 0.0, 0.0, 0.0);
     \\    highp vec2 shift = style.yz * (1.0 - xform.zw) + xform.xy;
     \\    highp vec2 a = origin * xform.zw + shift;
     \\    highp vec2 b = (origin + size) * xform.zw + shift;
@@ -108,7 +108,7 @@ const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
     \\    highp vec2 p = (origin + offset) * xform.zw + shift;
     \\    vCanvasPx = clamp(p, rect.xy, max(rect.xy, rect.zw));
     \\    offset += (vCanvasPx - p) / (xform.zw + vec2(equal(xform.zw, vec2(0.0))));
-    \\    bool rounded = any(notEqual(uClipData[clip + 1], vec4(0.0)));
+    \\    bool rounded = clip > 0 && any(notEqual(uClipData[clip + 1], vec4(0.0)));
     \\    vFrame = vec3(style.x, max(min(abs(xform.z), abs(xform.w)), 0.001), rounded ? float(clip) : 0.0);
     \\    // Nothing left: collapse the quad so it is never rasterized.
     \\    gl_Position = any(cut) ? vec4(0.0) : vec4((vCanvasPx.x / canvas.x) * 2.0 - 1.0, 1.0 - (vCanvasPx.y / canvas.y) * 2.0, 0.0, 1.0);

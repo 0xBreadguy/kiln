@@ -413,6 +413,52 @@ pub fn maskPrivatePixels(
     }
 }
 
+fn boundsPhysicalRect(bounds: semantics_mod.Bounds, width: i32, height: i32, dpr: f32) ?[4]usize {
+    if (width <= 0 or height <= 0 or bounds.w <= 0 or bounds.h <= 0) return null;
+    const scale = if (std.math.isFinite(dpr) and dpr > 0.0) dpr else 1.0;
+    const fw: f32 = @floatFromInt(width);
+    const fh: f32 = @floatFromInt(height);
+    const x0: usize = @intFromFloat(std.math.clamp(@floor(bounds.x * scale), 0.0, fw));
+    const y0: usize = @intFromFloat(std.math.clamp(@floor(bounds.y * scale), 0.0, fh));
+    const x1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.x + bounds.w) * scale), 0.0, fw));
+    const y1: usize = @intFromFloat(std.math.clamp(@ceil((bounds.y + bounds.h) * scale), 0.0, fh));
+    return if (x1 > x0 and y1 > y0) .{ x0, y0, x1, y1 } else null;
+}
+
+pub fn maskBoundsPixels(
+    rgba_top_down: []u8,
+    width: i32,
+    height: i32,
+    dpr: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) void {
+    const dims = rgbaBufferDims(rgba_top_down, width, height) orelse return;
+    const rect = boundsPhysicalRect(bounds, width, height, dpr) orelse return;
+    fillMaskRect(rgba_top_down, dims[0], rect, if (privacy == .hidden) colorToRgba8(clear_color) else null);
+}
+
+pub fn maskedBoundsPixelAt(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    dpr: f32,
+    bounds: semantics_mod.Bounds,
+    privacy: semantics_mod.Privacy,
+    clear_color: [4]f32,
+) ?[4]u8 {
+    if (x < 0 or y < 0 or x >= width or y >= height) return null;
+    const ux: usize = @intCast(x);
+    const uy: usize = @intCast(y);
+    const rect = boundsPhysicalRect(bounds, width, height, dpr) orelse return null;
+    if (ux >= rect[0] and ux < rect[2] and uy >= rect[1] and uy < rect[3]) {
+        return if (privacy == .hidden) colorToRgba8(clear_color) else secretHatchPixel(ux, uy);
+    }
+    return null;
+}
+
 /// If physical top-left pixel `(x, y)` lies inside a visible `.secret` or `.hidden` node,
 /// returns the masked RGBA8 value without exposing underlying framebuffer pixels.
 /// Fails closed by returning the hatched redaction pixel for every in-bounds coordinate
@@ -1480,6 +1526,7 @@ pub const AgentSession = struct {
         const y = req.y orelse return writeErr(writer, "missing_pixel");
         const hook = backend.explain_pixel orelse return writeErr(writer, "explain_unsupported");
         self.ensureObserved(backend);
+        if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
         try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":", .{ x, y });
         try hook(backend.ctx, x, y, &self.semantics, writer);
         try writer.writeAll("}\n");

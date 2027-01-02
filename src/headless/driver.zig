@@ -107,10 +107,10 @@ pub const FrameRecorder = struct {
         gl.glColorMask(gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE, gl.GL_TRUE);
         gl.glDisable(gl.GL_RASTERIZER_DISCARD);
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |n| {
+        if (sem.truncated) fillRect(.{ 0, 0, self.ring.width, self.ring.height }, height, REDACT_COLOR) else for (sem.nodes.items) |*n| {
             if (n.privacy == .public) continue;
-            const rect = session_mod.nodePhysicalRect(n, width, height, dpr) orelse continue;
-            fillRect(rect, height, if (n.privacy == .hidden) clear_color else REDACT_COLOR);
+            const col = if (n.privacy == .hidden) clear_color else REDACT_COLOR;
+            if (session_mod.nodePhysicalRect(n.*, width, height, dpr)) |rect| fillRect(rect, height, col);
         }
         gl.glDisable(gl.GL_SCISSOR_TEST);
         self.write(self.ring.pushTextureAndPop(color_tex, fbo));
@@ -253,7 +253,23 @@ pub const HeadlessDriver = struct {
             .capture_png_and_probe = capturePngAndProbeCb,
             .frame_stepped = frameSteppedCb,
             .current_record_ordinal = recordOrdinalCb,
+            .explain_pixel = explainPixelCb,
+            .verify_paint = verifyPaintCb,
         };
+    }
+
+    fn explainPixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        var res = try self.renderer.explain(self.allocator, @floatFromInt(x), @floatFromInt(y), sem);
+        defer res.deinit(self.allocator);
+        try res.writeJson(writer);
+    }
+
+    fn verifyPaintCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{});
+        defer rep.deinit(self.allocator);
+        try rep.writeJson(writer);
     }
 
     fn frameSteppedCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, _: u64) void {
@@ -338,6 +354,12 @@ pub const HeadlessDriver = struct {
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);
         session_mod.maskPrivatePixels(rgba, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        for (sem.nodes.items) |*n| {
+            if (n.privacy == .public) continue;
+            if (self.renderer.transformedPrivateBounds(sem, n)) |tb| {
+                session_mod.maskBoundsPixels(rgba, self.egl.width, self.egl.height, self.dpr, tb, n.privacy, self.clear_color);
+            }
+        }
         const png_bytes = try png_mod.encodePng(self.allocator, self.egl.width, self.egl.height, rgba);
         defer self.allocator.free(png_bytes);
         try png_mod.writeBytesAtomicInDir(self.output_dir_fd, rel_path, png_bytes);
@@ -348,6 +370,12 @@ pub const HeadlessDriver = struct {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color)) |masked| {
             return masked;
+        }
+        for (sem.nodes.items) |*n| {
+            if (n.privacy == .public) continue;
+            if (self.renderer.transformedPrivateBounds(sem, n)) |tb| {
+                if (session_mod.maskedBoundsPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, tb, n.privacy, self.clear_color)) |masked| return masked;
+            }
         }
         return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
     }

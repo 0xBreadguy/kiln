@@ -1484,6 +1484,49 @@ pub const Renderer = struct {
         self.drawText(str, x, y, box_h, style.font_id, style.font_size, style.letter_spacing, style.color);
     }
 
+    /// Queues a named KLA2 SDF vector icon in the shared text/shape instanced lane so icons,
+    /// bitmap text, and SDF display type share one draw call and honor Addressable Frame clips/groups.
+    pub fn queueIcon(self: *Renderer, name: []const u8, box: viewport_mod.LogicalRect, color: [4]u8) void {
+        if (!self.frameOpen("queueIcon") or box.w <= 0.0 or box.h <= 0.0 or color[3] == 0) return;
+        const atlas = self.text_atlas orelse return;
+        if (self.culls(Bounds.fromLogical(box))) return;
+        self.joinScissor();
+        const first = self.text_instances.items.len;
+        const raw_ink = atlas.appendShapeInstance(self.allocator, &self.text_instances, name, box.x, box.y, box.w, box.h, color, self.px_scale) orelse return;
+        self.finishTextRun(first, raw_ink);
+    }
+
+    /// Queues an externally shaped glyph run (e.g. from HarfBuzz/RTL/custom shaping) through the
+    /// shared instanced text lane with active Addressable Frame owner/clip/group tagging.
+    pub fn queueShapedText(self: *Renderer, glyphs: []const text_mod.ShapedGlyph, x: f32, y: f32, box_h: f32, style: TextStyle) void {
+        if (!self.frameOpen("queueShapedText") or glyphs.len == 0) return;
+        const atlas = self.text_atlas orelse return;
+        if (self.culls(.{ .x0 = x - 16.0, .y0 = y - 16.0, .x1 = std.math.inf(f32), .y1 = y + box_h + 16.0 })) return;
+        self.joinScissor();
+        self.text_instances.ensureUnusedCapacity(self.allocator, glyphs.len) catch self.markTruncated();
+        const first = self.text_instances.items.len;
+        const raw_ink = atlas.appendShapedGlyphs(self.allocator, &self.text_instances, glyphs, x, y, box_h, style.font_id, style.font_size, style.color, self.px_scale) orelse return;
+        self.finishTextRun(first, raw_ink);
+    }
+
+    /// Logical box of a private semantic node after any non-identity Addressable Frame group
+    /// transform applied to its Clay element during the last `render()`, or `null` when ungrouped.
+    pub fn transformedPrivateBounds(self: *const Renderer, sem: *const semantics_mod.SemanticTree, n: *const semantics_mod.ResolvedNode) ?semantics_mod.Bounds {
+        const cid = sem.clayIdForNode(n);
+        if (cid == 0) return null;
+        const gid: u8 = blk: {
+            if (self.owners.find(cid)) |oid| {
+                if (self.owners.get(oid)) |entry| if (entry.group_id != 0) break :blk entry.group_id;
+            }
+            break :blk self.groups.groupOf(cid) orelse 0;
+        };
+        if (gid == 0) return null;
+        const src = n.visible_bounds;
+        if (src.w <= 0 or src.h <= 0) return null;
+        const b = self.groups.entries[gid].apply(.{ src.x, src.y, src.x + src.w, src.y + src.h });
+        return .{ .x = b[0], .y = b[1], .w = b[2] - b[0], .h = b[3] - b[1] };
+    }
+
     /// Queues an SDF rect identical to a Clay `sdf_rect` custom element. A non-zero `elem_id` is
     /// recorded for `findRectSlot()` so the rect can be patched and replayed with `replayPatched()`.
     pub fn queueSdfRect(self: *Renderer, box: viewport_mod.LogicalRect, elem_id: u32, rect: custom.SdfRect) void {
@@ -2268,6 +2311,10 @@ pub const Renderer = struct {
         self.text_instances.ensureUnusedCapacity(self.allocator, str.len) catch self.markTruncated();
         const first = self.text_instances.items.len;
         const raw_ink = atlas.appendGlyphInstancesBoundedDpr(self.allocator, &self.text_instances, str, x, y, box_h, font_id, font_size, letter_spacing, color, self.px_scale) orelse return;
+        self.finishTextRun(first, raw_ink);
+    }
+
+    fn finishTextRun(self: *Renderer, first: usize, raw_ink: text_mod.TextAtlas.InkBounds) void {
         const ink = Bounds{ .x0 = raw_ink.x0, .y0 = raw_ink.y0, .x1 = raw_ink.x1, .y1 = raw_ink.y1 };
         if (self.culls(ink)) {
             self.text_instances.shrinkRetainingCapacity(first);

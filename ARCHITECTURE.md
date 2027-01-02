@@ -47,7 +47,8 @@ kiln/
 │   ├── gfx/
 │   │   ├── gl.zig                   # Unified GLES 3.x / Desktop OpenGL 4.1 Core bindings (`clearDepth`, `GlCaps`, platform-gated `gl.c`)
 │   │   ├── shaders.zig              # Built-in GLSL, GLSL 410 adapter, ProgramCache (`KSH1`)
-│   │   ├── renderer.zig             # Unified instanced 4-lane renderer + retained replay
+│   │   ├── frame_tables.zig         # GL-agnostic Addressable Frame tables (`FrameOwnerTable`, `FrameClipTable`, `FrameGroupTable`, `ExplainResult`)
+│   │   ├── renderer.zig             # Unified instanced 4-lane renderer, UBO GPU clipping/groups, `explain()`, retained replay
 │   │   ├── textures.zig             # VRAM- and slot-capped LRU TextureCache
 │   │   ├── viewport.zig             # Two-phase custom multi-pass GpuViewport contract
 │   │   └── pass.zig                 # Batchable CustomPass contract (`emit` + `draw`)
@@ -68,9 +69,11 @@ kiln/
 │   │   ├── clock.zig                # Exact rational VirtualClock + deterministic per-frame RNG
 │   │   ├── egl.zig                  # Surfaceless Mesa/pbuffer EGL (Linux) + headless CGL (macOS)
 │   │   ├── readback.zig             # Async PBO ReadbackRing (rgba8, rgba16_from_half_float, p010, nv12)
-│   │   ├── png.zig                  # Pure-Zig parallel PNG encoder, PngStreamEncoder, safe path writes
-│   │   ├── session.zig              # Renderer-agnostic AgentSession, multi-step act, policy gate, privacy pixel masking
-│   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1 metrics + AgentSession, zero EGL)
+│   │   ├── png.zig                  # Pure-Zig parallel PNG encoder, decoder (`decodePng`), PngStreamEncoder, safe path I/O
+│   │   ├── session.zig              # Renderer-agnostic AgentSession, `FrameObservation`, multi-step act, query/wait/assert/explain/verify_paint, policy gate, privacy masking
+│   │   ├── paint_contract.zig       # Automated Paint-Contract Gate (contrast, clip, border, privacy verification)
+│   │   ├── trace.zig                # Versioned `KTR1` privacy-aware NDJSON traces, CPU/GPU replay, golden PNG diff, first-divergence, ddmin shrinker
+│   │   ├── cpu_driver.zig           # Pure-CPU CpuDriver / TestHarness (layout + KLA1/KLA2 metrics + AgentSession, zero EGL)
 │   │   ├── driver.zig               # HeadlessDriver (EGL/CGL + jailed PNG + NDJSON stdio over AgentSession)
 │   │   └── gpu_tests.zig            # Headless EGL/CGL GPU `zig test` regressions (`zig build test-headless`)
 │   ├── compat/                      # Recorded v1.1.0 KLA1 atlas + NDJSON wire fixtures and their reader tests (`zig build test`)
@@ -83,9 +86,11 @@ kiln/
 │   └── agent/
 │       ├── socket.zig               # Per-user 0o700/0o600 Unix-domain socket server (`pollOnce`/`pollDrain`) & listen-probing client/discovery
 │       ├── live_host.zig            # Drop-in `LiveHost`, offscreen `LiveCaptureFbo`, and macOS `AppNapGuard`
+│       ├── a11y.zig                 # Opt-in host-only OS accessibility projection (`A11yTree`, AT-SPI2 / NSAccessibility / UIA bridges)
 │       └── mcp.zig                  # Embeddable stdio JSON-RPC 2.0 MCP server (built-in Kiln tools + inline PNG + CustomTool registry)
 ├── tools/
-│   ├── bake_atlas.zig               # Host build-time KLA1 font atlas baker (`kiln-bake-atlas`)
+│   ├── bake_atlas.zig               # Host build-time KLA1/KLA2 font & SVG SDF icon atlas baker (`kiln-bake-atlas`)
+│   ├── trace_inspect.zig            # Standalone `KTR1` interaction trace summary & diff inspector (`kiln-trace-inspect`)
 │   ├── bench.zig                    # ReleaseFast benchmarks; gates correctness, quality, and draw counts, not elapsed time (`zig build bench`, `bench-bin`; `--strobe-metrics`)
 │   ├── lint.zig                     # Zero-dependency Zig AST static analyzer: function size, unions, Android TLS, GL hot paths (`zig build lint`)
 │   ├── core_wasm_smoke.zig          # Zero-import wasm32-freestanding smoke probe (`zig build smoke-core`)
@@ -190,6 +195,15 @@ rects (including scrims) → images → custom pass → text
 Per-lane 8×8 `SpatialLayer` tile indices track pending bounds. A primitive joins the open batch unless it overlaps a pending primitive in a later lane, switches to a different `CustomPass` pointer, exceeds the 8-texture slot cap, changes the scissor clip, or encounters a non-batched draw (`alpha_hole`, `gpu_viewport`, `app_custom`). Unused lanes cost a single null-extent branch. Built-in SDF rects, images, and viewport blits output premultiplied RGBA (`GL_ONE, GL_ONE_MINUS_SRC_ALPHA`) with device-pixel AA (`uPxScale`); Clay per-side borders use a single-owner tile layout when widths differ. `Renderer.frameTruncated()` reports any truncated frame, and `Renderer.setDiagnostics()` / `renderer.diagnostics` / `replayInvalidationCause()` expose opt-in batch flush reasons, uploaded bytes, engine vs. consumer draw counts, and invalidation causes.
 
 The instanced image lane (`IMAGE_VERT_SRC` / `IMAGE_FRAG_SRC`) packs up to `IMAGE_TEXTURE_SLOTS` (8) distinct textures per draw call onto GL texture units `1..8`, keeping unit `0` reserved for the text atlas and viewport blit. The image shader outputs premultiplied RGBA so straight-alpha and premultiplied textures share one draw call.
+
+### Addressable Frame, UBO GPU Clipping & Groups (`src/gfx/frame_tables.zig`, `src/gfx/renderer.zig`)
+
+Every packed built-in instance (`GlyphInstance` 36 B, `SdfInstance` 88 B, `ImageInstance` 56 B) carries `meta: [4]u8 = [owner_lo, owner_hi, clip_id, group_id]` without growing any instance stride (radii pack as quarter-px `[4]u16`, glyph UVs pack as quarter-texel `[4]u16` + `uInvAtlasSize` + `sdf_px_range`).
+
+- **Uniform buffer binding points `0` and `1` belong to Kiln:** `ClipBlock` (binding `0`, 256 `ClipEntry`s = 8 KiB) and `GroupBlock` (binding `1`, 256 `GroupEntry`s = 8 KiB) are bound via `glGetUniformBlockIndex` + `glUniformBlockBinding` (OpenGL 4.1 Core & GLES 3.0 safe). Consumer `CustomPass.draw` callbacks that bind UBOs on points `0` or `1` must rebind their own buffers in each `draw`.
+- **Zero-draw-call GPU clipping:** Built-in lanes (`rects/scrims`, `images`, `text/icons`) evaluate Clay clips in the vertex shader (`clip.rect` clamping + degenerate culling) and optional rounded clips (`Renderer.setElementClipRadii(elem_id, radii)`) in the fragment shader instead of splitting batches with `glScissor` (collapsing 80 clipped cards from 81 draws to 2 draws). Clips past 255 fall back to hardware `glScissor`, and consumer callbacks (`CustomPass.draw`, `AppCustomDraw`, `GpuViewport`) always keep exact hardware `glScissor`.
+- **Transform/opacity groups & layout-free motion:** Tag elements/clip scopes via `setElementGroup` / `pushGroup` / `beginGroup`, then mutate in place with `patchGroupTransform` / `patchGroupOpacity` / `patchInstanceColor`. `replayPatched()` uploads only dirty UBO ranges or VBO bytes. Note that per-instance `group.alpha` is non-isolated for overlapping children.
+- **Glass-box inspection (`explain` & Paint-Contract Gate):** `Renderer.explain(allocator, x, y, sem)` returns the ordered paint stack at `(x, y)` (withholding `.hidden`/`.secret` details when `sem` is passed). `Renderer.verifyPaintContracts(allocator, sem, opts)` (`kiln.headless.paint_contract`) audits declared vs. painted contrast (WCAG 2.1), unintended clipping, border integrity, and privacy redaction.
 
 ### Batchable `CustomPass` (`src/gfx/pass.zig`)
 
@@ -334,9 +348,9 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 - `min_space_em` (default `0.27`): minimum word-space (`U+0020`/`U+00A0`) advance in ems for proportional fonts to prevent small-px space collapse (`0` disables).
 - `fonts: []const FontBakeEntry`: each entry takes `path`, comma-separated `sizes`, optional `scales` (default `"1"`, e.g. `"1,2"` for HiDPI Retina faces selected via `TextAtlas.pickFaceForDpr` with device-pixel snapping and unchanged logical layout advances), optional `extra_codepoints` (`--extra-codepoints`, merged atlas-wide up to 4,096 extra BMP/supplementary scalars such as `→ ✓ ⌘ −`), optional per-font UTF-8 `subset` (`--subset`), and optional per-size `subset_sizes: []const FontSubset` (`--subset-sizes <sizes> <chars>`). Subsets automatically include the `'?'` fallback glyph.
 
-### `KLA1` Format & Runtime (`src/text/atlas.zig`, `src/text/eac_r11_codec.zig`)
+### `KLA1` & `KLA2` Format & Runtime (`src/text/atlas.zig`, `src/text/eac_r11_codec.zig`)
 
-- **Coverage:** 329 glyphs per face (95 printable ASCII + 224 Latin-1 Supplement & Latin Extended-A `U+00A0..U+017F` + 10 typographic punctuation symbols) plus 95×95 ASCII kerning tables (accented Latin and punctuation fold onto ASCII kern classes via `kernClass`).
+- **Coverage & Hybrid `KLA2`:** `KLA1` packs 329 base glyphs per face (plus up to 4,096 `extra_codepoints`) and 95×95 ASCII kerning tables. `KLA2` (selected automatically when `icons`, `sdf_sizes`, or wide metrics > `u8`/`i8` are requested, or via `--format kla2`, while preserving 100% `KLA1` reader compatibility) lifts glyph metrics to `u16`/`i16`, supports per-face opt-in display SDF (`sdf_sizes`, keeping bitmap coverage for body text), and bakes named SVG fill/stroke SDF vector icons (`BakeAtlasOptions.icons`) into the same EAC-R11 texture with 4×4 block alignment. At runtime, `GlyphInstance.sdf_px_range` mixes body bitmap text, display SDF glyphs, SVG icons (`TextAtlas.appendShapeInstance` / `Renderer.queueIcon`), and externally shaped runs (`ShapedGlyph` / `TextAtlas.appendShapedGlyphs` / `Renderer.queueShapedText`) in one instanced draw call.
 - **Container:** `KLA1` magic + `AtlasHeader` + LZ4-compressed face metrics and kerning + chunked LZ4 (64 KiB chunks, Wyhash-checked) `GL_COMPRESSED_R11_EAC` 4×4 blocks (4 bpp — half the size of `GL_R8`). Any block containing a transparent pixel constrains `base_codeword` so transparent texels decode to exact `0`, preventing `GL_LINEAR` gutter bleed.
 - **Upload is explicit:** `InitOptions.upload` alone decides whether `TextAtlas.init()` creates a GL texture, in `zig test` binaries too: `true` (default) uploads and returns `error.NoGlContext` when no context is current or `error.GlAtlasUploadFailed` when GL rejects the texture; `false` loads metrics only. Passing comptime-known options with `.upload = false` also keeps GL symbols out of the link, so pure-CPU tests and `CpuDriver` never need libGL.
 - **Memory & Fallback:** `preloadAtlas()` can inflate the EAC stream on a background thread before any GL context exists. `TextAtlas.uploadGl()` uploads via `glTexStorage2D` + `glCompressedTexSubImage2D`, or decodes via `eac_r11.decodeImage()` into `GL_R8` when desktop OpenGL lacks `GL_COMPRESSED_R11_EAC`. Transient CPU buffers are freed immediately after upload and re-inflated from `source_blob` on demand across context recreations.
@@ -383,6 +397,13 @@ Fonts are rasterized at build time on the host by `kiln-bake-atlas` (`tools/bake
 | `query` | `{"op":"query","role":"button","text":"Save","id_prefix":"nav.","visible":true,"limit":20}` | `{"ok":true,"frame":61,"count":1,"nodes":[...]}` (read-only: observes via `renderCurrent` without stepping; `include_hidden` or explicit `"visible":false` includes clipped public nodes while keeping `.privacy == .hidden` nodes omitted and `.secret` values redacted; includes `"truncated":true` when `SemanticTree.truncated == true`). |
 | `wait` | `{"op":"wait","until":"settled","max_frames":180}` (or `exists` / `gone` / `visible` / `value` with `target`) | `{"ok":true,"frame":65,"time_ms":1083.33,"settled":true,"steps_taken":4}` (honors `AppCallbacks.is_quiescent` and tick budgets; omitted `max_frames` clamps to the active live tick budget; fails closed with `"semantic_tree_truncated"` for `until:"gone"` when truncated, or `"wait_timeout"` when the condition remains false; includes `"truncated":true` when truncated). |
 | `assert` | `{"op":"assert","target":"Save","exists":true,"role":"button","visible":true}` | `{"ok":true,"frame":65}` or `{"ok":false,"error":"assertion_failed","mismatches":["focused"]}` (read-only without stepping; fails closed with `"semantic_tree_truncated"` when truncated and the target is not found, and includes `"truncated":true` on found results when truncated). |
+| `explain` | `{"op":"explain","x":120,"y":64}` | `{"ok":true,"x":120,"y":64,"explain":{"x":120.0,"y":64.0,"redacted":false,"hits":[...]}}` (pixel-to-paint-stack inspection via `BackendHooks.explain_pixel`; returns `"explain_unsupported"` on CPU-only backends and fails closed with `"semantic_tree_truncated"` when truncated). |
+| `verify_paint` | `{"op":"verify_paint"}` | `{"ok":true,"paint":{"ok":true,"checked_nodes":12,"unknown_backgrounds":0,"violations":[]}}` (Paint-Contract Gate via `BackendHooks.verify_paint`; returns `"verify_paint_unsupported"` on CPU-only backends). |
+
+**Executable traces (`kiln.headless.trace`, `tools/trace_inspect.zig`) & Accessibility (`kiln_agent.a11y`):**
+- `FrameObservation` on `BackendHooks.on_frame_observed` distinguishes `sim_index`, `session_cursor`, `present_ordinal`, and `record_ordinal`.
+- `TraceRecorder` / `replayTrace` / `shrinkTrace` record versioned `KTR1` privacy-aware NDJSON traces, replay them deterministically on CPU or GPU with golden PNG tolerance diffs and first-divergence/batch-break reporting, and ddmin-shrink failing traces. `zig build trace-inspect` builds the standalone `kiln-trace-inspect` CLI (`--summary`, `--diff`, `--json`).
+- `SemanticTree` adds optional `parent_id` (derived from Clay hierarchy + floating attach targets + owning viewports), `value_min`/`value_max`/`value_now`, `checked`, and `selected` (omitted when null or `.privacy == .secret`). `kiln_agent.a11y` projects `SemanticTree` into stable-ID accessibility trees with diff events and link-free AT-SPI2 / NSAccessibility / UIA bridges without Kiln owning focus.
 
 `snapshot` with `png` and `export_frame` need a GPU-backed session: `HeadlessDriver`, or a live host that supplies `BackendHooks.capture_png`. Semantics-only backends such as `CpuDriver` answer `{"ok":false,"error":"capture_unsupported"}`. Pixel `probe` values come back only when the backend supplies `BackendHooks.probe_pixel`. MCP `kiln_snapshot` and `kiln_export_frame` also support `"inline_image":true` when `ServerConfig.capture_dir` is configured, appending a base64 `image/png` content block read through the same safe relative-path jail. `CpuDriver` runs `GpuViewport.describe()` with matching scissor/modal semantics and exposes `drag`, `wheel`, `focus`, `hover`, and `lastCommands()`.
 
