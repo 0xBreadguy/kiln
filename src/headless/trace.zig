@@ -133,10 +133,11 @@ pub const ReplayOptions = struct {
     atlas_hash: ?[]const u8 = null,
     /// Explicitly opt out of verifying golden PNGs.
     skip_pixel_diff: bool = false,
+    /// Fallback per-channel tolerance when a checkpoint omits `"tolerance"` (or sets `0`).
     pixel_tolerance: u8 = 0,
-    /// Cross-GPU per-channel RGBA tolerance (`0` = bit-exact; `1` tolerates 1-LSB
-    /// rounding/dithering differences across GPU drivers). Combined as
-    /// `@max(checkpoint.tolerance, pixel_tolerance, max_channel_delta)`.
+    /// Cross-GPU per-channel RGBA tolerance floor (`0` = bit-exact; `1` tolerates 1-LSB
+    /// rounding/dithering differences across GPU drivers). Applied as
+    /// `@max(checkpoint_or_pixel_tolerance, max_channel_delta)`.
     max_channel_delta: u8 = 0,
     write_diff_png: bool = false,
     diff_png_path: []const u8 = "diff.png",
@@ -977,8 +978,8 @@ fn verifyGoldenPng(
     defer golden.deinit(allocator);
     var actual = try png_mod.decodePng(allocator, actual_bytes);
     defer actual.deinit(allocator);
-    const effective_tol = @max(tolerance, @max(opts.pixel_tolerance, opts.max_channel_delta));
-    return diffRgba(allocator, golden, actual, effective_tol, opts);
+    const base_tol = if (tolerance != 0) tolerance else opts.pixel_tolerance;
+    return diffRgba(allocator, golden, actual, @max(base_tol, opts.max_channel_delta), opts);
 }
 
 fn diffRgba(
@@ -1823,4 +1824,17 @@ test "replayTrace compares golden pixels from each observed frame" {
     defer cross_gpu_bad.deinit();
     try std.testing.expect(!cross_gpu_bad.ok);
     try std.testing.expectEqual(@as(u8, 2), cross_gpu_bad.first_divergence.?.pixel_diff.?.max_channel_delta);
+
+    // Explicit checkpoint tolerance (1) still beats fallback pixel_tolerance (10) when max_channel_delta=0.
+    const with_cp_tol =
+        \\{"trace_version":1,"format":"KTR1","viewport":{"w":80,"h":40,"dpr":1}}
+        \\{"kind":"cmd","seq":0,"cmd":{"op":"seek","frames":1}}
+        \\{"kind":"checkpoint","seq":0,"obs":{"sim_index":0,"session_cursor":1,"present_ordinal":1},"settled":true,"draws":2,"node_count":1,"nodes":[{"id":"btn","role":"button","value":"0:0","bounds":[0,0,40,16]}],"png":"frame0.png","tolerance":1}
+    ;
+    var cp_tol_bad = try app.replay(layout_ctx, with_cp_tol, .{ .capture_dir = tmp.dir, .pixel_tolerance = 10 });
+    defer cp_tol_bad.deinit();
+    try std.testing.expect(!cp_tol_bad.ok);
+    var floor_ok = try app.replay(layout_ctx, with_cp_tol, .{ .capture_dir = tmp.dir, .max_channel_delta = 2 });
+    defer floor_ok.deinit();
+    try std.testing.expect(floor_ok.ok);
 }

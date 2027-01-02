@@ -1107,9 +1107,8 @@ fn benchGroupMotion(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx, label
     var diag = kiln.gfx.renderer.Diagnostics{};
     renderer.setDiagnostics(&diag);
     defer renderer.setDiagnostics(null);
-    // Warm the UBO ring so all slots hold the retained frame's clip table before steady-state timing.
-    const warmup: usize = if (gpu.is_software) 0 else 8;
-    for (0..warmup) |w| {
+    // Warm the 8-slot UBO ring so all slots hold the retained frame's clip table before timing.
+    for (0..8) |w| {
         const dx: f32 = @floatFromInt(1 + w % 40);
         if (!renderer.patchGroupTransform(1, dx, 0, 1, 1, bb.x, bb.y)) return error.GroupMotionPatchGateFailed;
         renderer.replayPatched(CLEAR_COL);
@@ -1122,7 +1121,7 @@ fn benchGroupMotion(io: std.Io, metrics: StrobeMetrics, gpu: *BenchGpuCtx, label
         if (!renderer.patchGroupTransform(1, dx, 0, 1, 1, bb.x, bb.y)) return error.GroupMotionPatchGateFailed;
         renderer.replayPatched(CLEAR_COL);
         s.* = t.read();
-        if (diag.uploaded_vbo_bytes != 0 or (!gpu.is_software and diag.uploaded_ubo_bytes != 64)) return error.GroupMotionUploadGateFailed;
+        if (diag.uploaded_vbo_bytes != 0 or diag.uploaded_ubo_bytes != 64) return error.GroupMotionUploadGateFailed;
     }
     _ = renderer.patchGroupTransform(1, 30, 0, 1, 1, bb.x, bb.y);
     renderer.replayPatched(CLEAR_COL);

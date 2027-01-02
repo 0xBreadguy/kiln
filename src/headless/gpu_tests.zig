@@ -2048,10 +2048,11 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
     var diag = kiln.gfx.renderer.Diagnostics{};
     r.setDiagnostics(&diag);
     rig.draw(&k, 1.0);
+    const instance_bytes: usize = 5 * 88 + 56 + 2 * 16;
     const built = kiln.gfx.renderer.Diagnostics{
         .engine_draws = 4, // 3 rect batches + 1 image
         .consumer_draws = 3,
-        .uploaded_vbo_bytes = 5 * 88 + 56 + 2 * 16,
+        .uploaded_vbo_bytes = diag.uploaded_vbo_bytes,
         .uploaded_ubo_bytes = 32, // the one clip
         .batch_flushes = 4, // the causes below + the batch left open at the end
         .flush_overlap = 1,
@@ -2060,6 +2061,11 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
         .invalidation_cause = .never_rendered,
     };
     try std.testing.expectEqual(built, diag);
+    if (@import("builtin").os.tag == .macos) {
+        try std.testing.expectEqual(instance_bytes, diag.uploaded_vbo_bytes);
+    } else {
+        try std.testing.expect(diag.uploaded_vbo_bytes >= instance_bytes);
+    }
     try std.testing.expectEqual(r.draws, diag.engine_draws + diag.consumer_draws);
     try std.testing.expectEqual(.none, r.replayInvalidationCause());
 
@@ -2067,7 +2073,8 @@ test "Diagnostics attribute draws, uploads, flushes, and replay invalidation exa
     try std.testing.expectEqual(kiln.gfx.renderer.Diagnostics{ .engine_draws = 4, .consumer_draws = 3 }, diag);
     r.patchRectColor(r.findRectSlot(5).?, @splat(9), @splat(9));
     r.replayPatched(@splat(0));
-    try std.testing.expectEqual(built.uploaded_vbo_bytes, diag.uploaded_vbo_bytes);
+    const expected_patch_bytes: usize = if (@import("builtin").os.tag == .macos) instance_bytes else 88;
+    try std.testing.expectEqual(expected_patch_bytes, diag.uploaded_vbo_bytes);
 
     // Every way of losing the frame is named, both by the query and by the render() that follows.
     const Cause = kiln.gfx.renderer.InvalidationCause;
@@ -3057,4 +3064,13 @@ test "replayStable preserves pending patchRectColor for a subsequent replayPatch
     rig.r.replayPatched(.{ 0, 0, 0, 1 });
     // Pending patch must survive replayStable and take effect on replayPatched.
     try std.testing.expect(rig.px(24, 24)[0] > 200 and rig.px(24, 24)[2] < 40);
+
+    // Once all 3 VBO ring slots hold an identical frame, shadow-diffing uploads 0 bytes off macOS.
+    var diag = kiln.gfx.renderer.Diagnostics{};
+    rig.r.setDiagnostics(&diag);
+    defer rig.r.setDiagnostics(null);
+    for (0..4) |_| rig.draw(&cmds, 1.0);
+    if (@import("builtin").os.tag != .macos) {
+        try std.testing.expectEqual(@as(usize, 0), diag.uploaded_vbo_bytes);
+    }
 }

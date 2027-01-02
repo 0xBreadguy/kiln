@@ -2,9 +2,11 @@
 //! two-phase custom multi-pass GPU viewports (`GpuViewport`), and batchable consumer passes
 //! (`CustomPass`).
 //!
-//! Frame VBO layout: `[glyphs][sdf rects][images][custom pass bytes]`. SDF rects stay immediately
-//! after the glyphs so `replayPatched()` can address a rect slot without knowing about the later
-//! lanes.
+//! Frame VBO layout: each slot in the triple-buffered `frame_vbos` ring holds four lanes
+//! (`glyphs`, `sdf rects`, `images`, `custom pass bytes`). On Linux/Android/Windows each lane floats
+//! inside its own aligned region backed by a CPU shadow copy so unchanged frames upload zero bytes
+//! and changed frames upload only dirty spans; on macOS, changed frames orphan and unsynchronized-map
+//! the VBO directly to avoid GL-on-Metal stalls. `CustomPass` callbacks must always read `PassRun.byte_offset`.
 //!
 //! Batching: primitives accumulate in four lanes that are drawn in a fixed order per batch,
 //! `rects -> images -> custom pass -> text`. A primitive may join the open batch unless it
@@ -172,6 +174,9 @@ const VboSlot = struct {
     len: [VBO_LANES]usize = @splat(0),
     /// End of each lane's region; a region starts where the previous one ends.
     ends: [VBO_LANES]usize = @splat(0),
+    /// Retained frame generation this GL buffer currently holds, plus unuploaded patches for it.
+    frame_version: u64 = 0,
+    patched: [3]frame_tables.DirtyRange = @splat(.{}),
 
     fn deinit(self: *VboSlot, allocator: std.mem.Allocator) void {
         allocator.free(self.shadow);
@@ -189,11 +194,13 @@ const VboSlot = struct {
         const hi = self.ends[lane];
         const n = bytes.len;
         if (self.shadow.len == 0 or n > hi - lo) return null;
-        const head = std.math.clamp(self.base[lane], lo, hi - n);
+        const align_n = VBO_LANE_ALIGN[lane];
+        const max_head = std.mem.alignBackward(usize, hi - n, align_n);
+        const head = std.math.clamp(self.base[lane], lo, max_head);
         const old_end = self.base[lane] + self.len[lane];
         if (n == self.len[lane] or old_end < lo + n or old_end > hi) return head;
         const tail = old_end - n;
-        if (tail % VBO_LANE_ALIGN[lane] != 0) return head;
+        if (tail % align_n != 0) return head;
         return if (self.sharedSuffix(tail, bytes) > self.sharedPrefix(head, bytes)) tail else head;
     }
 
@@ -260,10 +267,14 @@ const VboSpans = struct {
         }
     }
 
-    fn upload(self: *const VboSpans, shadow: []const u8) void {
+    fn upload(self: *const VboSpans, shadow: []const u8) usize {
+        var sent: usize = 0;
         for (self.lo[0..self.count], self.hi[0..self.count]) |lo, hi| {
-            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(lo), @intCast(hi - lo), shadow[lo..].ptr);
+            const len = hi - lo;
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(lo), @intCast(len), shadow[lo..].ptr);
+            sent += len;
         }
+        return sent;
     }
 };
 
@@ -769,8 +780,7 @@ pub const Renderer = struct {
     quad_vbo: gl.GLuint = 0,
     frame_vbos: [FRAME_RING_SLOTS]gl.GLuint = @splat(0),
     vbo_slots: [FRAME_RING_SLOTS]VboSlot = @splat(.{}),
-    /// Instances edited since the frame VBO was written: glyphs, rects, images.
-    patched: [3]frame_tables.DirtyRange = @splat(.{}),
+    retained_vbo_version: u64 = 0,
     frame_ring_idx: usize = 0,
     text_vao: gl.GLuint = 0,
     rect_vao: gl.GLuint = 0,
@@ -1316,7 +1326,7 @@ pub const Renderer = struct {
         self.resetFrameTables();
         inline for (.{ "text_layer", "image_layer", "pass_layer" }) |name| @field(self, name).clear();
         self.vbo_dirty = false;
-        self.patched = @splat(.{});
+        self.retained_vbo_version += 1;
         self.image_group_batch_start = 0;
         self.pass_batch_pass = null;
         self.pass_batch_start = 0;
@@ -1975,7 +1985,9 @@ pub const Renderer = struct {
 
     /// Records an edited instance of lane `0..2` (glyphs, rects, images) for `replayPatched()`.
     fn markPatched(self: *Renderer, lane: usize, index: usize) void {
-        self.patched[lane].mark(@intCast(index));
+        for (&self.vbo_slots) |*slot| {
+            if (slot.frame_version == self.retained_vbo_version) slot.patched[lane].mark(@intCast(index));
+        }
         self.vbo_dirty = true;
     }
 
@@ -1985,9 +1997,10 @@ pub const Renderer = struct {
     }
 
     /// Replays the retained GPU draw list after patches, skipping Clay layout and batch construction and
-    /// uploading only what changed: the instance buffer (orphaned, so it never blocks on the GPU) after
-    /// color or rect patches, or just the moved table entries after group patches. Preserves
-    /// `transparent_clear` from the last `render()`.
+    /// uploading only what changed: dirty UBO ranges on group patches, and on VBO patches either dirty
+    /// instance ranges (Linux/Android/Windows) or an orphaned unsynchronized map (macOS), rotating the
+    /// VBO ring whenever no `CustomPass` holds a `PassRun.vbo` reference. Preserves `transparent_clear`
+    /// from the last `render()`.
     pub fn replayPatched(self: *Renderer, clear_color: [4]f32) void {
         self.replay("replayPatched", .{ .clear_color = clear_color, .rerun_viewports = false }, true);
     }
@@ -2035,7 +2048,12 @@ pub const Renderer = struct {
             .clips = .moved,
             .groups = true,
         } else .{};
-        if (uploads.vbo != .none) self.vbo_dirty = false;
+        if (uploads.vbo != .none) {
+            if (self.pass_bytes.items.len == 0) {
+                self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
+            }
+            self.vbo_dirty = false;
+        }
         self.clear(params.clear_color, self.last_transparent_clear);
         self.setBlend(true);
         self.submitFrame(uploads, true, skip_textured);
@@ -3085,22 +3103,25 @@ pub const Renderer = struct {
         for (lanes) |bytes| byte_count += bytes.len;
         if (byte_count != 0) {
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
-            if (builtin.os.tag == .macos) {
-                if (upload != .none) uploadMacosOrphan(slot, lanes);
-            } else switch (upload) {
-                .none => {},
-                .patched => self.uploadPatched(slot, lanes),
-                .all => self.uploadLanes(slot, lanes),
+            const sent: usize = if (upload == .none) 0 else if (builtin.os.tag == .macos)
+                uploadMacosOrphan(slot, lanes)
+            else if (upload == .patched and slot.frame_version == self.retained_vbo_version)
+                uploadPatched(slot, lanes)
+            else
+                self.uploadLanes(slot, lanes);
+            if (upload != .none) {
+                slot.frame_version = self.retained_vbo_version;
+                slot.patched = @splat(.{});
+                if (self.diagnostics) |d| d.uploaded_vbo_bytes += sent;
             }
-            if (upload != .none) if (self.diagnostics) |d| {
-                d.uploaded_vbo_bytes += byte_count;
-            };
+        } else if (upload != .none) {
+            slot.frame_version = self.retained_vbo_version;
+            slot.patched = @splat(.{});
         }
-        if (upload != .none) self.patched = @splat(.{});
         return .{ .vbo = vbo, .text_base = slot.base[0], .rect_base = slot.base[1], .image_base = slot.base[2], .pass_base = slot.base[3], .byte_count = byte_count };
     }
 
-    fn uploadMacosOrphan(slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+    fn uploadMacosOrphan(slot: *VboSlot, lanes: [VBO_LANES][]const u8) usize {
         var total: usize = 0;
         for (lanes, 0..) |bytes, i| {
             slot.base[i] = std.mem.alignForward(usize, total, VBO_LANE_ALIGN[i]);
@@ -3108,10 +3129,10 @@ pub const Renderer = struct {
             total = slot.base[i] + bytes.len;
         }
         if (total > slot.ends[0]) slot.ends[0] = std.math.ceilPowerOfTwo(usize, total) catch total;
-        orphanUploadLanes(slot.ends[0], lanes, slot.base);
+        return orphanUploadLanes(slot.ends[0], lanes, slot.base);
     }
 
-    fn uploadLanes(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+    fn uploadLanes(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) usize {
         var bases: [VBO_LANES]usize = undefined;
         for (lanes, &bases, 0..) |bytes, *base, i| {
             base.* = slot.place(i, bytes) orelse return self.relayoutSlot(slot, lanes);
@@ -3122,11 +3143,11 @@ pub const Renderer = struct {
             slot.len[i] = bytes.len;
             spans.diff(slot.shadow, base, bytes);
         }
-        spans.upload(slot.shadow);
+        return spans.upload(slot.shadow);
     }
 
     /// Lays the lanes out afresh, reallocating the buffer (and uploading all of it) only when it grows.
-    noinline fn relayoutSlot(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+    noinline fn relayoutSlot(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) usize {
         const size = slot.layout(lanes);
         if (size <= slot.shadow.len) {
             var spans = VboSpans{};
@@ -3141,32 +3162,37 @@ pub const Renderer = struct {
                 slot.base[i] = std.mem.alignForward(usize, start, VBO_LANE_ALIGN[i]);
                 start = slot.base[i] + bytes.len;
             }
-            orphanUploadLanes(start, lanes, slot.base);
-            return;
+            return orphanUploadLanes(start, lanes, slot.base);
         };
         self.allocator.free(slot.shadow);
         slot.shadow = grown;
         @memset(grown, 0);
         for (lanes, slot.base) |bytes, base| @memcpy(grown[base..][0..bytes.len], bytes);
         gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(size), grown.ptr, gl.GL_DYNAMIC_DRAW);
+        return size;
     }
 
-    /// Rewrites the instances `patch*()` edited since the buffer was written; lane lengths cannot change.
-    fn uploadPatched(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
-        for (self.patched, VBO_PATCH_STRIDES, 0..) |range, stride, lane| {
+    /// Rewrites the instances `patch*()` edited since this slot was written; lane lengths cannot change.
+    fn uploadPatched(slot: *VboSlot, lanes: [VBO_LANES][]const u8) usize {
+        var sent: usize = 0;
+        for (slot.patched, VBO_PATCH_STRIDES, 0..) |range, stride, lane| {
             if (!range.any()) continue;
             const src = lanes[lane][range.lo * stride .. range.hi * stride];
             const at = slot.base[lane] + range.lo * stride;
             if (slot.shadow.len != 0) @memcpy(slot.shadow[at..][0..src.len], src);
             gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(at), @intCast(src.len), src.ptr);
+            sent += src.len;
         }
+        return sent;
     }
 
-    fn orphanUploadLanes(cap: usize, lanes: [VBO_LANES][]const u8, bases: [VBO_LANES]usize) void {
-        if (cap == 0) return;
+    fn orphanUploadLanes(cap: usize, lanes: [VBO_LANES][]const u8, bases: [VBO_LANES]usize) usize {
+        if (cap == 0) return 0;
         gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap), null, gl.GL_STREAM_DRAW);
         const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(cap), gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT);
         var uploaded = false;
+        var sent: usize = 0;
+        for (lanes) |bytes| sent += bytes.len;
         if (mapped) |ptr| {
             const dst: [*]u8 = @ptrCast(ptr);
             for (lanes, bases) |bytes, base| if (bytes.len != 0) @memcpy(dst[base..][0..bytes.len], bytes);
@@ -3178,6 +3204,7 @@ pub const Renderer = struct {
                 if (bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(base), @intCast(bytes.len), bytes.ptr);
             }
         }
+        return sent;
     }
 
     /// Brings the clip and group uniform buffer rings up to date, touching only changed ranges.
