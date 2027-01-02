@@ -134,6 +134,10 @@ pub const ReplayOptions = struct {
     /// Explicitly opt out of verifying golden PNGs.
     skip_pixel_diff: bool = false,
     pixel_tolerance: u8 = 0,
+    /// Cross-GPU per-channel RGBA tolerance (`0` = bit-exact; `1` tolerates 1-LSB
+    /// rounding/dithering differences across GPU drivers). Combined as
+    /// `@max(checkpoint.tolerance, pixel_tolerance, max_channel_delta)`.
+    max_channel_delta: u8 = 0,
     write_diff_png: bool = false,
     diff_png_path: []const u8 = "diff.png",
 };
@@ -973,7 +977,8 @@ fn verifyGoldenPng(
     defer golden.deinit(allocator);
     var actual = try png_mod.decodePng(allocator, actual_bytes);
     defer actual.deinit(allocator);
-    return diffRgba(allocator, golden, actual, if (tolerance != 0) tolerance else opts.pixel_tolerance, opts);
+    const effective_tol = @max(tolerance, @max(opts.pixel_tolerance, opts.max_channel_delta));
+    return diffRgba(allocator, golden, actual, effective_tol, opts);
 }
 
 fn diffRgba(
@@ -1808,4 +1813,14 @@ test "replayTrace compares golden pixels from each observed frame" {
     try std.testing.expectEqual(DivergenceKind.pixel_diff, d.kind);
     try std.testing.expectEqual(@as(u64, 0), d.sim_index);
     try std.testing.expectEqual(@as(u64, 1), d.pixel_diff.?.differing_pixels);
+
+    var cross_gpu_ok = try app.replay(layout_ctx, bytes, .{ .capture_dir = tmp.dir, .max_channel_delta = 1 });
+    defer cross_gpu_ok.deinit();
+    try std.testing.expect(cross_gpu_ok.ok);
+
+    app.pixel_offset = 2;
+    var cross_gpu_bad = try app.replay(layout_ctx, bytes, .{ .capture_dir = tmp.dir, .max_channel_delta = 1 });
+    defer cross_gpu_bad.deinit();
+    try std.testing.expect(!cross_gpu_bad.ok);
+    try std.testing.expectEqual(@as(u8, 2), cross_gpu_bad.first_divergence.?.pixel_diff.?.max_channel_delta);
 }

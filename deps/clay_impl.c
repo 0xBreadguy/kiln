@@ -289,6 +289,41 @@ int32_t kiln_clay_fill_paint_ranks(uint32_t *out_ids, uint32_t *out_ranks, int32
     return count;
 }
 
+// Inverts Clay's element child lists and floating attach targets into `out_parents[0..count)`
+// (`0xFFFFFFFFu` = top level). Returns the number of elements written (0 on overflow/no context).
+int32_t kiln_clay_fill_parents(uint32_t *out_parents, int32_t capacity) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    if (ctx == NULL || out_parents == NULL || capacity <= 0) return 0;
+    if (ctx->booleanWarnings.maxElementsExceeded) return 0;
+
+    int32_t count = ctx->layoutElements.length;
+    if (count <= 0) return 0;
+    if (count > capacity) count = capacity;
+
+    for (int32_t i = 0; i < count; ++i) out_parents[i] = 0xFFFFFFFFu;
+
+    Clay_LayoutElement *elems = ctx->layoutElements.internalArray;
+    for (int32_t i = 0; i < count; ++i) {
+        Clay_LayoutElement *el = &elems[i];
+        if (!Clay__ElementHasConfig(el, CLAY__ELEMENT_CONFIG_TYPE_TEXT)) {
+            int32_t child_count = (int32_t)el->childrenOrTextContent.children.length;
+            for (int32_t c = 0; c < child_count; ++c) {
+                int32_t child = el->childrenOrTextContent.children.elements[c];
+                if (child > i && child < count) out_parents[child] = (uint32_t)i;
+            }
+        }
+        if (Clay__ElementHasConfig(el, CLAY__ELEMENT_CONFIG_TYPE_FLOATING)) {
+            Clay_FloatingElementConfig *floating =
+                Clay__FindElementConfigWithType(el, CLAY__ELEMENT_CONFIG_TYPE_FLOATING).floatingElementConfig;
+            if (floating != NULL && floating->parentId != 0) {
+                int32_t target = kiln_clay_element_index(floating->parentId);
+                if (target >= 0 && target < i) out_parents[i] = (uint32_t)target;
+            }
+        }
+    }
+    return count;
+}
+
 static bool kiln_clay_check_node_hit(
     Clay_Context *ctx,
     const Clay__LayoutElementTreeRoot *root,

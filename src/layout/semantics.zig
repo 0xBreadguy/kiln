@@ -200,50 +200,6 @@ const NO_ELEMENT: u32 = std.math.maxInt(u32);
 /// Bounds the climb through caller-declared `.hidden` parents, which may form a cycle.
 const MAX_HIDDEN_PARENT_HOPS: usize = 64;
 
-/// Read-only mirrors of the `deps/clay.h` records that hold Clay's child lists and floating attach
-/// targets. Clay keeps no parent links, so `captureHierarchy()` inverts the child lists.
-/// The "parent_id" tests below fail if these layouts drift from `clay.h`.
-const ClayElementConfig = extern struct {
-    const TEXT: u8 = 6;
-    const FLOATING: u8 = 2;
-
-    kind: u8,
-    config: ?*const anyopaque,
-};
-
-const ClayElement = extern struct {
-    /// Aliases `textElementData` when the element carries a `TEXT` config.
-    children: extern struct { indices: [*c]const i32, len: u16 },
-    dimensions: clay.Clay_Dimensions,
-    min_dimensions: clay.Clay_Dimensions,
-    layout_config: ?*const anyopaque,
-    configs: extern struct { len: i32, items: [*c]const ClayElementConfig },
-    id: u32,
-    root_clip_id: u32,
-    tree_root_index: i32,
-
-    fn config(self: *const ClayElement, kind: u8) ?*const anyopaque {
-        if (self.configs.len <= 0) return null;
-        for (self.configs.items[0..@intCast(self.configs.len)]) |cfg| {
-            if (cfg.kind == kind) return cfg.config;
-        }
-        return null;
-    }
-
-    fn childIndices(self: *const ClayElement) []const i32 {
-        if (self.children.len == 0 or self.config(ClayElementConfig.TEXT) != null) return &.{};
-        return self.children.indices[0..self.children.len];
-    }
-};
-
-const ClayHashMapItem = extern struct {
-    bounding_box: clay.Clay_BoundingBox,
-    element_id: clay.Clay_ElementId,
-    element: ?[*]const ClayElement,
-};
-
-extern "c" fn Clay__GetHashMapItem(id: u32) ?*const ClayHashMapItem;
-
 const ViewportRouteScope = union(enum) {
     any,
     element: struct { rank: u32, allow_higher: bool },
@@ -622,15 +578,11 @@ pub const SemanticTree = struct {
         self.clay_element_ranks = ranks[0..filled];
     }
 
-    /// Inverts Clay's child lists into `clay_element_parents` and records which annotation names
-    /// each element. Leaves both tables empty (so no parent is derived) if Clay has no usable layout.
+    /// Queries `deps/clay_impl.c` for each Clay element's parent index and records which
+    /// annotation names each element. Leaves both tables empty if Clay has no usable layout.
     fn captureHierarchy(self: *SemanticTree, layout: *clay_mod.LayoutContext) void {
         const ids = self.clay_element_ids;
         if (ids.len == 0 or self.pending.items.len == 0) return;
-        const root_idx = layout.elementIndex(ids[0]) orelse return;
-        if (root_idx != 0) return;
-        const root_item = Clay__GetHashMapItem(ids[0]) orelse return;
-        const elements = (root_item.element orelse return)[0..ids.len];
 
         const a = self.arena.allocator();
         const parents = a.alloc(u32, ids.len) catch {
@@ -641,12 +593,9 @@ pub const SemanticTree = struct {
             self.truncated = true;
             return;
         };
-        @memset(parents, NO_ELEMENT);
+        const written = layout.fillElementParents(parents);
+        if (written != ids.len) return;
         @memset(owners, 0);
-        for (elements, ids, 0..) |*el, expected_id, i| {
-            if (el.id != expected_id) return;
-            linkElement(layout, parents, el, i);
-        }
         for (self.pending.items, 1..) |entry, n| {
             if (entry.ann.privacy == .hidden or entry.ann.id.len == 0) continue;
             const idx = layout.elementIndex(entry.clay_id.id) orelse continue;
@@ -654,18 +603,6 @@ pub const SemanticTree = struct {
         }
         self.clay_element_parents = parents;
         self.clay_element_owners = owners;
-    }
-
-    fn linkElement(layout: *clay_mod.LayoutContext, parents: []u32, el: *const ClayElement, i: usize) void {
-        for (el.childIndices()) |child_raw| {
-            const child = std.math.cast(usize, child_raw) orelse continue;
-            if (child > i and child < parents.len) parents[child] = @intCast(i);
-        }
-        // Floating elements are paint-tree roots, absent from every child list.
-        const raw = el.config(ClayElementConfig.FLOATING) orelse return;
-        const floating: *const clay.Clay_FloatingElementConfig = @ptrCast(@alignCast(raw));
-        const target = layout.elementIndex(floating.parentId) orelse return;
-        if (target < i) parents[i] = @intCast(target);
     }
 
     fn resolvePending(self: *const SemanticTree, layout: *clay_mod.LayoutContext, entry: PendingEntry) ResolvedNode {

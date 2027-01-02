@@ -8,7 +8,7 @@ const png_mod = kiln.headless.png;
 const USAGE =
     \\kiln-trace-inspect --summary <trace.ktr.ndjson> [--json]
     \\kiln-trace-inspect --diff <expected.ktr.ndjson> <actual.ktr.ndjson> [--json]
-    \\    [--png-a <a.png> --png-b <b.png> [--tolerance N] [--diff-png out.png]]
+    \\    [--png-a <a.png> --png-b <b.png> [--max-channel-delta N | --tolerance N] [--diff-png out.png]]
     \\
 ;
 
@@ -47,8 +47,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             png_b = try nextArg(args, &i);
         } else if (std.mem.eql(u8, a, "--diff-png")) {
             diff_png = try nextArg(args, &i);
-        } else if (std.mem.eql(u8, a, "--tolerance")) {
-            tolerance = try std.fmt.parseInt(u8, try nextArg(args, &i), 10);
+        } else if (std.mem.eql(u8, a, "--tolerance") or std.mem.eql(u8, a, "--max-channel-delta")) {
+            tolerance = @max(tolerance, try std.fmt.parseInt(u8, try nextArg(args, &i), 10));
         } else {
             try writeStderr(io, "unknown argument: {s}\n{s}", .{ a, USAGE });
             std.process.exit(2);

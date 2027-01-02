@@ -253,6 +253,7 @@ extern fn kiln_clay_element_count() callconv(.c) i32;
 extern fn kiln_clay_layout_overflowed() callconv(.c) bool;
 extern fn kiln_clay_element_index(elem_id: u32) callconv(.c) i32;
 extern fn kiln_clay_fill_paint_ranks(out_ids: [*]u32, out_ranks: [*]u32, capacity: i32) callconv(.c) i32;
+extern fn kiln_clay_fill_parents(out_parents: [*]u32, capacity: i32) callconv(.c) i32;
 extern fn kiln_clay_point_hits_element(elem_id: u32, x: f32, y: f32) callconv(.c) bool;
 extern fn kiln_clay_point_hits_element_ex(elem_id: u32, x: f32, y: f32, check_target_clip: bool) callconv(.c) bool;
 extern fn kiln_clay_resolve_element_box(
@@ -553,6 +554,17 @@ pub const LayoutContext = struct {
         self.makeCurrent();
         const cap_i32: i32 = @intCast(@min(cap, @as(usize, std.math.maxInt(i32))));
         const written = kiln_clay_fill_paint_ranks(out_ids.ptr, out_ranks.ptr, cap_i32);
+        return if (written > 0) @intCast(written) else 0;
+    }
+
+    /// Fills `out_parents` with each Clay element's parent index in `layoutElements`
+    /// (`std.math.maxInt(u32)` for top-level roots), following child lists and floating
+    /// attach targets. Returns the number of elements written.
+    pub fn fillElementParents(self: *LayoutContext, out_parents: []u32) usize {
+        if (out_parents.len == 0) return 0;
+        self.makeCurrent();
+        const cap_i32: i32 = @intCast(@min(out_parents.len, @as(usize, std.math.maxInt(i32))));
+        const written = kiln_clay_fill_parents(out_parents.ptr, cap_i32);
         return if (written > 0) @intCast(written) else 0;
     }
 
