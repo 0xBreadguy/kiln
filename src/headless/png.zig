@@ -1300,6 +1300,55 @@ pub fn validateSafeRelativePath(rel_path: []const u8) !void {
     }
 }
 
+/// Reads up to `max_bytes` from a validated relative path inside a pinned `base_dir` FD.
+/// Walks every parent component and the final leaf with `follow_symlinks = false` (`O_NOFOLLOW`),
+/// rejecting symlinks, non-regular files, and files larger than `max_bytes`.
+pub fn readBytesStrictInDir(allocator: std.mem.Allocator, base_dir: std.Io.Dir, rel_path: []const u8, max_bytes: usize) ![]u8 {
+    try validateSafeRelativePath(rel_path);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const parent_rel = std.Io.Dir.path.dirname(rel_path);
+    const basename = std.Io.Dir.path.basename(rel_path);
+
+    var cur_dir: std.Io.Dir = base_dir;
+    var owns_cur = false;
+    defer if (owns_cur) cur_dir.close(io);
+
+    if (parent_rel) |sub| {
+        if (sub.len > 0) {
+            var seg_it = std.mem.splitScalar(u8, sub, '/');
+            while (seg_it.next()) |seg| {
+                const next_dir = cur_dir.openDir(io, seg, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.SymLinkLoop, error.NotDir => return error.UnsafeOutputPath,
+                    else => return err,
+                };
+                if (owns_cur) cur_dir.close(io);
+                cur_dir = next_dir;
+                owns_cur = true;
+            }
+        }
+    }
+
+    const file = cur_dir.openFile(io, basename, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+        error.SymLinkLoop, error.IsDir => return error.UnsafeOutputPath,
+        else => return err,
+    };
+    defer file.close(io);
+    const st = try file.stat(io);
+    if (st.kind != .file) return error.UnsafeOutputPath;
+    if (st.size > max_bytes) return error.FileTooBig;
+
+    var buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buf);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    _ = reader.interface.streamRemaining(&out.writer) catch |err| switch (err) {
+        error.ReadFailed => return reader.err orelse error.ReadFailed,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    if (out.written().len > max_bytes) return error.FileTooBig;
+    return try out.toOwnedSlice();
+}
+
 /// Writes `bytes` to a validated relative path inside a pinned `base_dir` FD.
 /// Walks every parent component one segment at a time with `follow_symlinks = false` (`O_NOFOLLOW`),
 /// then writes an exclusively created sibling temp file (`O_CREAT | O_EXCL`) and atomically renames it.
@@ -1829,7 +1878,12 @@ fn parsePngChunks(allocator: std.mem.Allocator, png_bytes: []const u8) !PngChunk
 }
 
 fn inflatePngIdat(allocator: std.mem.Allocator, idat: []const u8, expected: usize) ![]u8 {
-    if (idat.len == 0 or expected == 0) return error.InvalidPng;
+    if (idat.len < 6 or expected == 0) return error.InvalidPng;
+    const cmf = idat[0];
+    const flg = idat[1];
+    if ((cmf & 0x0F) != 8 or (cmf >> 4) > 7 or (flg & 0x20) != 0) return error.InvalidPng;
+    if ((@as(u16, cmf) * 256 + flg) % 31 != 0) return error.InvalidPng;
+
     var in_r: std.Io.Reader = .fixed(idat);
     var window: [std.compress.flate.max_window_len]u8 = undefined;
     var decomp: std.compress.flate.Decompress = .init(&in_r, .zlib, &window);
@@ -1837,7 +1891,9 @@ fn inflatePngIdat(allocator: std.mem.Allocator, idat: []const u8, expected: usiz
     errdefer allocator.free(raw);
     var writer: std.Io.Writer = .fixed(raw);
     const n = decomp.reader.streamRemaining(&writer) catch return error.InvalidPng;
-    if (n != expected) return error.InvalidPng;
+    if (n != expected or in_r.bufferedLen() != 0) return error.InvalidPng;
+    const stored_adler = std.mem.readInt(u32, idat[idat.len - 4 ..][0..4], .big);
+    if (adler32Fast(1, raw) != stored_adler) return error.InvalidPng;
     return raw;
 }
 
@@ -2105,4 +2161,55 @@ test "decodePng rejects corrupted CRC, truncated chunks, invalid filters, and ov
     try appendTestChunk(&huge, allocator, "IHDR", &ihdr);
     try appendTestChunk(&huge, allocator, "IEND", &.{});
     try std.testing.expectError(error.InvalidDimensions, decodePng(allocator, huge.items));
+
+    // Corrupted zlib Adler-32 with a valid PNG chunk CRC must still fail.
+    const valid_rows = [_]u8{ 0, 10, 20, 30, 40 };
+    const good_png = try buildTestPng(allocator, 1, 1, 6, &valid_rows, null, null);
+    defer allocator.free(good_png);
+    const idat_pos = std.mem.find(u8, good_png, "IDAT").?;
+    const idat_len = std.mem.readInt(u32, good_png[idat_pos - 4 ..][0..4], .big);
+    const idat_payload = good_png[idat_pos + 4 ..][0..idat_len];
+
+    var bad_adler_idat = try allocator.dupe(u8, idat_payload);
+    defer allocator.free(bad_adler_idat);
+    bad_adler_idat[bad_adler_idat.len - 1] ^= 0x01;
+    var bad_adler_png: std.ArrayList(u8) = .empty;
+    defer bad_adler_png.deinit(allocator);
+    try bad_adler_png.appendSlice(allocator, good_png[0 .. idat_pos - 4]);
+    try appendTestChunk(&bad_adler_png, allocator, "IDAT", bad_adler_idat);
+    try appendTestChunk(&bad_adler_png, allocator, "IEND", &.{});
+    try std.testing.expectError(error.InvalidPng, decodePng(allocator, bad_adler_png.items));
+
+    // Trailing garbage after the zlib stream inside IDAT must also fail.
+    var trailing_idat = try allocator.alloc(u8, idat_payload.len + 2);
+    defer allocator.free(trailing_idat);
+    @memcpy(trailing_idat[0..idat_payload.len], idat_payload);
+    trailing_idat[idat_payload.len] = 0xAA;
+    trailing_idat[idat_payload.len + 1] = 0xBB;
+    var trailing_png: std.ArrayList(u8) = .empty;
+    defer trailing_png.deinit(allocator);
+    try trailing_png.appendSlice(allocator, good_png[0 .. idat_pos - 4]);
+    try appendTestChunk(&trailing_png, allocator, "IDAT", trailing_idat);
+    try appendTestChunk(&trailing_png, allocator, "IEND", &.{});
+    try std.testing.expectError(error.InvalidPng, decodePng(allocator, trailing_png.items));
+}
+
+test "readBytesStrictInDir rejects intermediate and leaf symlinks" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "outside", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.png", .data = "secret" });
+    try tmp.dir.createDir(io, "jail", .default_dir);
+    var jail = try tmp.dir.openDir(io, "jail", .{});
+    defer jail.close(io);
+    try jail.symLink(io, "../outside", "sub", .{ .is_directory = true });
+    try jail.symLink(io, "../outside/secret.png", "leaf.png", .{});
+    try jail.writeFile(io, .{ .sub_path = "ok.png", .data = "okdata" });
+
+    try std.testing.expectError(error.UnsafeOutputPath, readBytesStrictInDir(std.testing.allocator, jail, "sub/secret.png", 1024));
+    try std.testing.expectError(error.UnsafeOutputPath, readBytesStrictInDir(std.testing.allocator, jail, "leaf.png", 1024));
+    const ok = try readBytesStrictInDir(std.testing.allocator, jail, "ok.png", 1024);
+    defer std.testing.allocator.free(ok);
+    try std.testing.expectEqualStrings("okdata", ok);
 }

@@ -419,18 +419,17 @@ pub const McpServer = struct {
         defer call.deinit(self.allocator);
 
         if (findBuiltinTool(call.name)) |bt| {
-            const ndjson_cmd = buildKilnOpCommand(self.allocator, bt.op, call.args_raw) catch |err| switch (err) {
+            const built = buildKilnOpCommand(self.allocator, bt.op, call.args_raw) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return writeJsonRpcError(writer, id_raw, -32602, "Invalid tool arguments"),
             };
-            defer self.allocator.free(ndjson_cmd);
-            const inline_image = argsWantInlineImage(call.args_raw);
-            if (self.cfg.transport == .in_process) return self.runLocalTool(null, ndjson_cmd, id_raw, writer, inline_image);
-            const resp = self.dispatchSocketCommand(ndjson_cmd) catch |err| {
+            defer self.allocator.free(built.cmd);
+            if (self.cfg.transport == .in_process) return self.runLocalTool(null, built.cmd, id_raw, writer, built.inline_image);
+            const resp = self.dispatchSocketCommand(built.cmd) catch |err| {
                 return writeToolResult(writer, id_raw, @errorName(err), true);
             };
             defer self.allocator.free(resp);
-            return self.writeTrimmedToolResult(writer, id_raw, resp, inline_image);
+            return self.writeTrimmedToolResult(writer, id_raw, resp, built.inline_image);
         }
         if (self.findCustomTool(call.name)) |ct| return self.runLocalTool(ct, call.args_raw, id_raw, writer, false);
         return writeJsonRpcError(writer, id_raw, -32602, "Unknown tool");
@@ -458,7 +457,8 @@ pub const McpServer = struct {
         const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
         const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
         if (!inline_image or is_err) return writeToolResult(writer, id_raw, trimmed, is_err);
-        const png_rel = extractPngPath(trimmed) orelse return writeToolResult(writer, id_raw, trimmed, is_err);
+        const png_rel = (try extractPngPathAlloc(self.allocator, trimmed)) orelse return writeToolResult(writer, id_raw, trimmed, is_err);
+        defer self.allocator.free(png_rel);
         const png_bytes = self.readInlinePng(png_rel) catch |err| {
             return writeToolResult(writer, id_raw, @errorName(err), true);
         };
@@ -472,7 +472,9 @@ pub const McpServer = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .follow_symlinks = false });
         defer dir.close(io);
-        const bytes = try dir.readFileAlloc(io, rel_path, self.allocator, .limited(MAX_INLINE_PNG_BYTES));
+        const bytes = try kiln.headless.png.readBytesStrictInDir(self.allocator, dir, rel_path, MAX_INLINE_PNG_BYTES);
+        errdefer self.allocator.free(bytes);
+        if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.InvalidPngSignature;
         return bytes;
     }
 
@@ -637,42 +639,35 @@ fn writeCompactJson(writer: *std.Io.Writer, raw: []const u8) !void {
     try writer.writeAll(raw[start..]);
 }
 
-fn stripInlineImageField(allocator: std.mem.Allocator, args_raw: []const u8) ![]u8 {
-    const key = "\"inline_image\"";
-    const idx = std.mem.find(u8, args_raw, key) orelse return allocator.dupe(u8, args_raw);
-    var start = idx;
-    while (start > 0 and (args_raw[start - 1] == ' ' or args_raw[start - 1] == '\t')) start -= 1;
-    if (start > 0 and args_raw[start - 1] == ',') start -= 1;
-    var end = idx + key.len;
-    while (end < args_raw.len and (args_raw[end] == ' ' or args_raw[end] == '\t' or args_raw[end] == ':')) end += 1;
-    if (end < args_raw.len and (args_raw[end] == 't' or args_raw[end] == 'f')) {
-        end += if (args_raw[end] == 't') @as(usize, 4) else 5;
-    }
-    while (end < args_raw.len and (args_raw[end] == ' ' or args_raw[end] == '\t')) end += 1;
-    if (start > 0 and args_raw[start - 1] != ',' and end < args_raw.len and args_raw[end] == ',') end += 1;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, args_raw[0..start]);
-    try out.appendSlice(allocator, args_raw[end..]);
-    return try out.toOwnedSlice(allocator);
-}
+const BuiltOpCommand = struct { cmd: []u8, inline_image: bool };
 
-fn argsWantInlineImage(args_raw: []const u8) bool {
-    return std.mem.find(u8, args_raw, "\"inline_image\":true") != null or std.mem.find(u8, args_raw, "\"inline_image\": true") != null;
-}
+fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []const u8) !BuiltOpCommand {
+    var val_cur: cursor_mod.Cursor = .{ .a = allocator, .rest = args_raw };
+    try validateBuiltinArgs(&val_cur, op, false);
+    try val_cur.finish();
 
-fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []const u8) ![]u8 {
     var cur: cursor_mod.Cursor = .{ .a = allocator, .rest = args_raw };
-    try validateBuiltinArgs(&cur, op, false);
-    const stripped = try stripInlineImageField(allocator, args_raw);
-    defer allocator.free(stripped);
-    const inner = std.mem.trim(u8, stripped[1 .. stripped.len - 1], " \t\r\n");
-    if (inner.len == 0) return std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\"}}", .{@tagName(op)});
-    const cmd = try std.fmt.allocPrint(allocator, "{{\"op\":\"{s}\",{s}}}", .{ @tagName(op), inner });
+    _ = try cur.begin('{');
+    var obj: cursor_mod.Object = .{};
+    defer obj.deinit(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.writer.print("{{\"op\":\"{s}\"", .{@tagName(op)});
+    var inline_image = false;
+    while (try cur.field(ArgField, &obj)) |field| {
+        if (field == .inline_image) {
+            inline_image = (try cur.boolean()) orelse false;
+            continue;
+        }
+        const raw_val = try captureRawValue(&cur);
+        try out.writer.print(",\"{s}\":{s}", .{ @tagName(field), raw_val });
+    }
+    try out.writer.writeByte('}');
+    const cmd = try out.toOwnedSlice();
     // Raw line breaks in validated JSON can occur only between tokens.
     std.mem.replaceScalar(u8, cmd, '\n', ' ');
     std.mem.replaceScalar(u8, cmd, '\r', ' ');
-    return cmd;
+    return .{ .cmd = cmd, .inline_image = inline_image };
 }
 
 const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes, inline_image, role, id_prefix, visible, occluded, disabled, focused, limit, until, exists, label };
@@ -681,7 +676,7 @@ const ArgError = cursor_mod.Error || error{InvalidArguments};
 fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
     return switch (field) {
         .op => false,
-        .include_hidden => op == .snapshot or (op == .act and !nested),
+        .include_hidden => op == .snapshot or op == .query or (op == .act and !nested),
         .include_snapshot => op == .act and !nested,
         .probe, .probes => op == .snapshot,
         .png => op == .snapshot or op == .export_frame,
@@ -914,12 +909,19 @@ fn writeEscapedAsciiByte(writer: *std.Io.Writer, b: u8) !void {
     }
 }
 
-fn extractPngPath(payload: []const u8) ?[]const u8 {
-    const key = "\"png\":\"";
-    const idx = std.mem.find(u8, payload, key) orelse return null;
-    const start = idx + key.len;
-    const end_rel = std.mem.findScalar(u8, payload[start..], '"') orelse return null;
-    return payload[start .. start + end_rel];
+fn extractPngPathAlloc(allocator: std.mem.Allocator, payload: []const u8) error{OutOfMemory}!?[]u8 {
+    var cur = cursor_mod.Cursor{ .a = allocator, .rest = payload };
+    cur.space();
+    if (cur.rest.len == 0 or cur.rest[0] != '{') return null;
+    const opened = cur.begin('{') catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    if (!opened) return null;
+    const PngField = enum { png };
+    var obj = cursor_mod.Object{};
+    defer obj.deinit(allocator);
+    while (cur.field(PngField, &obj) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null) |f| switch (f) {
+        .png => return cur.optString() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null,
+    };
+    return null;
 }
 
 fn writeToolResult(writer: *std.Io.Writer, id_raw: []const u8, text: []const u8, is_error: bool) !void {
@@ -940,7 +942,7 @@ fn writeToolResultWithImage(allocator: std.mem.Allocator, writer: *std.Io.Writer
     try writeJsonStringUtf8Safe(writer, text);
     try writer.writeAll("},{\"type\":\"image\",\"data\":\"");
     try writer.writeAll(encoded);
-    try writer.writeAll("\",\"mimeType\":\"image/png\"}],\"isError\":false}}}\n");
+    try writer.writeAll("\",\"mimeType\":\"image/png\"}],\"isError\":false}}\n");
 }
 
 fn writeJsonRpcError(writer: *std.Io.Writer, id_raw: ?[]const u8, code: i32, message: []const u8) !void {
@@ -2535,9 +2537,55 @@ test "McpServer exposes kiln_query/wait/assert and optional inline image/png con
         .max_line_bytes = 64 * 1024,
     });
     out.clearRetainingCapacity();
-    try mcp_img.processLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"shot.png\",\"inline_image\":true}}}", &out.writer);
-    try std.testing.expect(std.mem.find(u8, out.written(), "\"type\":\"image\"") != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), "\"mimeType\":\"image/png\"") != null);
+    try mcp_img.processLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"shot.png\", \"inline_image\" : true}}}", &out.writer);
+    var parsed_img = try parseTestJsonRpcLine(out.written());
+    defer parsed_img.deinit();
+    const img_res = parsed_img.value.object.get("result").?.object;
+    try std.testing.expect(!img_res.get("isError").?.bool);
+    const img_content = img_res.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), img_content.len);
+    try std.testing.expectEqualStrings("image", img_content[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/png", img_content[1].object.get("mimeType").?.string);
+    const b64 = img_content[1].object.get("data").?.string;
+    const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    const dec_buf = try std.testing.allocator.alloc(u8, dec_len);
+    defer std.testing.allocator.free(dec_buf);
+    try std.base64.standard.Decoder.decode(dec_buf, b64);
+    try std.testing.expectEqualSlices(u8, png, dec_buf);
+
+    // Leaf symlink inside capture_dir must be rejected without leaking target bytes.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "secret.txt", .data = "TOP-SECRET-DATA" });
+    try tmp.dir.symLink(std.testing.io, "secret.txt", "link.png", .{});
+    const LinkSnap = struct {
+        fn handle(_: *anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true,\"png\":\"link.png\"}\n");
+        }
+    };
+    var mcp_link = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = LinkSnap.handle } },
+        .capture_dir = dir_abs,
+        .max_line_bytes = 64 * 1024,
+    });
+    out.clearRetainingCapacity();
+    try mcp_link.processLine("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"link.png\",\"inline_image\":true}}}", &out.writer);
+    var parsed_link = try parseTestJsonRpcLine(out.written());
+    defer parsed_link.deinit();
+    try std.testing.expect(parsed_link.value.object.get("result").?.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.find(u8, out.written(), "TOP-SECRET-DATA") == null);
+
+    // Literal "inline_image" inside non-snapshot tool values must never be stripped or corrupted.
+    const act_cmd = try buildKilnOpCommand(std.testing.allocator, .act, "{\"action\":\"text\",\"target\":\"f\",\"text\":\"inline_image\",\"args\":[\"mode\",\"inline_image\"]}");
+    defer std.testing.allocator.free(act_cmd.cmd);
+    try std.testing.expect(!act_cmd.inline_image);
+    try std.testing.expect(std.mem.find(u8, act_cmd.cmd, "\"text\":\"inline_image\"") != null);
+    try std.testing.expect(std.mem.find(u8, act_cmd.cmd, "[\"mode\",\"inline_image\"]") != null);
+
+    // kiln_query accepts include_hidden:true.
+    out.clearRetainingCapacity();
+    try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_query\",\"arguments\":{\"include_hidden\":true}}}", &out.writer);
+    var parsed_q = try parseTestJsonRpcLine(out.written());
+    defer parsed_q.deinit();
+    try std.testing.expect(!parsed_q.value.object.get("result").?.object.get("isError").?.bool);
 
     out.clearRetainingCapacity();
     try mcp_img.processLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"../escape.png\",\"inline_image\":true}}}", &out.writer);

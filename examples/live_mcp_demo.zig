@@ -42,11 +42,14 @@ const DemoApp = struct {
     }
 };
 
+const CAPTURE_DIR_NAME = "kiln-live-captures";
+
 fn runMcp(allocator: std.mem.Allocator) !void {
     const path = try agent.socket.discoverSocket(allocator, "live-mcp", null);
     defer allocator.free(path);
     var server = agent.mcp.McpServer.init(allocator, .{
         .transport = .{ .unix_socket = .{ .socket_path = path } },
+        .capture_dir = CAPTURE_DIR_NAME,
         .instructions = "Attach to the live Kiln window with kiln_snapshot, kiln_query, kiln_act, kiln_wait, and kiln_assert.",
     });
     try server.runStdio();
@@ -85,37 +88,50 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
 
     const Backend = struct {
         renderer: *kiln.gfx.renderer.Renderer,
+        layout: *clay.LayoutContext,
         capture: *agent.live_host.LiveCaptureFbo(kiln.gfx.gl.c),
         win: *kiln.host.sdl3.DesktopWindow,
         allocator: std.mem.Allocator,
         output_dir: std.Io.Dir,
+        fb_w: i32,
+        fb_h: i32,
+        dpr: f32,
 
+        fn applySize(self: *@This(), width: i32, height: i32, dpr: f32) !void {
+            const logical_w = @as(f32, @floatFromInt(width)) / dpr;
+            const logical_h = @as(f32, @floatFromInt(height)) / dpr;
+            try self.capture.ensureSize(width, height);
+            self.fb_w = width;
+            self.fb_h = height;
+            self.dpr = dpr;
+            self.layout.setDimensions(logical_w, logical_h);
+            self.renderer.resize(width, height, logical_w, logical_h);
+        }
         fn render(raw: *anyopaque, cmds: clay.c.Clay_RenderCommandArray, _: *semantics.SemanticTree) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.capture.ensureSize(self.win.fb_w, self.win.fb_h) catch return;
+            self.capture.ensureSize(self.fb_w, self.fb_h) catch return;
             self.renderer.setMainFbo(self.capture.fbo);
             self.capture.bind();
             self.renderer.render(cmds, .{
-                .logical_w = self.win.logical_w,
-                .logical_h = self.win.logical_h,
-                .fb_w = self.win.fb_w,
-                .fb_h = self.win.fb_h,
-                .dpr = self.win.dpr,
+                .logical_w = @as(f32, @floatFromInt(self.fb_w)) / self.dpr,
+                .logical_h = @as(f32, @floatFromInt(self.fb_h)) / self.dpr,
+                .fb_w = self.fb_w,
+                .fb_h = self.fb_h,
+                .dpr = self.dpr,
             });
             self.capture.blitToDefault(self.win.fb_w, self.win.fb_h);
         }
         fn vp(raw: *anyopaque) kiln.headless.session.ViewportInfo {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .width = self.win.fb_w, .height = self.win.fb_h, .dpr = self.win.dpr };
+            return .{ .width = self.fb_w, .height = self.fb_h, .dpr = self.dpr };
         }
         fn resize(raw: *anyopaque, width: i32, height: i32, dpr: f32) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.renderer.resize(width, height, @as(f32, @floatFromInt(width)) / dpr, @as(f32, @floatFromInt(height)) / dpr);
-            try self.capture.ensureSize(width, height);
+            try self.applySize(width, height, dpr);
         }
         fn capturePng(raw: *anyopaque, rel_path: []const u8, sem: *const semantics.SemanticTree) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.capture.captureMaskedPng(self.allocator, rel_path, self.output_dir, sem, self.win.dpr, .{ 0, 0, 0, 1 });
+            try self.capture.captureMaskedPng(self.allocator, rel_path, self.output_dir, sem, self.dpr, .{ 0, 0, 0, 1 });
         }
         fn hooks(self: *@This()) kiln.headless.session.BackendHooks {
             return .{
@@ -128,8 +144,23 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
         }
     };
 
-    const io_dir = std.Io.Dir.cwd();
-    var backend = Backend{ .renderer = renderer, .capture = &capture, .win = &win, .allocator = allocator, .output_dir = io_dir };
+    std.Io.Dir.cwd().createDir(io, CAPTURE_DIR_NAME, .default_dir) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    var output_dir = try std.Io.Dir.cwd().openDir(io, CAPTURE_DIR_NAME, .{ .follow_symlinks = false });
+    defer output_dir.close(io);
+    var backend = Backend{
+        .renderer = renderer,
+        .layout = layout,
+        .capture = &capture,
+        .win = &win,
+        .allocator = allocator,
+        .output_dir = output_dir,
+        .fb_w = win.fb_w,
+        .fb_h = win.fb_h,
+        .dpr = win.dpr,
+    };
     var running = true;
     var last_ts = std.Io.Clock.awake.now(io);
     var elapsed: f64 = 0;
@@ -140,7 +171,7 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
             while (ev) |cur| : (ev = win.pollEvent()) {
                 switch (cur) {
                     .quit => running = false,
-                    .resize => |r| layout.setDimensions(r.logical_w, r.logical_h),
+                    .resize => |r| backend.applySize(r.fb_w, r.fb_h, r.dpr) catch {},
                     else => session.injectEvent(.{ .renderer = renderer }, cur),
                 }
             }

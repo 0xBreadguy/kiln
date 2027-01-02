@@ -487,6 +487,7 @@ const CommandReq = struct {
     time_ms: ?f64 = null,
     do_settle: bool = false,
     max_frames: u64 = 180,
+    has_max_frames: bool = false,
     width: ?i32 = null,
     height: ?i32 = null,
     dpr: f32,
@@ -525,6 +526,7 @@ pub const AgentSession = struct {
     exporting: bool = false,
     pacer: loop_mod.FramePacer = .{},
     app: AppCallbacks,
+    observed: bool = false,
     settled: bool = false,
     allow: ?AllowFn = null,
     allow_ctx: ?*anyopaque = null,
@@ -653,6 +655,7 @@ pub const AgentSession = struct {
         const cmds = self.layout_ctx.endLayout();
         self.semantics.resolve(self.layout_ctx);
         backend.render_frame(backend.ctx, cmds, &self.semantics);
+        self.observed = true;
     }
 
     pub fn seekFrames(self: *AgentSession, backend: BackendHooks, frames: u64) void {
@@ -1330,7 +1333,10 @@ pub const AgentSession = struct {
             .frames => req.frames = try cur.uint(u64, MAX_SEEK_FRAMES),
             .time_ms => req.time_ms = try cur.real(),
             .settle => req.do_settle = (try cur.boolean()) orelse false,
-            .max_frames => req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180,
+            .max_frames => {
+                req.max_frames = (try cur.uint(u64, MAX_SETTLE_FRAMES)) orelse 180;
+                req.has_max_frames = true;
+            },
             .width => req.width = try cur.signed(i32),
             .height => req.height = try cur.signed(i32),
             .dpr => req.dpr = (try cur.real32()) orelse return error.InvalidDimensions,
@@ -1610,16 +1616,17 @@ pub const AgentSession = struct {
     }
 
     fn ensureObserved(self: *AgentSession, backend: BackendHooks) void {
-        if (self.clock.frame_index == 0) self.stepOne(backend);
+        if (!self.observed) self.renderCurrent(backend);
     }
 
-    fn queryNodeVisible(n: semantics_mod.ResolvedNode, include_hidden: bool) bool {
+    fn queryNodeVisible(n: semantics_mod.ResolvedNode, include_hidden: bool, explicit_visible: ?bool) bool {
         if (n.privacy == .hidden) return false;
+        if (explicit_visible == false) return true;
         return include_hidden or n.visible;
     }
 
     fn queryNodeMatches(req: *const CommandReq, n: semantics_mod.ResolvedNode) bool {
-        if (!queryNodeVisible(n, req.include_hidden)) return false;
+        if (!queryNodeVisible(n, req.include_hidden, req.visible)) return false;
         if (req.role) |role| if (!std.mem.eql(u8, n.role.name(), role)) return false;
         if (req.id_prefix) |prefix| if (!std.mem.startsWith(u8, n.id, prefix)) return false;
         if (req.visible) |v| if (n.visible != v) return false;
@@ -1682,7 +1689,9 @@ pub const AgentSession = struct {
             count += 1;
         }
         try nodes_buf.writer.writeByte(']');
-        try writer.print("{d},\"nodes\":{s}}}\n", .{ count, nodes_buf.written() });
+        try writer.print("{d}", .{count});
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.print(",\"nodes\":{s}}}\n", .{nodes_buf.written()});
     }
 
     fn resolveWaitTarget(self: *const AgentSession, target: ?[]const u8) ?*const semantics_mod.ResolvedNode {
@@ -1699,6 +1708,7 @@ pub const AgentSession = struct {
             .settled => self.settled,
             .exists => self.resolveWaitTarget(req.single.target) != null,
             .gone => blk: {
+                if (self.semantics.truncated) break :blk false;
                 const q = req.single.target orelse break :blk false;
                 break :blk self.semantics.resolveTarget(q) == .not_found;
             },
@@ -1717,20 +1727,29 @@ pub const AgentSession = struct {
         if (until == .value and req.single.value == null) return writeErr(writer, "missing_value");
         self.beginTickBudget();
         defer self.endTickBudget();
+        self.ensureObserved(backend);
+        const max_frames = if (!req.has_max_frames and self.max_ticks_per_command > 0)
+            @min(req.max_frames, self.max_ticks_per_command)
+        else
+            req.max_frames;
         var steps_taken: u64 = 0;
-        if (self.clock.frame_index == 0 or (until == .settled and req.max_frames > 0)) {
+        if (until == .settled and max_frames > 0) {
             if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
             steps_taken = 1;
         }
-        while (!self.waitHolds(req) and steps_taken < req.max_frames) {
+        while (!self.waitHolds(req) and steps_taken < max_frames) {
+            if (until == .gone and self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
             if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
             steps_taken += 1;
         }
+        if (until == .gone and self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
         if (!self.waitHolds(req)) {
             try writer.print("{{\"ok\":false,\"error\":\"wait_timeout\",\"steps_taken\":{d}}}\n", .{steps_taken});
             return;
         }
-        try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}}}\n", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
+        try writer.print("{{\"ok\":true,\"frame\":{d},\"time_ms\":{d:.2},\"settled\":{},\"steps_taken\":{d}", .{ self.clock.frame_index, self.timeMs(), self.settled, steps_taken });
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
     }
 
     fn appendMismatch(writer: *std.Io.Writer, first: *bool, name: []const u8) !void {
@@ -1748,6 +1767,7 @@ pub const AgentSession = struct {
             .not_found => null,
             .ambiguous => return writeErr(writer, "target_ambiguous"),
         };
+        if (self.semantics.truncated and found == null) return writeErr(writer, "semantic_tree_truncated");
         var buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer buf.deinit();
         try buf.writer.writeByte('[');
@@ -1758,10 +1778,13 @@ pub const AgentSession = struct {
         if (!first) {
             try writer.writeAll("{\"ok\":false,\"error\":\"assertion_failed\",\"mismatches\":");
             try writer.writeAll(buf.written());
+            if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
             try writer.writeAll("}\n");
             return;
         }
-        try writer.print("{{\"ok\":true,\"frame\":{d}}}\n", .{self.clock.frame_index});
+        try writer.print("{{\"ok\":true,\"frame\":{d}", .{self.clock.frame_index});
+        if (self.semantics.truncated) try writer.writeAll(",\"truncated\":true");
+        try writer.writeAll("}\n");
     }
 
     fn collectAssertMismatches(self: *const AgentSession, req: *const CommandReq, n: semantics_mod.ResolvedNode, writer: *std.Io.Writer, first: *bool) !void {
@@ -3855,4 +3878,31 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"nav.save\",\"max_frames\":4}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"ok\":true") != null);
+
+    // Read-only query/assert must observe via renderCurrent without advancing frame index.
+    var ro_app = App{};
+    var ro_sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &ro_app,
+        .update = App.update,
+        .layout = App.layout,
+        .is_quiescent = App.quiescent,
+    });
+    defer ro_sess.deinit();
+    const ro_backend = BackendHooks{ .ctx = &ro_app, .render_frame = App.render, .viewport_info = App.vp, .resize = App.resize };
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"query\",\"role\":\"button\"}", &out.writer);
+    try std.testing.expectEqual(@as(u64, 0), ro_sess.clock.frame_index);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"id\":\"nav.save\"") != null);
+
+    // Truncated semantic tree must fail closed on absence predicates and mark query truncated.
+    ro_sess.semantics.truncated = true;
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"query\",\"role\":\"button\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"truncated\":true") != null);
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"assert\",\"target\":\"missing\",\"exists\":false}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"missing\",\"max_frames\":0}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
 }

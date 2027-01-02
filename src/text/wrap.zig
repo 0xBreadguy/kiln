@@ -102,16 +102,21 @@ pub fn clampLines(allocator: std.mem.Allocator, atlas: *const TextAtlas, str: []
     if (wrapped.count == 0 or (!wrapped.overflow and wrapped.widest <= max_w)) {
         return .{ .count = wrapped.count, .truncated = wrapped.overflow, .widest = wrapped.widest };
     }
-    const last = &out[wrapped.count - 1];
-    const last_width = atlas.measureText(last.*, font_id, size, 0).width;
-    if (!wrapped.overflow and last_width <= max_w) {
-        return .{ .count = wrapped.count, .truncated = false, .widest = wrapped.widest };
-    }
-
-    last.* = ellipsize(allocator, atlas.lineMeasure(font_id, size, 0), last.*, max_w);
+    const lm = atlas.lineMeasure(font_id, size, 0);
+    var truncated = false;
     var widest: f32 = 0;
-    for (out[0..wrapped.count]) |line| widest = @max(widest, atlas.measureText(line, font_id, size, 0).width);
-    return .{ .count = wrapped.count, .truncated = true, .widest = widest };
+    for (out[0..wrapped.count], 0..) |*line, idx| {
+        const w = atlas.measureText(line.*, font_id, size, 0).width;
+        const must_clamp = w > max_w or (wrapped.overflow and idx + 1 == wrapped.count);
+        if (must_clamp) {
+            line.* = ellipsize(allocator, lm, line.*, max_w);
+            truncated = true;
+            widest = @max(widest, atlas.measureText(line.*, font_id, size, 0).width);
+        } else {
+            widest = @max(widest, w);
+        }
+    }
+    return .{ .count = wrapped.count, .truncated = truncated, .widest = widest };
 }
 
 pub fn utf8Floor(s: []const u8, max_idx: usize) usize {
@@ -367,6 +372,14 @@ test "clampLines handles no slots, blank text, and a single overlong word" {
     try std.testing.expectEqualStrings("éT…", lines[0]);
     try std.testing.expectEqual(ClampResult{ .count = 1, .truncated = true, .widest = 8 }, clampLines(alloc, &atlas, word, 0, 10, 7, &lines));
     try std.testing.expectEqualStrings("…", lines[0]);
+
+    var two_lines: [2][]const u8 = undefined;
+    const wide_first = clampLines(alloc, &atlas, "ABCDEFG ok", 0, 10, 35, &two_lines);
+    try std.testing.expectEqual(@as(usize, 2), wide_first.count);
+    try std.testing.expect(wide_first.truncated);
+    try std.testing.expect(wide_first.widest <= 35);
+    try std.testing.expectEqualStrings("AB…", two_lines[0]);
+    try std.testing.expectEqualStrings("ok", two_lines[1]);
 }
 
 test "wrapWords repairs incomplete UTF-8 before appending the next word" {

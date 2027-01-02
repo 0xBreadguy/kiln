@@ -57,6 +57,25 @@ pub const LiveHost = struct {
     }
 };
 
+fn createCaptureColorTex(comptime gl_api: type, fb_w: i32, fb_h: i32) gl_api.GLuint {
+    if (@hasDecl(gl_api, "glPixelStorei")) {
+        gl_api.glBindBuffer(gl_api.GL_PIXEL_UNPACK_BUFFER, 0);
+        gl_api.glPixelStorei(gl_api.GL_UNPACK_ALIGNMENT, 4);
+        gl_api.glPixelStorei(gl_api.GL_UNPACK_ROW_LENGTH, 0);
+        gl_api.glPixelStorei(gl_api.GL_UNPACK_SKIP_PIXELS, 0);
+        gl_api.glPixelStorei(gl_api.GL_UNPACK_SKIP_ROWS, 0);
+    }
+    var tex: gl_api.GLuint = 0;
+    gl_api.glGenTextures(1, &tex);
+    gl_api.glBindTexture(gl_api.GL_TEXTURE_2D, tex);
+    gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_MIN_FILTER, gl_api.GL_NEAREST);
+    gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_MAG_FILTER, gl_api.GL_NEAREST);
+    gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_WRAP_S, gl_api.GL_CLAMP_TO_EDGE);
+    gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_WRAP_T, gl_api.GL_CLAMP_TO_EDGE);
+    gl_api.glTexImage2D(gl_api.GL_TEXTURE_2D, 0, gl_api.GL_RGBA8, fb_w, fb_h, 0, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, null);
+    return tex;
+}
+
 /// Offscreen RGBA8 capture target. Instantiate only in a GL binary; CPU tests never call these methods.
 pub fn LiveCaptureFbo(comptime gl_api: type) type {
     return struct {
@@ -75,18 +94,20 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
         pub fn ensureSize(self: *Self, fb_w: i32, fb_h: i32) !void {
             if (fb_w <= 0 or fb_h <= 0) return error.InvalidDimensions;
             if (self.fbo != 0 and self.width == fb_w and self.height == fb_h) return;
+            var new_color = createCaptureColorTex(gl_api, fb_w, fb_h);
+            var new_fbo: gl_api.GLuint = 0;
+            gl_api.glGenFramebuffers(1, &new_fbo);
+            gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, new_fbo);
+            gl_api.glFramebufferTexture2D(gl_api.GL_FRAMEBUFFER, gl_api.GL_COLOR_ATTACHMENT0, gl_api.GL_TEXTURE_2D, new_color, 0);
+            if (gl_api.glCheckFramebufferStatus(gl_api.GL_FRAMEBUFFER) != gl_api.GL_FRAMEBUFFER_COMPLETE) {
+                gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, self.fbo);
+                gl_api.glDeleteFramebuffers(1, &new_fbo);
+                gl_api.glDeleteTextures(1, &new_color);
+                return error.IncompleteFramebuffer;
+            }
             self.deinit();
-            gl_api.glGenTextures(1, &self.color);
-            gl_api.glBindTexture(gl_api.GL_TEXTURE_2D, self.color);
-            gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_MIN_FILTER, gl_api.GL_NEAREST);
-            gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_MAG_FILTER, gl_api.GL_NEAREST);
-            gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_WRAP_S, gl_api.GL_CLAMP_TO_EDGE);
-            gl_api.glTexParameteri(gl_api.GL_TEXTURE_2D, gl_api.GL_TEXTURE_WRAP_T, gl_api.GL_CLAMP_TO_EDGE);
-            gl_api.glTexImage2D(gl_api.GL_TEXTURE_2D, 0, gl_api.GL_RGBA8, fb_w, fb_h, 0, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, null);
-            gl_api.glGenFramebuffers(1, &self.fbo);
-            gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, self.fbo);
-            gl_api.glFramebufferTexture2D(gl_api.GL_FRAMEBUFFER, gl_api.GL_COLOR_ATTACHMENT0, gl_api.GL_TEXTURE_2D, self.color, 0);
-            if (gl_api.glCheckFramebufferStatus(gl_api.GL_FRAMEBUFFER) != gl_api.GL_FRAMEBUFFER_COMPLETE) return error.IncompleteFramebuffer;
+            self.fbo = new_fbo;
+            self.color = new_color;
             self.width = fb_w;
             self.height = fb_h;
         }
@@ -104,15 +125,7 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
             gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, 0);
         }
 
-        pub fn captureMaskedPng(
-            self: *const Self,
-            allocator: std.mem.Allocator,
-            rel_path: []const u8,
-            output_dir: std.Io.Dir,
-            sem: *const kiln.layout.semantics.SemanticTree,
-            dpr: f32,
-            clear_color: [4]f32,
-        ) !void {
+        pub fn captureMaskedPng(self: *const Self, allocator: std.mem.Allocator, rel_path: []const u8, output_dir: std.Io.Dir, sem: *const kiln.layout.semantics.SemanticTree, dpr: f32, clear_color: [4]f32) !void {
             try kiln.headless.png.validateSafeRelativePath(rel_path);
             const rgba = try kiln.headless.png.readFramebufferRgba(allocator, self.fbo, self.width, self.height);
             defer allocator.free(rgba);
@@ -140,7 +153,7 @@ pub const AppNapGuard = struct {
     }
 };
 
-const NSActivityUserInitiatedAllowingIdleSystemSleep: u64 = 0x00FFFFFF;
+const NSActivityUserInitiatedAllowingIdleSystemSleep: u64 = 0x00EFFFFF;
 const NSActivityLatencyCritical: u64 = 0xFF00000000;
 
 fn beginMacos() AppNapGuard {
