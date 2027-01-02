@@ -153,6 +153,120 @@ const UboRing = struct {
     }
 };
 
+/// Frame VBO lanes in buffer order: glyphs, sdf rects, images, custom pass bytes.
+const VBO_LANES: usize = 4;
+const VBO_LANE_ALIGN = [VBO_LANES]usize{ 4, 4, 4, 8 };
+/// Instance strides of the lanes `replayPatched()` can edit (glyphs, rects, images).
+const VBO_PATCH_STRIDES = [3]usize{ @sizeOf(text_mod.GlyphInstance), @sizeOf(SdfInstance), @sizeOf(ImageInstance) };
+/// Granularity of the frame VBO diff, and the most `glBufferSubData` calls one upload makes.
+const VBO_BLOCK: usize = 256;
+const VBO_MAX_SPANS: usize = 16;
+
+/// One buffer of the frame VBO ring and a CPU copy of every byte it holds. Each lane floats inside a
+/// region of its own, so a lane that grows or shrinks at one end keeps the rest of its bytes where the
+/// buffer already has them, and a frame uploads only the blocks that differ from the buffer.
+const VboSlot = struct {
+    /// Same size as the GL buffer; empty until the first upload (or after running out of memory).
+    shadow: []u8 = &.{},
+    base: [VBO_LANES]usize = @splat(0),
+    len: [VBO_LANES]usize = @splat(0),
+    /// End of each lane's region; a region starts where the previous one ends.
+    ends: [VBO_LANES]usize = @splat(0),
+
+    fn deinit(self: *VboSlot, allocator: std.mem.Allocator) void {
+        allocator.free(self.shadow);
+        self.* = .{};
+    }
+
+    fn regionStart(self: *const VboSlot, lane: usize) usize {
+        return if (lane == 0) 0 else self.ends[lane - 1];
+    }
+
+    /// Offset for `bytes` of `lane` within its current region: aligned with the old start or the old end
+    /// of the lane, whichever keeps more bytes in place. Null when the region is too small.
+    fn place(self: *const VboSlot, lane: usize, bytes: []const u8) ?usize {
+        const lo = self.regionStart(lane);
+        const hi = self.ends[lane];
+        const n = bytes.len;
+        if (self.shadow.len == 0 or n > hi - lo) return null;
+        const head = std.math.clamp(self.base[lane], lo, hi - n);
+        const old_end = self.base[lane] + self.len[lane];
+        if (n == self.len[lane] or old_end < lo + n or old_end > hi) return head;
+        const tail = old_end - n;
+        if (tail % VBO_LANE_ALIGN[lane] != 0) return head;
+        return if (self.sharedSuffix(tail, bytes) > self.sharedPrefix(head, bytes)) tail else head;
+    }
+
+    fn sharedPrefix(self: *const VboSlot, at: usize, bytes: []const u8) usize {
+        var i: usize = 0;
+        while (i < bytes.len) : (i += VBO_BLOCK) {
+            const n = @min(VBO_BLOCK, bytes.len - i);
+            if (!std.mem.eql(u8, self.shadow[at + i ..][0..n], bytes[i..][0..n])) return i;
+        }
+        return bytes.len;
+    }
+
+    fn sharedSuffix(self: *const VboSlot, at: usize, bytes: []const u8) usize {
+        var end = bytes.len;
+        while (end > 0) {
+            const n = @min(VBO_BLOCK, end);
+            if (!std.mem.eql(u8, self.shadow[at + end - n ..][0..n], bytes[end - n ..][0..n])) break;
+            end -= n;
+        }
+        return bytes.len - end;
+    }
+
+    /// New regions with headroom at both ends of every lane, each lane centred in its region. Returns the
+    /// buffer size they need.
+    fn layout(self: *VboSlot, lanes: [VBO_LANES][]const u8) usize {
+        var start: usize = 0;
+        for (lanes, 0..) |bytes, i| {
+            const room = std.mem.alignForward(usize, bytes.len + bytes.len / 2 + 512, 64);
+            self.base[i] = start + std.mem.alignBackward(usize, (room - bytes.len) / 2, 8);
+            self.len[i] = bytes.len;
+            start += room;
+            self.ends[i] = start;
+        }
+        return start;
+    }
+};
+
+/// Byte ranges of a frame VBO that differ from what the buffer holds; the bytes are already in the
+/// slot's shadow, so merging two spans only re-sends bytes that are correct anyway.
+const VboSpans = struct {
+    lo: [VBO_MAX_SPANS]usize = undefined,
+    hi: [VBO_MAX_SPANS]usize = undefined,
+    count: usize = 0,
+
+    fn add(self: *VboSpans, lo: usize, hi: usize) void {
+        if (self.count != 0 and (lo <= self.hi[self.count - 1] + VBO_BLOCK or self.count == VBO_MAX_SPANS)) {
+            self.hi[self.count - 1] = hi;
+            return;
+        }
+        self.lo[self.count] = lo;
+        self.hi[self.count] = hi;
+        self.count += 1;
+    }
+
+    /// Copies the blocks of `bytes` that differ from `shadow` at `at` into it and records them.
+    fn diff(self: *VboSpans, shadow: []u8, at: usize, bytes: []const u8) void {
+        var i: usize = 0;
+        while (i < bytes.len) : (i += VBO_BLOCK) {
+            const n = @min(VBO_BLOCK, bytes.len - i);
+            const dst = shadow[at + i ..][0..n];
+            if (std.mem.eql(u8, dst, bytes[i..][0..n])) continue;
+            @memcpy(dst, bytes[i..][0..n]);
+            self.add(at + i, at + i + n);
+        }
+    }
+
+    fn upload(self: *const VboSpans, shadow: []const u8) void {
+        for (self.lo[0..self.count], self.hi[0..self.count]) |lo, hi| {
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(lo), @intCast(hi - lo), shadow[lo..].ptr);
+        }
+    }
+};
+
 /// One instanced image draw: a span of `ImageInstance`s and the textures its slots refer to.
 const ImageGroup = struct {
     first: u32,
@@ -257,13 +371,24 @@ const CachedViewport = struct {
     result: viewport_mod.CompositeResult,
 };
 
-/// 8x8 tile index over the bounds pending in one batch lane (images, custom pass, or text).
-/// An empty layer (`extent == null`) answers every query and clear with a single branch, so
-/// frames that never use a lane pay nothing for it.
+/// Fine 32x16 bitgrid span + coarse 8x8 tile mask computed in one SIMD pass.
+const TileKey = struct {
+    tile_mask: u64,
+    row_mask: u32,
+    y0: u4,
+    y1: u4,
+
+    const FULL: TileKey = .{ .tile_mask = ~@as(u64, 0), .row_mask = 0xFFFF_FFFF, .y0 = 0, .y1 = 15 };
+};
+
+/// 8x8 tile index + 32x16 (64-byte) fine occupancy bitgrid over bounds pending in one batch lane.
+/// An empty layer (`extent == null`) answers every query and clear with a single branch, and
+/// non-overlapping queries within a shared coarse tile reject in L1 via `occ` before scanning `tiles`.
 const SpatialLayer = struct {
     // Keep each tile's candidates contiguous. Bounds spanning tiles are copied to each
     // so a query scans just one slice per tile, with no node or bounds-index lookups.
     tiles: [64]std.ArrayList(Bounds) = @splat(.empty),
+    occ: [16]u32 = @splat(0),
     mask: u64 = 0,
     extent: ?Bounds = null,
     /// Group of the pending entries, or `mixed` when they come from several.
@@ -282,6 +407,7 @@ const SpatialLayer = struct {
             mask &= mask - 1;
             self.tiles[tile].clearRetainingCapacity();
         }
+        self.occ = @splat(0);
         self.mask = 0;
         self.extent = null;
         self.mixed = false;
@@ -302,9 +428,12 @@ const SpatialLayer = struct {
 
     /// Returns false when the entry could not be fully indexed (out of memory); the caller must
     /// then flush the batch so a missing entry can never hide an overlap.
-    inline fn insert(self: *SpatialLayer, allocator: std.mem.Allocator, b: Bounds, tile_mask: u64) bool {
+    inline fn insert(self: *SpatialLayer, allocator: std.mem.Allocator, b: Bounds, key: TileKey) bool {
         self.extent = if (self.extent) |old| old.merge(b) else b;
-        var mask = tile_mask;
+        if (key.row_mask != 0) {
+            for (key.y0..@as(usize, key.y1) + 1) |y| self.occ[y] |= key.row_mask;
+        }
+        var mask = key.tile_mask;
         // Mark every touched tile before appending so clear also covers partial inserts.
         self.mask |= mask;
         while (mask != 0) {
@@ -315,14 +444,22 @@ const SpatialLayer = struct {
         return true;
     }
 
-    inline fn overlaps(self: *const SpatialLayer, bounds: Bounds, mask: u64) bool {
-        return self.layerAnyMatch(bounds, mask, bounds, Bounds.intersects);
+    inline fn occHits(self: *const SpatialLayer, key: TileKey) bool {
+        if (key.row_mask == 0) return false;
+        for (key.y0..@as(usize, key.y1) + 1) |y| {
+            if ((self.occ[y] & key.row_mask) != 0) return true;
+        }
+        return false;
     }
 
-    inline fn layerAnyMatch(self: *const SpatialLayer, bounds: Bounds, tile_mask: u64, ctx: anytype, comptime pred: anytype) bool {
+    inline fn overlaps(self: *const SpatialLayer, bounds: Bounds, key: TileKey) bool {
+        return self.layerAnyMatch(bounds, key, bounds, Bounds.intersects);
+    }
+
+    inline fn layerAnyMatch(self: *const SpatialLayer, bounds: Bounds, key: TileKey, ctx: anytype, comptime pred: anytype) bool {
         const extent = self.extent orelse return false;
-        if (!bounds.intersects(extent)) return false;
-        var mask = tile_mask & self.mask;
+        if (!bounds.intersects(extent) or !self.occHits(key)) return false;
+        var mask = key.tile_mask & self.mask;
         while (mask != 0) {
             const tile: usize = @ctz(mask);
             mask &= mask - 1;
@@ -369,7 +506,7 @@ test "spatial layer agrees with a flat scan for solids and rounded borders acros
             const x: f32 = @floatFromInt((i * 73 + batch * 29) % 800);
             const y: f32 = @floatFromInt((i * 37 + batch * 13) % 800);
             item.* = Bounds.fromRect(.{ x, y, 30, 12 });
-            try std.testing.expect(layer.insert(std.testing.allocator, item.*, renderer.boundsTileMask(item.*)));
+            try std.testing.expect(layer.insert(std.testing.allocator, item.*, renderer.boundsTileKey(item.*)));
         }
         for (0..400) |i| {
             const x: f32 = @floatFromInt(i % 20 * 40);
@@ -388,12 +525,12 @@ test "spatial layer agrees with a flat scan for solids and rounded borders acros
                 solid = solid or outer.intersects(ink);
                 border = border or q.touchesInk(ink);
             }
-            const mask = renderer.boundsTileMask(outer);
-            try std.testing.expectEqual(solid, layer.overlaps(outer, mask));
-            try std.testing.expectEqual(border, layer.layerAnyMatch(outer, mask, &q, Renderer.BorderQuery.touchesInk));
+            const key = renderer.boundsTileKey(outer);
+            try std.testing.expectEqual(solid, layer.overlaps(outer, key));
+            try std.testing.expectEqual(border, layer.layerAnyMatch(outer, key, &q, Renderer.BorderQuery.touchesInk));
         }
         layer.clear();
-        try std.testing.expect(!layer.overlaps(Bounds.fromRect(.{ 0, 0, 800, 800 }), ~@as(u64, 0)));
+        try std.testing.expect(!layer.overlaps(Bounds.fromRect(.{ 0, 0, 800, 800 }), TileKey.FULL));
     }
 }
 
@@ -402,11 +539,12 @@ test "spatial layer reports partial insert failure and clears every touched tile
     var layer: SpatialLayer = .{};
     defer layer.deinit(failing.allocator());
     const b = Bounds.fromRect(.{ 90, 10, 20, 20 });
-    try std.testing.expect(!layer.insert(failing.allocator(), b, 0b11));
+    try std.testing.expect(!layer.insert(failing.allocator(), b, .{ .tile_mask = 0b11, .row_mask = 0b11, .y0 = 0, .y1 = 0 }));
     try std.testing.expectEqual(1, layer.tiles[0].items.len);
     layer.clear();
     try std.testing.expectEqual(0, layer.tiles[0].items.len);
     try std.testing.expectEqual(0, layer.mask);
+    try std.testing.expectEqual(@as(u32, 0), layer.occ[0]);
     try std.testing.expect(layer.extent == null);
 }
 
@@ -480,8 +618,8 @@ const ClipScopes = struct {
 };
 
 const FrameUploads = struct {
-    /// Whole frame VBO.
-    vbo: bool = false,
+    /// Every lane of the frame VBO (a new frame) or just the patched instances.
+    vbo: enum { none, patched, all } = .none,
     /// Every clip (a new frame) or just the moved ones.
     clips: enum { none, moved, all } = .none,
     groups: bool = false,
@@ -608,8 +746,8 @@ pub const Renderer = struct {
     fb_h: i32 = 1080,
     logical_w: f32 = 1920.0,
     logical_h: f32 = 1080.0,
-    inv_tile_w: f32 = 8.0 / 1920.0,
-    inv_tile_h: f32 = 8.0 / 1080.0,
+    inv_occ_w: f32 = 32.0 / 1920.0,
+    inv_occ_h: f32 = 16.0 / 1080.0,
     /// Device px per logical px (>= 1), the `uPxScale` edge anti-aliasing uniform.
     px_scale: f32 = 1.0,
     uploaded_logical_w: f32 = 0.0,
@@ -630,7 +768,9 @@ pub const Renderer = struct {
     quad_vao: gl.GLuint = 0,
     quad_vbo: gl.GLuint = 0,
     frame_vbos: [FRAME_RING_SLOTS]gl.GLuint = @splat(0),
-    frame_vbo_caps: [FRAME_RING_SLOTS]usize = @splat(0),
+    vbo_slots: [FRAME_RING_SLOTS]VboSlot = @splat(.{}),
+    /// Instances edited since the frame VBO was written: glyphs, rects, images.
+    patched: [3]frame_tables.DirtyRange = @splat(.{}),
     frame_ring_idx: usize = 0,
     text_vao: gl.GLuint = 0,
     rect_vao: gl.GLuint = 0,
@@ -903,6 +1043,7 @@ pub const Renderer = struct {
             "pass_marks",         "batch_reasons",
             "draw_batches",
         }) |name| @field(self, name).deinit(self.allocator);
+        for (&self.vbo_slots) |*slot| slot.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1112,8 +1253,8 @@ pub const Renderer = struct {
         self.fb_h = @max(fb_h, 1);
         self.logical_w = @max(logical_w, 1.0);
         self.logical_h = @max(logical_h, 1.0);
-        self.inv_tile_w = 8.0 / self.logical_w;
-        self.inv_tile_h = 8.0 / self.logical_h;
+        self.inv_occ_w = 32.0 / self.logical_w;
+        self.inv_occ_h = 16.0 / self.logical_h;
         const sx = @as(f32, @floatFromInt(self.fb_w)) / self.logical_w;
         const sy = @as(f32, @floatFromInt(self.fb_h)) / self.logical_h;
         self.px_scale = @max(1.0, @min(sx, sy));
@@ -1156,7 +1297,7 @@ pub const Renderer = struct {
         self.frame_open = false;
         // `emit` may have uploaded textures or otherwise touched GL state behind the binding cache.
         if (self.emit_ran) self.restoreBaselineGlState();
-        self.submitFrame(.{ .vbo = true, .clips = .all, .groups = true }, false, false);
+        self.submitFrame(.{ .vbo = .all, .clips = .all, .groups = true }, false, false);
         self.setScissor(false);
     }
 
@@ -1175,6 +1316,7 @@ pub const Renderer = struct {
         self.resetFrameTables();
         inline for (.{ "text_layer", "image_layer", "pass_layer" }) |name| @field(self, name).clear();
         self.vbo_dirty = false;
+        self.patched = @splat(.{});
         self.image_group_batch_start = 0;
         self.pass_batch_pass = null;
         self.pass_batch_start = 0;
@@ -1626,8 +1768,8 @@ pub const Renderer = struct {
             } else if (self.passClipDiffers()) self.flushFor(.clip);
         }
         const ink = if (self.clip_moves) b else b.intersect(self.visible_bounds);
-        const mask = self.boundsTileMask(ink);
-        if (self.text_layer.hasOtherGroup(0)) self.flushFor(.group) else if (self.text_layer.overlaps(ink, mask)) self.flushFor(.overlap);
+        const key = self.boundsTileKey(ink);
+        if (self.text_layer.hasOtherGroup(0)) self.flushFor(.group) else if (self.text_layer.overlaps(ink, key)) self.flushFor(.overlap);
         self.pass_bytes.ensureUnusedCapacity(self.allocator, bytes.len) catch {
             self.markTruncated();
             return false;
@@ -1646,7 +1788,7 @@ pub const Renderer = struct {
         self.pass_batch_clip = self.active_clip;
         self.pass_batch_count += @intCast(bytes.len / pass.instance_stride);
         self.pass_layer.join(0);
-        if (!self.pass_layer.insert(self.allocator, ink, mask)) self.flushFor(.layer_oom);
+        if (!self.pass_layer.insert(self.allocator, ink, key)) self.flushFor(.layer_oom);
         return true;
     }
 
@@ -1691,12 +1833,14 @@ pub const Renderer = struct {
         self.group_stack[self.group_depth] = self.active_group;
         self.group_depth += 1;
         self.active_group = group_id;
+        self.cmd_owner = 0;
     }
 
     pub fn popGroup(self: *Renderer) void {
         if (!self.frameOpen("popGroup") or self.group_depth == 0) return;
         self.group_depth -= 1;
         self.active_group = self.group_stack[self.group_depth];
+        self.cmd_owner = 0;
     }
 
     /// `pushGroup()` with a group Kiln picks for `clay_id` and keeps across frames. Returns the id to patch
@@ -1778,7 +1922,7 @@ pub const Renderer = struct {
         if (std.mem.eql(u8, &inst.color_top, &fill_top) and std.mem.eql(u8, &inst.color_bottom, &fill_bottom)) return;
         inst.color_top = fill_top;
         inst.color_bottom = fill_bottom;
-        self.vbo_dirty = true;
+        self.markPatched(1, slot);
     }
 
     /// Updates a retained SDF rect's progress/meter fill fraction and accent color in-place.
@@ -1787,7 +1931,7 @@ pub const Renderer = struct {
         const inst = self.editableRect("patchRectFillFraction", slot) orelse return;
         inst.params[1] = fill_frac;
         inst.fill_accent = accent;
-        self.vbo_dirty = true;
+        self.markPatched(1, slot);
     }
 
     /// Recolors every retained rect, image, and glyph painted by `owner_id` (see `findOwner()` and
@@ -1800,32 +1944,38 @@ pub const Renderer = struct {
             return 0;
         }
         var matched: usize = 0;
-        for (self.rect_instances.items) |*inst| {
+        for (self.rect_instances.items, 0..) |*inst, i| {
             if (frame_tables.metaOwner(inst.meta) != owner_id) continue;
             matched += 1;
             if (inst.color_top[3] == 0 and inst.color_bottom[3] == 0 and inst.geometry[3] > 0.0) {
-                self.recolor(&inst.border_color, color);
+                self.recolor(1, i, &inst.border_color, color);
             } else {
-                self.recolor(&inst.color_top, color);
-                self.recolor(&inst.color_bottom, color);
+                self.recolor(1, i, &inst.color_top, color);
+                self.recolor(1, i, &inst.color_bottom, color);
             }
         }
-        for (self.image_instances.items) |*inst| {
+        for (self.image_instances.items, 0..) |*inst, i| {
             if (frame_tables.metaOwner(inst.meta) != owner_id) continue;
             matched += 1;
-            self.recolor(&inst.tint, color);
+            self.recolor(2, i, &inst.tint, color);
         }
-        for (self.text_instances.items) |*inst| {
+        for (self.text_instances.items, 0..) |*inst, i| {
             if (inst.ownerId() != owner_id) continue;
             matched += 1;
-            self.recolor(&inst.color, color);
+            self.recolor(0, i, &inst.color, color);
         }
         return matched;
     }
 
-    fn recolor(self: *Renderer, field: *[4]u8, color: [4]u8) void {
+    fn recolor(self: *Renderer, lane: usize, index: usize, field: *[4]u8, color: [4]u8) void {
         if (std.mem.eql(u8, field, &color)) return;
         field.* = color;
+        self.markPatched(lane, index);
+    }
+
+    /// Records an edited instance of lane `0..2` (glyphs, rects, images) for `replayPatched()`.
+    fn markPatched(self: *Renderer, lane: usize, index: usize) void {
+        self.patched[lane].mark(@intCast(index));
         self.vbo_dirty = true;
     }
 
@@ -1881,19 +2031,11 @@ pub const Renderer = struct {
         self.restoreBaselineGlState();
         self.refreshViewports(params.rerun_viewports);
         const uploads: FrameUploads = if (patch) .{
-            .vbo = self.vbo_dirty,
+            .vbo = if (self.vbo_dirty) .patched else .none,
             .clips = .moved,
             .groups = true,
         } else .{};
-        if (uploads.vbo) {
-            // Rotate the ring when no CustomPass depends on the prior PassRun.vbo name;
-            // either way uploadFrameVbo(true) orphans with glBufferData(NULL) + unsynchronized
-            // map instead of in-place glBufferSubData, avoiding CPU<->GPU stalls on in-flight VBOs.
-            if (self.pass_bytes.items.len == 0) {
-                self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
-            }
-            self.vbo_dirty = false;
-        }
+        if (uploads.vbo != .none) self.vbo_dirty = false;
         self.clear(params.clear_color, self.last_transparent_clear);
         self.setBlend(true);
         self.submitFrame(uploads, true, skip_textured);
@@ -2143,7 +2285,12 @@ pub const Renderer = struct {
 
     /// Owner id for a primitive queued under `elem_id`, or under the current Clay command when 0.
     inline fn ownerFor(self: *Renderer, elem_id: u32, group: u8) u16 {
-        if (elem_id == 0 and self.cmd_owner != 0) return self.cmd_owner;
+        if (elem_id == 0 and group == self.active_group) {
+            if (self.cmd_owner != 0) return self.cmd_owner;
+            const id = self.owners.assign(self.allocator, self.cmd_clay_id, self.cmd_clay_id, group);
+            self.cmd_owner = id;
+            return id;
+        }
         return self.owners.assign(self.allocator, if (elem_id != 0) elem_id else self.cmd_clay_id, self.cmd_clay_id, group);
     }
 
@@ -2208,17 +2355,17 @@ pub const Renderer = struct {
 
     inline fn rectHitsLaterLane(self: *const Renderer, quad: Bounds, bb: clay.Clay_BoundingBox, margin: f32, s: SdfStyle) bool {
         const bounds = self.inkBounds(quad);
-        const mask = self.boundsTileMask(bounds);
+        const key = self.boundsTileKey(bounds);
         const hollow = self.text_layer.extent != null and s.col_top[3] == 0 and
             s.col_bot[3] == 0 and
             s.glow[3] == 0 and
             s.fill_frac <= 0.001 and
             s.border_w > 0.0;
         const hits_text = if (hollow)
-            self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds, mask)
+            self.borderOverlapsText(bb, margin, s.border_w, s.radii, bounds, key)
         else
-            self.text_layer.overlaps(bounds, mask);
-        return hits_text or self.image_layer.overlaps(bounds, mask) or self.pass_layer.overlaps(bounds, mask);
+            self.text_layer.overlaps(bounds, key);
+        return hits_text or self.image_layer.overlaps(bounds, key) or self.pass_layer.overlaps(bounds, key);
     }
 
     fn drawClayRect(self: *Renderer, bb: clay.Clay_BoundingBox, elem_id: u32, col: [4]u8, radii: [4]f32) void {
@@ -2360,7 +2507,7 @@ pub const Renderer = struct {
         }
         const painted = self.inkBounds(ink);
         self.text_layer.join(self.active_group);
-        if (!self.text_layer.insert(self.allocator, painted, self.boundsTileMask(painted))) self.flushFor(.layer_oom);
+        if (!self.text_layer.insert(self.allocator, painted, self.boundsTileKey(painted))) self.flushFor(.layer_oom);
     }
 
     fn drawImage(self: *Renderer, box: viewport_mod.LogicalRect, image: custom.Image, tint: [4]u8, radii: [4]f32) void {
@@ -2375,11 +2522,11 @@ pub const Renderer = struct {
         // Images are the second lane: pending pass instances or text under this image draw first.
         self.joinScissor();
         const ink = self.inkBounds(bounds);
-        const mask = self.boundsTileMask(ink);
+        const key = self.boundsTileKey(ink);
         const group = self.active_group;
         if (self.pass_layer.hasOtherGroup(group) or self.text_layer.hasOtherGroup(group)) {
             self.flushFor(.group);
-        } else if (self.pass_layer.overlaps(ink, mask) or self.text_layer.overlaps(ink, mask)) {
+        } else if (self.pass_layer.overlaps(ink, key) or self.text_layer.overlaps(ink, key)) {
             self.flushFor(.overlap);
         }
 
@@ -2395,7 +2542,7 @@ pub const Renderer = struct {
         }) catch return self.markTruncated();
         self.image_groups.items[self.image_groups.items.len - 1].end = inst_idx + 1;
         self.image_layer.join(group);
-        if (!self.image_layer.insert(self.allocator, ink, mask)) self.flushFor(.layer_oom);
+        if (!self.image_layer.insert(self.allocator, ink, key)) self.flushFor(.layer_oom);
     }
 
     /// Texture slot for the next image instance in the open image draw, starting another draw in the same
@@ -2417,21 +2564,33 @@ pub const Renderer = struct {
         return 0;
     }
 
-    inline fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
+    inline fn boundsTileKey(self: *const Renderer, bounds: Bounds) TileKey {
         const Vec = @Vector(4, f32);
         const scaled = Vec{ bounds.x0, bounds.y0, bounds.x1, bounds.y1 } *
-            Vec{ self.inv_tile_w, self.inv_tile_h, self.inv_tile_w, self.inv_tile_h };
+            Vec{ self.inv_occ_w, self.inv_occ_h, self.inv_occ_w, self.inv_occ_h };
         // Truncation after clamping to nonnegative coordinates is floor.
-        const t: @Vector(4, i32) = @intFromFloat(std.math.clamp(scaled, @as(Vec, @splat(0)), @as(Vec, @splat(7))));
-        const x0: u3 = @intCast(t[0]);
-        const y0: u3 = @intCast(t[1]);
-        const x1: u3 = @intCast(t[2]);
-        const y1: u3 = @intCast(t[3]);
+        const o: @Vector(4, i32) = @intFromFloat(std.math.clamp(scaled, @as(Vec, @splat(0)), Vec{ 31, 15, 31, 15 }));
+        const ox0: u5 = @intCast(o[0]);
+        const oy0: u4 = @intCast(o[1]);
+        const ox1: u5 = @intCast(o[2]);
+        const oy1: u4 = @intCast(o[3]);
+        const x0: u3 = @intCast(ox0 >> 2);
+        const y0: u3 = @intCast(oy0 >> 1);
+        const x1: u3 = @intCast(ox1 >> 2);
+        const y1: u3 = @intCast(oy1 >> 1);
         // Intersect the endpoint masks on each axis. Inverted tile ranges yield zero.
         const row = (@as(u8, 0xff) << x0) & (@as(u8, 0xff) >> (7 - x1));
         const column: u64 = 0x0101_0101_0101_0101;
         const rows = (column << (@as(u6, y0) * 8)) & (column >> (@as(u6, 7 - y1) * 8));
-        return rows * row;
+        const occ_row = if (ox0 <= ox1 and oy0 <= oy1)
+            (@as(u32, 0xFFFF_FFFF) << ox0) & (@as(u32, 0xFFFF_FFFF) >> (31 - ox1))
+        else
+            0;
+        return .{ .tile_mask = rows * row, .row_mask = occ_row, .y0 = oy0, .y1 = oy1 };
+    }
+
+    inline fn boundsTileMask(self: *const Renderer, bounds: Bounds) u64 {
+        return self.boundsTileKey(bounds).tile_mask;
     }
 
     fn isClipped(self: *const Renderer, bounds: Bounds) bool {
@@ -2470,9 +2629,9 @@ pub const Renderer = struct {
         }
     };
 
-    noinline fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds, mask: u64) bool {
+    noinline fn borderOverlapsText(self: *const Renderer, bb: clay.Clay_BoundingBox, margin: f32, border_w: f32, radii: [4]f32, outer: Bounds, key: TileKey) bool {
         const q = BorderQuery{ .bb = bb, .margin = margin, .border_w = border_w, .radii = radii, .outer = outer };
-        return self.text_layer.layerAnyMatch(outer, mask, &q, BorderQuery.touchesInk);
+        return self.text_layer.layerAnyMatch(outer, key, &q, BorderQuery.touchesInk);
     }
 
     /// Closes the open batch, if anything is pending, and attributes the flush to `cause`.
@@ -2899,47 +3058,128 @@ pub const Renderer = struct {
 
     const FrameVboLayout = struct {
         vbo: gl.GLuint,
+        text_base: usize,
         rect_base: usize,
         image_base: usize,
         pass_base: usize,
         byte_count: usize,
     };
 
-    fn uploadFrameVbo(self: *Renderer, upload: bool) FrameVboLayout {
-        const slot = self.frame_ring_idx;
-        const text_bytes = std.mem.sliceAsBytes(self.text_instances.items);
-        const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
-        const image_bytes = std.mem.sliceAsBytes(self.image_instances.items);
-        const pass_bytes = self.pass_bytes.items;
-        // [glyphs][sdf rects][images][pass bytes]: `rect_base` stays right after glyphs for `replayPatched()`.
-        const rect_base = text_bytes.len;
-        const image_base = rect_base + rect_bytes.len;
-        const pass_base = std.mem.alignForward(usize, image_base + image_bytes.len, 8);
-        const byte_count = if (pass_bytes.len != 0) pass_base + pass_bytes.len else image_base + image_bytes.len;
-        const vbo = self.frame_vbos[slot];
-        const layout = FrameVboLayout{ .vbo = vbo, .rect_base = rect_base, .image_base = image_base, .pass_base = pass_base, .byte_count = byte_count };
-        if (byte_count == 0) return layout;
+    fn vboLanes(self: *const Renderer) [VBO_LANES][]const u8 {
+        return .{
+            std.mem.sliceAsBytes(self.text_instances.items),
+            std.mem.sliceAsBytes(self.rect_instances.items),
+            std.mem.sliceAsBytes(self.image_instances.items),
+            self.pass_bytes.items,
+        };
+    }
 
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
-        if (!upload) return layout;
-        if (self.diagnostics) |d| d.uploaded_vbo_bytes += text_bytes.len + rect_bytes.len + image_bytes.len + pass_bytes.len;
+    /// Brings the ring slot of this frame up to date: every lane for a new frame, the patched instances
+    /// for a replay. Unchanged frames upload nothing; changed frames diff-upload on Linux/Android/Windows
+    /// and orphan + unsync-map on macOS to avoid GL-on-Metal stalls against in-flight VBOs.
+    fn uploadFrameVbo(self: *Renderer, upload: @FieldType(FrameUploads, "vbo")) FrameVboLayout {
+        const slot = &self.vbo_slots[self.frame_ring_idx];
+        const vbo = self.frame_vbos[self.frame_ring_idx];
+        const lanes = self.vboLanes();
+        var byte_count: usize = 0;
+        for (lanes) |bytes| byte_count += bytes.len;
+        if (byte_count != 0) {
+            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
+            switch (upload) {
+                .none => {},
+                .patched => self.uploadPatched(slot, lanes),
+                .all => self.uploadLanes(slot, lanes),
+            }
+            if (upload != .none) if (self.diagnostics) |d| {
+                d.uploaded_vbo_bytes += byte_count;
+            };
+        }
+        if (upload != .none) self.patched = @splat(.{});
+        return .{ .vbo = vbo, .text_base = slot.base[0], .rect_base = slot.base[1], .image_base = slot.base[2], .pass_base = slot.base[3], .byte_count = byte_count };
+    }
 
-        const cap = &self.frame_vbo_caps[slot];
-        if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
-        const slices = .{ .{ 0, text_bytes }, .{ rect_base, rect_bytes }, .{ image_base, image_bytes }, .{ pass_base, pass_bytes } };
-        const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(byte_count), gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT);
+    fn uploadLanes(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+        var bases: [VBO_LANES]usize = undefined;
+        for (lanes, &bases, 0..) |bytes, *base, i| {
+            base.* = slot.place(i, bytes) orelse return self.relayoutSlot(slot, lanes);
+        }
+        var spans = VboSpans{};
+        for (lanes, bases, 0..) |bytes, base, i| {
+            slot.base[i] = base;
+            slot.len[i] = bytes.len;
+            spans.diff(slot.shadow, base, bytes);
+        }
+        if (spans.count == 0) return;
+        if (builtin.os.tag == .macos) return orphanUploadSlot(slot, lanes);
+        spans.upload(slot.shadow);
+    }
+
+    /// Lays the lanes out afresh, reallocating the buffer (and uploading all of it) only when it grows.
+    noinline fn relayoutSlot(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+        const size = slot.layout(lanes);
+        if (size <= slot.shadow.len) {
+            var spans = VboSpans{};
+            for (lanes, slot.base) |bytes, base| spans.diff(slot.shadow, base, bytes);
+            if (spans.count == 0) return;
+            if (builtin.os.tag == .macos) return orphanUploadSlot(slot, lanes);
+            return spans.upload(slot.shadow);
+        }
+        const grown = self.allocator.alloc(u8, size) catch {
+            // Without a shadow every frame lays the lanes out again and uploads them whole.
+            slot.deinit(self.allocator);
+            var start: usize = 0;
+            for (lanes, 0..) |bytes, i| {
+                slot.base[i] = std.mem.alignForward(usize, start, VBO_LANE_ALIGN[i]);
+                start = slot.base[i] + bytes.len;
+            }
+            orphanUploadLanes(start, lanes, slot.base);
+            return;
+        };
+        self.allocator.free(slot.shadow);
+        slot.shadow = grown;
+        @memset(grown, 0);
+        for (lanes, slot.base) |bytes, base| @memcpy(grown[base..][0..bytes.len], bytes);
+        const usage: gl.GLenum = if (builtin.os.tag == .macos) gl.GL_STREAM_DRAW else gl.GL_DYNAMIC_DRAW;
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(size), grown.ptr, usage);
+    }
+
+    /// Rewrites the instances `patch*()` edited since the buffer was written; lane lengths cannot change.
+    fn uploadPatched(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+        var any = false;
+        for (self.patched, VBO_PATCH_STRIDES, 0..) |range, stride, lane| {
+            if (!range.any()) continue;
+            any = true;
+            const src = lanes[lane][range.lo * stride .. range.hi * stride];
+            const at = slot.base[lane] + range.lo * stride;
+            if (slot.shadow.len != 0) @memcpy(slot.shadow[at..][0..src.len], src);
+            if (builtin.os.tag != .macos) {
+                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(at), @intCast(src.len), src.ptr);
+            }
+        }
+        if (builtin.os.tag == .macos and any) orphanUploadSlot(slot, lanes);
+    }
+
+    fn orphanUploadSlot(slot: *const VboSlot, lanes: [VBO_LANES][]const u8) void {
+        const cap = if (slot.shadow.len != 0) slot.shadow.len else slot.base[VBO_LANES - 1] + lanes[VBO_LANES - 1].len;
+        orphanUploadLanes(cap, lanes, slot.base);
+    }
+
+    fn orphanUploadLanes(cap: usize, lanes: [VBO_LANES][]const u8, bases: [VBO_LANES]usize) void {
+        if (cap == 0) return;
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap), null, gl.GL_STREAM_DRAW);
+        const mapped = gl.glMapBufferRange(gl.GL_ARRAY_BUFFER, 0, @intCast(cap), gl.GL_MAP_WRITE_BIT | gl.GL_MAP_UNSYNCHRONIZED_BIT);
         var uploaded = false;
         if (mapped) |ptr| {
             const dst: [*]u8 = @ptrCast(ptr);
-            inline for (slices) |s| if (s[1].len != 0) @memcpy(dst[s[0]..][0..s[1].len], s[1]);
+            for (lanes, bases) |bytes, base| if (bytes.len != 0) @memcpy(dst[base..][0..bytes.len], bytes);
             uploaded = gl.glUnmapBuffer(gl.GL_ARRAY_BUFFER) == gl.GL_TRUE;
         }
         if (!uploaded) {
-            if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap.*), null, gl.GL_STREAM_DRAW);
-            inline for (slices) |s| if (s[1].len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(s[0]), @intCast(s[1].len), s[1].ptr);
+            if (mapped != null) gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap), null, gl.GL_STREAM_DRAW);
+            for (lanes, bases) |bytes, base| {
+                if (bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(base), @intCast(bytes.len), bytes.ptr);
+            }
         }
-        return layout;
     }
 
     /// Brings the clip and group uniform buffer rings up to date, touching only changed ranges.
@@ -2982,7 +3222,7 @@ pub const Renderer = struct {
             else => self.setPremulBlend(false),
         }
         switch (op) {
-            .text => |s| self.submitText(s.first, s.end),
+            .text => |s| self.submitText(lay.text_base, s.first, s.end),
             .rects => |s| self.drawInstanced(SdfInstance, self.prog_sdf_rect, self.rect_vao, lay.rect_base + s.first * @sizeOf(SdfInstance), s.end - s.first),
             .images => |gi| if (!skip_textured) self.submitImages(lay.image_base, self.image_groups.items[gi]),
             .pass => |p| {
@@ -3079,10 +3319,10 @@ pub const Renderer = struct {
         self.setActiveUnit(0);
     }
 
-    fn submitText(self: *Renderer, first: usize, end: usize) void {
+    fn submitText(self: *Renderer, base: usize, first: usize, end: usize) void {
         const atlas = self.text_atlas orelse return;
         self.bindTextureUnit(0, atlas.tex_id);
-        self.drawInstanced(text_mod.GlyphInstance, self.prog_text, self.text_vao, first * @sizeOf(text_mod.GlyphInstance), end - first);
+        self.drawInstanced(text_mod.GlyphInstance, self.prog_text, self.text_vao, base + first * @sizeOf(text_mod.GlyphInstance), end - first);
         self.text_draws += 1;
     }
 
