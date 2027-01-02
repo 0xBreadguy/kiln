@@ -881,6 +881,7 @@ pub const Renderer = struct {
     bound_vao: gl.GLuint = 0,
     /// `GL_TEXTURE_2D` binding per unit: 0 = text atlas / viewport blit, 1..8 = image slots.
     bound_tex: [TEXTURE_UNITS]?gl.GLuint = @splat(null),
+    bound_tex_delete_epoch: u64 = 0,
     active_unit: usize = 0,
     blend_enabled: bool = false,
     /// Current blend function: premultiplied, straight alpha, or unknown after consumer GL code.
@@ -3423,10 +3424,18 @@ pub const Renderer = struct {
         self.image_draws += 1;
     }
 
-    /// Binds `tex[i]` to unit `1 + i`, then leaves unit 0 active so texture uploads and the atlas
-    /// never land on an image slot.
+    /// Binds `tex[i]` to unit `1 + i`, pads any remaining `uTex[0..7]` slots with `tex[0]` when
+    /// `tex.len > 0` so OpenGL 4.1 Core never validates unbound samplers as unloadable, and leaves
+    /// unit 0 active so texture uploads and the atlas never land on an image slot.
     fn bindImageUnits(self: *Renderer, tex: []const gl.GLuint) void {
+        if (self.bound_tex_delete_epoch != self.textures.delete_epoch) {
+            @memset(self.bound_tex[1..], null);
+            self.bound_tex_delete_epoch = self.textures.delete_epoch;
+        }
         for (tex, 1..) |id, unit| self.bindTextureUnit(unit, id);
+        if (tex.len > 0) {
+            for (tex.len..IMAGE_SLOTS) |i| self.bindTextureUnit(1 + i, tex[0]);
+        }
         self.setActiveUnit(0);
     }
 

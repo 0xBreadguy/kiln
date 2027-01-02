@@ -32,13 +32,68 @@ pub const CustomToolHandler = *const fn (
     out: *std.Io.Writer,
 ) anyerror!void;
 
+/// Optional structured output passed to `CustomTool.rich_handler` so domain tools can attach an
+/// inline `image/png` MCP block alongside their text payload without parsing arbitrary JSON paths.
+pub const CustomToolOutput = struct {
+    text: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    inline_png_bytes: ?[]u8 = null,
+    inline_capture_rel: ?[]u8 = null,
+
+    pub fn deinit(self: *CustomToolOutput) void {
+        if (self.inline_png_bytes) |b| self.allocator.free(b);
+        if (self.inline_capture_rel) |p| self.allocator.free(p);
+        self.inline_png_bytes = null;
+        self.inline_capture_rel = null;
+    }
+
+    /// Attaches trusted PNG bytes to be base64-encoded as an MCP `image/png` block.
+    /// Replaces any previously attached image.
+    pub fn attachPngBytes(self: *CustomToolOutput, png_bytes: []const u8) error{OutOfMemory}!void {
+        const copy = try self.allocator.dupe(u8, png_bytes);
+        self.deinit();
+        self.inline_png_bytes = copy;
+    }
+
+    /// Attaches a PNG relative to `ServerConfig.capture_dir`, read through the same strict
+    /// symlink-jailed reader used by `kiln_snapshot` / `kiln_export_frame`.
+    pub fn attachCapturePng(self: *CustomToolOutput, rel_path: []const u8) error{OutOfMemory}!void {
+        const copy = try self.allocator.dupe(u8, rel_path);
+        self.deinit();
+        self.inline_capture_rel = copy;
+    }
+};
+
+pub const CustomToolHandlerWithOutput = *const fn (
+    ctx: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    args_json: []const u8,
+    out: *CustomToolOutput,
+) anyerror!void;
+
+fn unusedCustomToolHandler(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, _: *std.Io.Writer) anyerror!void {
+    return error.InvalidConfig;
+}
+
 pub const CustomTool = struct {
     name: []const u8,
     description: []const u8,
     /// Raw JSON Schema object string for MCP `inputSchema` (e.g. `{"type":"object","properties":{}}`).
     input_schema: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
     ctx: ?*anyopaque = null,
-    handler: CustomToolHandler,
+    handler: CustomToolHandler = unusedCustomToolHandler,
+    /// Optional structured handler that can attach an inline `image/png` block via
+    /// `CustomToolOutput.attachPngBytes` or `attachCapturePng`. Preferred over `handler` when non-null.
+    rich_handler: ?CustomToolHandlerWithOutput = null,
+};
+
+/// Controls which optional GPU-backed built-in tools are advertised in `tools/list` and accepted
+/// by `tools/call`. Defaults to all enabled for backward compatibility; CPU-only hosts can set
+/// unsupported flags to `false` so agents never see tools that always return `*_unsupported`.
+pub const BuiltinCapabilities = struct {
+    export_frame: bool = true,
+    explain: bool = true,
+    verify_paint: bool = true,
 };
 
 pub const Transport = union(enum) {
@@ -71,6 +126,8 @@ pub const ServerConfig = struct {
     custom_tools: []const CustomTool = &.{},
     /// Trusted capture directory used to read jailed PNG files when `inline_image` is true.
     capture_dir: ?[]const u8 = null,
+    /// Optional capability gates hiding unsupported GPU built-in tools from `tools/list`.
+    capabilities: BuiltinCapabilities = .{},
 };
 
 const BuiltinOp = enum { snapshot, act, seek, resize, export_frame, query, wait, assert, explain, verify_paint };
@@ -219,8 +276,12 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
     .{
         .name = "kiln_verify_paint",
         .op = .verify_paint,
-        .description = "Run the backend paint-contract check for the current frame. Returns verify_paint_unsupported when the backend has no GPU paint hook.",
-        .schema = "{\"type\":\"object\",\"properties\":{}}",
+        .description = "Run the backend paint-contract check for the current frame with optional contrast/clip thresholds. Returns verify_paint_unsupported when the backend has no GPU paint hook.",
+        .schema = "{\"type\":\"object\",\"properties\":{" ++
+            "\"min_contrast\":{\"type\":\"number\",\"minimum\":1,\"maximum\":21,\"description\":\"Minimum WCAG contrast ratio for text (default 3.0).\"}," ++
+            "\"min_body_contrast\":{\"type\":\"number\",\"minimum\":1,\"maximum\":21,\"description\":\"Optional stricter WCAG contrast ratio for role=text body copy (e.g. 4.5).\"}," ++
+            "\"max_clipped\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Maximum clipped area share before flagging unexpected_clip (default 0.1).\"}" ++
+            "}}",
     },
 };
 
@@ -357,11 +418,21 @@ pub const McpServer = struct {
         }
         for (self.cfg.custom_tools, 0..) |tool, i| {
             if (tool.name.len == 0 or findBuiltinTool(tool.name) != null) return error.InvalidConfig;
+            if (tool.rich_handler == null and tool.handler == &unusedCustomToolHandler) return error.InvalidConfig;
             for (self.cfg.custom_tools[0..i]) |previous| {
                 if (std.mem.eql(u8, previous.name, tool.name)) return error.InvalidConfig;
             }
         }
         return max_line_bytes;
+    }
+
+    fn builtinEnabled(self: *const McpServer, op: BuiltinOp) bool {
+        return switch (op) {
+            .export_frame => self.cfg.capabilities.export_frame,
+            .explain => self.cfg.capabilities.explain,
+            .verify_paint => self.cfg.capabilities.verify_paint,
+            else => true,
+        };
     }
 
     /// Processes a single JSON-RPC 2.0 request line, writing the response line to `writer`.
@@ -420,7 +491,9 @@ pub const McpServer = struct {
         }
         try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":[", .{id_raw});
         var first = true;
-        for (BUILTIN_TOOLS) |t| try writeToolEntry(writer, &first, t.name, t.description, t.schema, false);
+        for (BUILTIN_TOOLS) |t| {
+            if (self.builtinEnabled(t.op)) try writeToolEntry(writer, &first, t.name, t.description, t.schema, false);
+        }
         for (self.cfg.custom_tools) |t| try writeToolEntry(writer, &first, t.name, t.description, t.input_schema, true);
         try writer.writeAll("]}}\n");
     }
@@ -434,6 +507,7 @@ pub const McpServer = struct {
         defer call.deinit(self.allocator);
 
         if (findBuiltinTool(call.name)) |bt| {
+            if (!self.builtinEnabled(bt.op)) return writeJsonRpcError(writer, id_raw, -32602, "Unknown tool");
             const built = buildKilnOpCommand(self.allocator, bt.op, call.args_raw) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return writeJsonRpcError(writer, id_raw, -32602, "Invalid tool arguments"),
@@ -453,8 +527,13 @@ pub const McpServer = struct {
     fn runLocalTool(self: *McpServer, custom: ?CustomTool, input: []const u8, id_raw: []const u8, writer: *std.Io.Writer, inline_image: bool) !void {
         var out: ToolOutput = .{ .allocator = self.allocator, .limit = self.cfg.max_line_bytes };
         defer self.allocator.free(out.writer.buffer);
+        var rich_out: CustomToolOutput = .{ .text = &out.writer, .allocator = self.allocator };
+        defer rich_out.deinit();
         const result = if (custom) |ct|
-            ct.handler(ct.ctx, self.allocator, input, &out.writer)
+            if (ct.rich_handler) |rh|
+                rh(ct.ctx, self.allocator, input, &rich_out)
+            else
+                ct.handler(ct.ctx, self.allocator, input, &out.writer)
         else blk: {
             const ip = self.cfg.transport.in_process;
             break :blk ip.handle(ip.ctx, input, &out.writer);
@@ -465,7 +544,25 @@ pub const McpServer = struct {
                 return writeToolResult(writer, id_raw, raw, true);
             return writeToolResult(writer, id_raw, @errorName(err), true);
         };
+        if (rich_out.inline_png_bytes != null or rich_out.inline_capture_rel != null) {
+            return self.writeRichToolResult(writer, id_raw, raw, &rich_out);
+        }
         return self.writeTrimmedToolResult(writer, id_raw, raw, inline_image);
+    }
+
+    fn writeRichToolResult(self: *const McpServer, writer: *std.Io.Writer, id_raw: []const u8, raw: []const u8, rich: *const CustomToolOutput) !void {
+        const trimmed = std.mem.trimEnd(u8, raw, "\r\n");
+        const is_err = try jsonPayloadHasOkFalse(self.allocator, trimmed);
+        if (is_err) return writeToolResult(writer, id_raw, trimmed, true);
+        if (rich.inline_png_bytes) |png_bytes| {
+            if (png_bytes.len > MAX_INLINE_PNG_BYTES) return writeToolResult(writer, id_raw, "inline_image_too_large", true);
+            if (!hasValidPngSignature(png_bytes)) return writeToolResult(writer, id_raw, "InvalidPngSignature", true);
+            return writeToolResultWithImage(self.allocator, writer, id_raw, trimmed, png_bytes, self.cfg.max_line_bytes);
+        }
+        const rel = rich.inline_capture_rel.?;
+        const png_bytes = self.readInlinePng(rel) catch |err| return writeToolResult(writer, id_raw, @errorName(err), true);
+        defer self.allocator.free(png_bytes);
+        return writeToolResultWithImage(self.allocator, writer, id_raw, trimmed, png_bytes, self.cfg.max_line_bytes);
     }
 
     fn writeTrimmedToolResult(self: *const McpServer, writer: *std.Io.Writer, id_raw: []const u8, raw: []const u8, inline_image: bool) !void {
@@ -489,7 +586,7 @@ pub const McpServer = struct {
         defer dir.close(io);
         const bytes = try kiln.headless.png.readBytesStrictInDir(self.allocator, dir, rel_path, MAX_INLINE_PNG_BYTES);
         errdefer self.allocator.free(bytes);
-        if (bytes.len < 8 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return error.InvalidPngSignature;
+        if (!hasValidPngSignature(bytes)) return error.InvalidPngSignature;
         return bytes;
     }
 
@@ -685,7 +782,7 @@ fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []c
     return .{ .cmd = cmd, .inline_image = inline_image };
 }
 
-const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes, inline_image, role, id_prefix, visible, occluded, disabled, focused, limit, until, exists, label, x, y };
+const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes, inline_image, role, id_prefix, visible, occluded, disabled, focused, limit, until, exists, label, x, y, min_contrast, min_body_contrast, max_clipped };
 const ArgError = cursor_mod.Error || error{InvalidArguments};
 
 fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
@@ -709,6 +806,7 @@ fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
         .value => op == .act or op == .wait or op == .assert,
         .text => op == .act or op == .query,
         .x, .y => op == .explain,
+        .min_contrast, .min_body_contrast, .max_clipped => op == .verify_paint,
         else => op == .act,
     };
 }
@@ -774,6 +872,8 @@ fn readArgument(cur: *cursor_mod.Cursor, field: ArgField, nested: bool, args: *A
         .width => args.width = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
         .height => args.height = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
         .x, .y => _ = try readNumber(cur, true, 0, limits.MAX_VIEWPORT_DIM),
+        .min_contrast, .min_body_contrast => _ = try readNumber(cur, false, 1.0, 21.0),
+        .max_clipped => _ = try readNumber(cur, false, 0.0, 1.0),
         .time_ms => _ = try readNumber(cur, false, 0, std.math.floatMax(f64)),
         .dpr => _ = try readNumber(cur, false, limits.MIN_VIEWPORT_DPR, limits.MAX_VIEWPORT_DPR),
         .delta, .dx, .dy => _ = try readNumber(cur, false, -limits.MAX_ACTION_DELTA, limits.MAX_ACTION_DELTA),
@@ -948,19 +1048,70 @@ fn writeToolResult(writer: *std.Io.Writer, id_raw: []const u8, text: []const u8,
     try writer.print("}}],\"isError\":{}}}}}\n", .{is_error});
 }
 
+fn hasValidPngSignature(bytes: []const u8) bool {
+    return bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n");
+}
+
+fn escapedAsciiLen(b: u8) usize {
+    return switch (b) {
+        '"', '\\', '\x08', '\x0c', '\n', '\r', '\t' => 2,
+        0x00...0x07, 0x0b, 0x0e...0x1f => 6,
+        else => 1,
+    };
+}
+
+/// Exact byte length written by `writeJsonStringUtf8Safe(writer, s)` (including quotes).
+fn jsonStringEncodedLenUtf8Safe(s: []const u8) usize {
+    var total: usize = 2;
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b < 0x80) {
+            total += escapedAsciiLen(b);
+            i += 1;
+        } else if (std.unicode.utf8ByteSequenceLength(b)) |seq_len| {
+            if (i + seq_len <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + seq_len])) {
+                total += seq_len;
+                i += seq_len;
+            } else {
+                total += "\u{FFFD}".len;
+                i += 1;
+            }
+        } else |_| {
+            total += "\u{FFFD}".len;
+            i += 1;
+        }
+    }
+    return total;
+}
+
+const IMAGE_RESULT_PREFIX_1 = "{\"jsonrpc\":\"2.0\",\"id\":";
+const IMAGE_RESULT_PREFIX_2 = ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":";
+const IMAGE_RESULT_MID = "},{\"type\":\"image\",\"data\":\"";
+const IMAGE_RESULT_SUFFIX = "\",\"mimeType\":\"image/png\"}],\"isError\":false}}";
+
+fn inlineImageResponseLineLen(id_raw: []const u8, text: []const u8, png_len: usize) usize {
+    const fixed = IMAGE_RESULT_PREFIX_1.len + IMAGE_RESULT_PREFIX_2.len + IMAGE_RESULT_MID.len + IMAGE_RESULT_SUFFIX.len;
+    const enc_len = std.base64.standard.Encoder.calcSize(png_len);
+    return fixed +| id_raw.len +| jsonStringEncodedLenUtf8Safe(text) +| enc_len;
+}
+
 fn writeToolResultWithImage(allocator: std.mem.Allocator, writer: *std.Io.Writer, id_raw: []const u8, text: []const u8, png_bytes: []const u8, max_line_bytes: usize) !void {
-    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
-    if (enc_len + text.len + 160 > max_line_bytes) {
+    if (inlineImageResponseLineLen(id_raw, text, png_bytes.len) > max_line_bytes) {
         return writeToolResult(writer, id_raw, "inline_image_too_large", true);
     }
+    const enc_len = std.base64.standard.Encoder.calcSize(png_bytes.len);
     const encoded = try allocator.alloc(u8, enc_len);
     defer allocator.free(encoded);
     _ = std.base64.standard.Encoder.encode(encoded, png_bytes);
-    try writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":", .{id_raw});
+    try writer.writeAll(IMAGE_RESULT_PREFIX_1);
+    try writer.writeAll(id_raw);
+    try writer.writeAll(IMAGE_RESULT_PREFIX_2);
     try writeJsonStringUtf8Safe(writer, text);
-    try writer.writeAll("},{\"type\":\"image\",\"data\":\"");
+    try writer.writeAll(IMAGE_RESULT_MID);
     try writer.writeAll(encoded);
-    try writer.writeAll("\",\"mimeType\":\"image/png\"}],\"isError\":false}}\n");
+    try writer.writeAll(IMAGE_RESULT_SUFFIX);
+    try writer.writeByte('\n');
 }
 
 fn writeJsonRpcError(writer: *std.Io.Writer, id_raw: ?[]const u8, code: i32, message: []const u8) !void {
@@ -2656,4 +2807,110 @@ test "McpServer exposes kiln_explain and kiln_verify_paint" {
     out.clearRetainingCapacity();
     try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_verify_paint\",\"arguments\":{}}}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "verify_paint_unsupported") != null);
+
+    // Capability gates hide unsupported GPU built-ins from tools/list and reject calls.
+    var mcp_cpu = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &drv, .handle = App.handle } },
+        .max_line_bytes = 64 * 1024,
+        .capabilities = .{ .export_frame = false, .explain = false, .verify_paint = false },
+    });
+    out.clearRetainingCapacity();
+    try mcp_cpu.processLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "kiln_export_frame") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "kiln_explain") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "kiln_verify_paint") == null);
+    out.clearRetainingCapacity();
+    try mcp_cpu.processLine("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_explain\",\"arguments\":{\"x\":1,\"y\":1}}}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "Unknown tool") != null);
+
+    // kiln_verify_paint forwards valid threshold args and rejects out-of-range thresholds.
+    const vp_cmd = try buildKilnOpCommand(std.testing.allocator, .verify_paint, "{\"min_contrast\":3.5,\"min_body_contrast\":4.5,\"max_clipped\":0.2}");
+    defer std.testing.allocator.free(vp_cmd.cmd);
+    try std.testing.expect(std.mem.find(u8, vp_cmd.cmd, "\"min_body_contrast\":4.5") != null);
+    try std.testing.expectError(error.InvalidArguments, buildKilnOpCommand(std.testing.allocator, .verify_paint, "{\"min_contrast\":0.5}"));
+    try std.testing.expectError(error.InvalidArguments, buildKilnOpCommand(std.testing.allocator, .verify_paint, "{\"max_clipped\":1.5}"));
+}
+
+test "McpServer rich CustomTool inline PNG and exact preflight line-size check" {
+    const rgba = [_]u8{ 0x11, 0x22, 0x33, 0xff };
+    const png = try kiln.headless.png.encodePng(std.testing.allocator, 1, 1, &rgba);
+    defer std.testing.allocator.free(png);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sheet.png", .data = png });
+    const dir_abs = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir_abs);
+
+    const Handlers = struct {
+        fn nop(_: *anyopaque, _: []const u8, w: *std.Io.Writer) anyerror!void {
+            try w.writeAll("{\"ok\":true}\n");
+        }
+        fn bytesTool(raw: ?*anyopaque, _: std.mem.Allocator, _: []const u8, out: *CustomToolOutput) anyerror!void {
+            const img: *const []const u8 = @ptrCast(@alignCast(raw.?));
+            try out.text.writeAll("{\"ok\":true,\"note\":\"a\\\"b\\nc\\x01\"}");
+            try out.attachPngBytes(img.*);
+        }
+        fn badBytesTool(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, out: *CustomToolOutput) anyerror!void {
+            try out.text.writeAll("{\"ok\":true}");
+            try out.attachPngBytes("not-a-png-file");
+        }
+        fn pathTool(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8, out: *CustomToolOutput) anyerror!void {
+            try out.text.writeAll("{\"ok\":true,\"out_path\":\"sheet.png\"}");
+            try out.attachCapturePng("sheet.png");
+        }
+    };
+    var dummy: u8 = 0;
+    const png_slice: []const u8 = png;
+    const custom_tools = [_]CustomTool{
+        .{ .name = "render_bytes", .description = "Return PNG bytes", .ctx = @ptrCast(@constCast(&png_slice)), .rich_handler = Handlers.bytesTool },
+        .{ .name = "render_bad", .description = "Return bad PNG", .rich_handler = Handlers.badBytesTool },
+        .{ .name = "render_path", .description = "Return jailed PNG", .rich_handler = Handlers.pathTool },
+    };
+
+    const long_id = "\"request-id-with-extra-length-0123456789abcdef0123456789abcdef\"";
+    const payload = "{\"ok\":true,\"note\":\"a\\\"b\\nc\\x01\"}";
+    const exact_len = inlineImageResponseLineLen(long_id, payload, png.len);
+
+    // Exact-fit limit succeeds and actual serialized line (minus '\n') equals exact_len.
+    var mcp_fit = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Handlers.nop } },
+        .custom_tools = &custom_tools,
+        .capture_dir = dir_abs,
+        .max_line_bytes = exact_len,
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const req = try std.fmt.allocPrint(std.testing.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"tools/call\",\"params\":{{\"name\":\"render_bytes\",\"arguments\":{{}}}}}}", .{long_id});
+    defer std.testing.allocator.free(req);
+    try mcp_fit.processLine(req, &out.writer);
+    try std.testing.expectEqual(exact_len + 1, out.written().len);
+    var parsed = try parseTestJsonRpcLine(out.written());
+    defer parsed.deinit();
+    const content = parsed.value.object.get("result").?.object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), content.len);
+    try std.testing.expectEqualStrings("image/png", content[1].object.get("mimeType").?.string);
+
+    // One byte tighter must fail closed with inline_image_too_large instead of overflowing.
+    var mcp_tight = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &dummy, .handle = Handlers.nop } },
+        .custom_tools = &custom_tools,
+        .capture_dir = dir_abs,
+        .max_line_bytes = exact_len - 1,
+    });
+    out.clearRetainingCapacity();
+    try mcp_tight.processLine(req, &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "inline_image_too_large") != null);
+
+    // Invalid PNG bytes fail closed; jailed capture_rel_path succeeds.
+    out.clearRetainingCapacity();
+    try mcp_fit.processLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"render_bad\",\"arguments\":{}}}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "InvalidPngSignature") != null);
+
+    out.clearRetainingCapacity();
+    try mcp_fit.processLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"render_path\",\"arguments\":{}}}", &out.writer);
+    var parsed_path = try parseTestJsonRpcLine(out.written());
+    defer parsed_path.deinit();
+    try std.testing.expect(!parsed_path.value.object.get("result").?.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(usize, 2), parsed_path.value.object.get("result").?.object.get("content").?.array.items.len);
 }

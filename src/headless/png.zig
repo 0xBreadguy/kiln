@@ -1989,6 +1989,12 @@ fn decodeFilteredToRgba(allocator: std.mem.Allocator, raw: []const u8, chunks: *
 }
 
 /// Decodes a standard 8-bit non-interlaced PNG into packed top-down RGBA8.
+///
+/// Supported formats and limits:
+/// - Color types: 0 (grayscale), 2 (RGB), 3 (indexed palette), 4 (gray+alpha), 6 (RGBA), plus `tRNS`.
+/// - Rejects 1/2/4/16-bit depths, Adam7 interlacing, and unknown critical chunks with `error.UnsupportedPng`.
+/// - Rejects dimensions above `8192` or total pixels above `8192 * 4320` with `error.InvalidDimensions`.
+/// - Ignores ancillary color-management chunks (`gAMA`, `cHRM`, `sRGB`, `iCCP`); returns raw 8-bit channels.
 pub fn decodePng(allocator: std.mem.Allocator, png_bytes: []const u8) !DecodedPng {
     var chunks = try parsePngChunks(allocator, png_bytes);
     defer chunks.deinit(allocator);

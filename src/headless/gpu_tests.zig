@@ -3156,3 +3156,86 @@ test "setElementGroup propagates through non-clip containers to borders, text, n
     }
     try std.testing.expect(covered_moved);
 }
+
+test "HeadlessDriver verify_paint honors min_body_contrast and reports explain/verify_paint capabilities" {
+    const cl = kiln.layout.clay;
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *cl.LayoutContext, sem: *kiln.layout.semantics.SemanticTree) void {
+            const label = cl.id("body.note");
+            cl.openElement(.{
+                .id = cl.id("root"),
+                .layout = .{ .sizing = .{ .width = cl.sizingGrow(), .height = cl.sizingGrow() }, .padding = cl.paddingAll(12) },
+                .backgroundColor = .{ .r = 20, .g = 20, .b = 20, .a = 255 },
+            });
+            cl.openElement(.{
+                .id = label,
+                .layout = .{ .sizing = .{ .width = cl.sizingFixed(140), .height = cl.sizingFixed(24) } },
+            });
+            // ~3.5:1 contrast against rgb(20,20,20): passes default 3.0, fails body 4.5.
+            cl.text("Body copy", .{ .fontId = 0, .fontSize = 16, .textColor = .{ .r = 108, .g = 108, .b = 108, .a = 255 } });
+            sem.annotate(label, .{ .id = "body.note", .role = .text, .label = "Body copy" });
+            cl.closeElement();
+            cl.closeElement();
+        }
+    };
+    var dummy: u8 = 0;
+    var drv = try kiln.headless.driver.HeadlessDriver.init(std.testing.allocator, .{
+        .width = 200,
+        .height = 80,
+    }, DEMO_ATLAS, .{
+        .ctx = &dummy,
+        .update = App.update,
+        .layout = App.layout,
+    });
+    defer drv.deinit();
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try drv.handleCommandJson("{\"op\":\"snapshot\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"explain\":true,\"verify_paint\":true") != null);
+
+    out.clearRetainingCapacity();
+    try drv.handleCommandJson("{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":true") != null);
+
+    out.clearRetainingCapacity();
+    try drv.handleCommandJson("{\"op\":\"verify_paint\",\"min_body_contrast\":4.5}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":false") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"kind\":\"low_contrast\"") != null);
+}
+
+test "bindImageUnits pads unused uTex[0..7] slots and invalidates bindings after texture deletion" {
+    var rig = try PixelRig.init(64, 64, 1.0, null);
+    defer rig.deinit();
+    const r = rig.r;
+    const t1 = try r.textures.uploadRgba("slot_a", 1, 1, &.{ 255, 0, 0, 255 }, .{ .mipmaps = false });
+    var img = custom_mod.Image{ .key = "slot_a" };
+    var cmd = testCmdAt(clay_c.CLAY_RENDER_COMMAND_TYPE_IMAGE, 4, 4, 16, 16);
+    cmd.renderData = .{ .image = .{ .imageData = &img } };
+    var cmds = [_]clay_c.Clay_RenderCommand{cmd};
+    rig.draw(&cmds, 1.0);
+
+    for (1..9) |unit| {
+        gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
+        var bound: gl.GLint = 0;
+        gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &bound);
+        try std.testing.expectEqual(@as(gl.GLint, @intCast(t1.tex_id)), bound);
+    }
+    gl.glActiveTexture(gl.GL_TEXTURE0);
+
+    // Replacing/deleting the texture increments delete_epoch and rebinds all 8 slots to the new live texture.
+    r.textures.remove("slot_a", true);
+    const t2 = try r.textures.uploadRgba("slot_a", 1, 1, &.{ 0, 255, 0, 255 }, .{ .mipmaps = false });
+    rig.draw(&cmds, 1.0);
+    for (1..9) |unit| {
+        gl.glActiveTexture(@as(gl.GLenum, gl.GL_TEXTURE0) + @as(gl.GLenum, @intCast(unit)));
+        var bound: gl.GLint = 0;
+        gl.glGetIntegerv(gl.GL_TEXTURE_BINDING_2D, &bound);
+        try std.testing.expectEqual(@as(gl.GLint, @intCast(t2.tex_id)), bound);
+    }
+    gl.glActiveTexture(gl.GL_TEXTURE0);
+    try std.testing.expect(rig.px(12, 12)[1] > 200 and rig.px(12, 12)[0] < 40);
+}

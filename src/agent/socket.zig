@@ -418,13 +418,36 @@ pub const LiveSocketServer = struct {
     /// for up to `max_rounds - 1` additional write-only rounds (default 16 when `max_rounds == 0`)
     /// while `hasPendingWrites()` is true and writes make forward progress.
     pub fn pollDrain(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks, max_rounds: usize) usize {
-        const rounds = if (max_rounds == 0) 16 else max_rounds;
         const handled = self.pollOnce(session, backend);
+        self.drainPendingWrites(max_rounds);
+        return handled;
+    }
+
+    /// Non-blocking pump for custom NDJSON handlers: processes incoming commands once, then flushes
+    /// pending outbound writes for up to `max_rounds - 1` additional write-only rounds.
+    pub fn pollDrainWithHandler(
+        self: *LiveSocketServer,
+        ctx: anytype,
+        comptime handle: fn (@TypeOf(ctx), []const u8, *std.Io.Writer) anyerror!void,
+        max_rounds: usize,
+    ) usize {
+        const handled = self.pollOnceWithHandler(ctx, handle);
+        self.drainPendingWrites(max_rounds);
+        return handled;
+    }
+
+    /// Applies `self.max_ticks_per_command` (when non-zero) to `session`.
+    /// Useful when a custom socket handler delegates built-in ops to an `AgentSession`.
+    pub fn applyTickBudget(self: *const LiveSocketServer, session: *session_mod.AgentSession) void {
+        if (self.max_ticks_per_command != 0) session.setMaxTicksPerCommand(self.max_ticks_per_command);
+    }
+
+    fn drainPendingWrites(self: *LiveSocketServer, max_rounds: usize) void {
+        const rounds = if (max_rounds == 0) 16 else max_rounds;
         var i: usize = 1;
         while (self.hasPendingWrites() and i < rounds) : (i += 1) {
             if (!self.flushPendingWritesOnce()) break;
         }
-        return handled;
     }
 
     fn flushPendingWritesOnce(self: *LiveSocketServer) bool {
@@ -461,7 +484,7 @@ pub const LiveSocketServer = struct {
     /// Non-blocking single-frame pump hooked directly into an `AgentSession`.
     /// Returns the number of NDJSON commands processed during this poll.
     pub fn pollOnce(self: *LiveSocketServer, session: *session_mod.AgentSession, backend: session_mod.BackendHooks) usize {
-        if (self.max_ticks_per_command != 0) session.setMaxTicksPerCommand(self.max_ticks_per_command);
+        self.applyTickBudget(session);
         const Ctx = struct {
             session: *session_mod.AgentSession,
             backend: session_mod.BackendHooks,

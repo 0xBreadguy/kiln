@@ -54,7 +54,7 @@ type Reply = {
   failed_step?: number;
   snapshot?: Snapshot;
   nodes?: Snapshot["nodes"];
-  capabilities?: { events: boolean; actions: boolean; capture: boolean; probe: boolean; scroll_into_view: boolean };
+  capabilities?: { events: boolean; actions: boolean; capture: boolean; probe: boolean; scroll_into_view: boolean; explain: boolean; verify_paint: boolean };
 };
 
 // The .tear.ts runner owns choices/check. Send the native host tear's v4 frames,
@@ -180,7 +180,7 @@ export default test<Command, State, { kiln: typeof kiln }>({
     }
     if (cmd.op === "snapshot") {
       expect(reply.capabilities, "capabilities-present").toEqual({
-        events: true, actions: true, capture: false, probe: false, scroll_into_view: true,
+        events: true, actions: true, capture: false, probe: false, scroll_into_view: true, explain: false, verify_paint: false,
       });
     }
     if (cmd.op === "act" || cmd.op === "seek" || cmd.op === "sync_clock" || cmd.op === "wait") {

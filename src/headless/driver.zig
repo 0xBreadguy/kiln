@@ -291,6 +291,7 @@ pub const HeadlessDriver = struct {
             .current_record_ordinal = recordOrdinalCb,
             .explain_pixel = explainPixelCb,
             .verify_paint = verifyPaintCb,
+            .verify_paint_with_options = verifyPaintWithOptionsCb,
         };
     }
 
@@ -305,11 +306,18 @@ pub const HeadlessDriver = struct {
     }
 
     fn verifyPaintCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        return verifyPaintWithOptionsCb(raw, sem, .{}, writer);
+    }
+
+    fn verifyPaintWithOptionsCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, params: session_mod.VerifyPaintParams, writer: *std.Io.Writer) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);
         self.applyFrameMasks(rgba, sem);
         var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{
+            .min_contrast = params.min_contrast orelse 3.0,
+            .min_body_contrast = params.min_body_contrast,
+            .max_clipped = params.max_clipped orelse 0.1,
             .framebuffer = .{
                 .rgba = rgba,
                 .width = self.egl.width,
