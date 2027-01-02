@@ -242,5 +242,8 @@ jobs:
       - name: Headless CGL GPU verification + SDL3 demo link (ReleaseFast)
         run: zig build -Doptimize=ReleaseFast demo -- --verify-headless
 
+      - name: Interactive SDL3 + kiln-agent live MCP starter build (ReleaseFast)
+        run: zig build -Doptimize=ReleaseFast build-live-demo
+
       - name: Benchmark & correctness gates (ReleaseFast, CGL)
         run: zig build -Doptimize=ReleaseFast bench

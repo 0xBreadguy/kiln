@@ -116,7 +116,7 @@ zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to
 Fetch a tagged release into `build.zig.zon`:
 
 ```bash
-zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.2.0
+zig fetch --save git+https://github.com/0xBreadguy/kiln#v1.3.0
 ```
 
 Or point to a local checkout in `build.zig.zon`:
@@ -172,13 +172,13 @@ Starter examples and consumer agent guidance:
 
 **Android NDK (API < 29):** For Android targets, `build.zig` automatically compiles `deps/clay_impl.c` with `-femulated-tls`, `-U__ANDROID_API__ -D__ANDROID_API__=<api>` (default `28`, overridable via `-Dandroid_api_level` or the target triple), and `-mfloat-abi=softfp` on `arm-linux-androideabi`. Attach your NDK sysroot via `setLibCFile(...)` on your root artifact. Note that Zig `0.17.1` emits Zig-side `threadlocal` globals (including `std.Thread.getCurrentId()`, `std.Io.Threaded`, default panic/log handlers, and `kiln.pool`) as native ELF TLS rather than emulated TLS, which bionic refuses to load into a `-shared` library below API 29 — build in release modes with TLS-free panic/log handlers and avoid `kiln.pool` / `kiln.headless.png`. The layout, text atlas, and renderer path (including the `glProgramBinary` disk cache) is TLS-free; CI links it into an API 28 `-shared -z defs` object on aarch64 and armv7a and fails on any TLS section, TLS relocation, `PT_TLS` segment, or `__tls_get_addr` import.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1` font pipeline, and headless NDJSON wire schema.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the package layout, renderer and viewport contracts, `KLA1`/`KLA2` font & shape atlas pipeline, `KTR1` trace format, and headless NDJSON wire schema.
 
 ## Stability & versioning
 
 From `v1.0.0`, Kiln follows [Semantic Versioning](https://semver.org) for its stable surface: breaking changes require a new major version, and additive changes ship in minor releases.
 
-- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations from `v1.0.0`, and `kiln-agent` (including its live socket protocol and built-in `kiln_*` MCP tool names and schemas) from `v1.2.0` (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract and `KLA1` atlas format described in [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Stable:** the `kiln`, `kiln-core`, and `kiln-behaviors` modules and their public declarations from `v1.0.0`, and `kiln-agent` (including its live socket protocol and built-in `kiln_*` MCP tool names and schemas) from `v1.2.0` (except the escape hatches below); the `build.zig` consumer helpers (`addBakeAtlasStep`, `linkDesktop`, `linkHeadless`) and the published module and artifact names; and the headless NDJSON wire contract, `KLA1`/`KLA2` atlas formats, and `KTR1` trace format described in [ARCHITECTURE.md](ARCHITECTURE.md).
 - **Escape hatches:** `kiln.layout.clay`, `kiln.gfx.gl`, and `kiln.host.sdl3` are thin bindings that track upstream Clay, OpenGL, and SDL3. Use them freely, but they are not semver-covered and may change when those dependencies do.
 - **Internal:** the `KSH1` program-binary cache format, Kiln's packed GPU instance layouts, and source file paths under `src/` are implementation details.
 - **Zig toolchain:** raising `minimum_zig_version` ships as a minor release and is called out in the release notes.

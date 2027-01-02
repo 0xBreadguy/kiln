@@ -256,6 +256,20 @@ extern fn kiln_clay_fill_paint_ranks(out_ids: [*]u32, out_ranks: [*]u32, capacit
 extern fn kiln_clay_fill_parents(out_parents: [*]u32, capacity: i32) callconv(.c) i32;
 extern fn kiln_clay_point_hits_element(elem_id: u32, x: f32, y: f32) callconv(.c) bool;
 extern fn kiln_clay_point_hits_element_ex(elem_id: u32, x: f32, y: f32, check_target_clip: bool) callconv(.c) bool;
+extern fn kiln_clay_fill_command_groups(
+    cmds: [*]const c.Clay_RenderCommand,
+    cmd_count: i32,
+    tag_ids: [*]const u32,
+    tag_groups: [*]const u8,
+    tag_count: i32,
+    scratch_parents: [*]u32,
+    scratch_elem_groups: [*]u8,
+    elem_cap: i32,
+    scratch_map_keys: [*]u32,
+    scratch_map_vals: [*]u8,
+    map_cap: i32,
+    out_cmd_groups: [*]u8,
+) callconv(.c) i32;
 extern fn kiln_clay_resolve_element_box(
     elem_id: u32,
     out_x: *f32,
@@ -586,6 +600,46 @@ pub const LayoutContext = struct {
         return kiln_clay_point_hits_element_ex(elem_id, x, y, false);
     }
 };
+
+/// Element count of the current thread's active Clay context (0 when none is current).
+pub fn currentElementCount() usize {
+    const count = kiln_clay_element_count();
+    return if (count > 0) @intCast(count) else 0;
+}
+
+/// Propagates `tag_ids`/`tag_groups` through the current Clay context's element tree into
+/// `out_cmd_groups` when `cmds` is that context's live render-command array. Returns the
+/// number of entries written, `0` when `cmds` is synthetic or no tag matched, or `-1` when
+/// caller scratch buffers need to grow.
+pub fn fillCommandGroups(
+    cmds: []const c.Clay_RenderCommand,
+    tag_ids: []const u32,
+    tag_groups: []const u8,
+    scratch_parents: []u32,
+    scratch_elem_groups: []u8,
+    scratch_map_keys: []u32,
+    scratch_map_vals: []u8,
+    out_cmd_groups: []u8,
+) i32 {
+    if (cmds.len == 0 or tag_ids.len == 0 or tag_ids.len != tag_groups.len or out_cmd_groups.len < cmds.len) return 0;
+    const elem_cap = @min(scratch_parents.len, scratch_elem_groups.len);
+    const map_cap = @min(scratch_map_keys.len, scratch_map_vals.len);
+    if (elem_cap == 0 or map_cap == 0) return -1;
+    return kiln_clay_fill_command_groups(
+        cmds.ptr,
+        @intCast(@min(cmds.len, @as(usize, std.math.maxInt(i32)))),
+        tag_ids.ptr,
+        tag_groups.ptr,
+        @intCast(@min(tag_ids.len, @as(usize, std.math.maxInt(i32)))),
+        scratch_parents.ptr,
+        scratch_elem_groups.ptr,
+        @intCast(@min(elem_cap, @as(usize, std.math.maxInt(i32)))),
+        scratch_map_keys.ptr,
+        scratch_map_vals.ptr,
+        @intCast(@min(map_cap, @as(usize, std.math.maxInt(i32)))),
+        out_cmd_groups.ptr,
+    );
+}
 
 // -----------------------------------------------------------------------------
 // Ergonomic Clay builders

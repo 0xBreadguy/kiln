@@ -3086,3 +3086,73 @@ test "replayStable preserves pending patchRectColor for a subsequent replayPatch
         try std.testing.expectEqual(@as(usize, 0), diag.uploaded_vbo_bytes);
     }
 }
+
+test "setElementGroup propagates through non-clip containers to borders, text, nested overrides, and privacy masks" {
+    const cl = kiln.layout.clay;
+    var c = try ContractRig.init();
+    defer c.deinit();
+
+    const card = cl.id("nonclip.card");
+    const secret_box = cl.id("nonclip.secret");
+    const badge = cl.id("nonclip.badge");
+    try c.rig.r.setElementGroup(card.id, 1);
+    try c.rig.r.setElementGroup(badge.id, 2);
+
+    c.begin();
+    // Non-clip container: no `.clip` config at all.
+    cl.openElement(.{
+        .id = card,
+        .layout = .{
+            .layoutDirection = cl.c.CLAY_TOP_TO_BOTTOM,
+            .sizing = .{ .width = cl.sizingFixed(96), .height = cl.sizingFixed(72) },
+            .padding = cl.paddingAll(8),
+            .childGap = 6,
+        },
+        .backgroundColor = .{ .r = 30, .g = 80, .b = 200, .a = 255 },
+        .border = .{ .color = .{ .r = 250, .g = 220, .b = 40, .a = 255 }, .width = .{ .left = 4, .right = 4, .top = 4, .bottom = 4 } },
+    });
+    cl.openElement(.{
+        .id = secret_box,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(72), .height = cl.sizingFixed(22) } },
+    });
+    cl.text("PIN 9999", .{ .fontId = 0, .fontSize = 16, .textColor = .{ .r = 255, .g = 255, .b = 255, .a = 255 } });
+    c.sem.annotate(secret_box, .{ .id = "pin", .role = .input, .label = "PIN", .privacy = .secret });
+    cl.closeElement();
+    cl.openElement(.{
+        .id = badge,
+        .layout = .{ .sizing = .{ .width = cl.sizingFixed(32), .height = cl.sizingFixed(18) } },
+        .backgroundColor = .{ .r = 220, .g = 40, .b = 50, .a = 255 },
+    });
+    cl.closeElement();
+    cl.closeElement();
+    c.end();
+
+    // Move outer non-clip container right by 100 px and inner badge down by 80 px independently.
+    try std.testing.expect(c.rig.r.patchGroupTransform(1, 100, 0, 1, 1, 0, 0));
+    try std.testing.expect(c.rig.r.patchGroupTransform(2, 0, 80, 1, 1, 0, 0));
+    c.rig.r.replayPatched(.{ 20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 1 });
+
+    // Card fill moved from x=10..106 to x=110..206 (ContractRig pads root by 10).
+    try std.testing.expect(c.rig.px(40, 40)[2] < 40);
+    try std.testing.expect(c.rig.px(140, 60)[2] > 170);
+    // Card border (derived Clay border ID) moved with group 1 to x=112, y=12.
+    const border_px = c.rig.px(112, 12);
+    try std.testing.expect(border_px[0] > 210 and border_px[1] > 180 and border_px[2] < 80);
+    // Wrapped text (derived Clay text ID) inside secret_box moved with group 1 (lit white glyphs at x=118..180, y=18..40).
+    var max_text_r: u8 = 0;
+    for (118..180) |x| for (18..40) |y| {
+        max_text_r = @max(max_text_r, c.rig.px(@intCast(x), @intCast(y))[0]);
+    };
+    try std.testing.expect(max_text_r > 200);
+    // Innermost tag wins: badge moved by group 2 (dy=+80, NOT dx=+100).
+    const badge_px = c.rig.px(30, 130);
+    try std.testing.expect(badge_px[0] > 190 and badge_px[2] < 80);
+    // Privacy masking follows the secret text to its moved non-clip container pose.
+    const masks = try c.rig.r.collectPrivateMaskRects(std.testing.allocator, &c.sem);
+    defer std.testing.allocator.free(masks);
+    var covered_moved = false;
+    for (masks) |m| {
+        if (m.privacy == .secret and m.bounds.x >= 110 and m.bounds.x <= 125 and m.bounds.w >= 40) covered_moved = true;
+    }
+    try std.testing.expect(covered_moved);
+}
