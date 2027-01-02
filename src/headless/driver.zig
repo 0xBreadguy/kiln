@@ -72,6 +72,8 @@ pub const FrameRecorder = struct {
     sink: *std.Io.Writer,
     /// Frames written to `sink` so far.
     frames: u64 = 0,
+    /// Frames accepted into the readback ring so far (used for exact 0-based `record_ordinal`).
+    queued_frames: u64 = 0,
     /// Frames skipped because `width`/`height` did not match the recorder ring.
     skipped_size_mismatch: u64 = 0,
     /// When true, a size mismatch also sets `err = error.FrameSizeMismatch`.
@@ -113,6 +115,7 @@ pub const FrameRecorder = struct {
             if (session_mod.nodePhysicalRect(n.*, width, height, dpr)) |rect| fillRect(rect, height, col);
         }
         gl.glDisable(gl.GL_SCISSOR_TEST);
+        self.queued_frames += 1;
         self.write(self.ring.pushTextureAndPop(color_tex, fbo));
     }
 
@@ -260,7 +263,10 @@ pub const HeadlessDriver = struct {
 
     fn explainPixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
-        var res = try self.renderer.explain(self.allocator, @floatFromInt(x), @floatFromInt(y), sem);
+        const dpr = if (std.math.isFinite(self.dpr) and self.dpr > 0.0) self.dpr else 1.0;
+        const lx = (@as(f32, @floatFromInt(x)) + 0.5) / dpr;
+        const ly = (@as(f32, @floatFromInt(y)) + 0.5) / dpr;
+        var res = try self.renderer.explain(self.allocator, lx, ly, sem);
         defer res.deinit(self.allocator);
         try res.writeJson(writer);
     }
@@ -276,9 +282,9 @@ pub const HeadlessDriver = struct {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         self.last_record_ordinal = null;
         const rec = self.recorder orelse return;
-        const before = rec.frames;
+        const before = rec.queued_frames;
         rec.capture(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
-        if (rec.frames > before) self.last_record_ordinal = rec.frames - 1;
+        if (rec.queued_frames > before) self.last_record_ordinal = rec.queued_frames - 1;
         self.renderer.invalidateGlState();
     }
 
@@ -289,6 +295,7 @@ pub const HeadlessDriver = struct {
 
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        self.last_record_ordinal = null;
         self.egl.bind();
         self.renderer.render(cmds, .{
             .logical_w = self.layout_ctx.logical_w,
@@ -414,10 +421,7 @@ pub const HeadlessDriver = struct {
     }
 
     pub fn probePixel(self: *const HeadlessDriver, x: i32, y: i32) [4]u8 {
-        if (session_mod.maskedPixelAt(x, y, self.egl.width, self.egl.height, self.dpr, &self.session.semantics, self.clear_color)) |masked| {
-            return masked;
-        }
-        return png_mod.probePixel(self.egl.fbo, self.egl.width, self.egl.height, x, y);
+        return probePixelCb(@constCast(self), x, y, &self.session.semantics);
     }
 
     /// Dispatches a raw-coordinate pointer or wheel event through `AgentSession`, applying

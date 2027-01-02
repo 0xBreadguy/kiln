@@ -125,6 +125,19 @@ pub const StateDelta = packed struct(u16) {
     }
 };
 
+/// Fields that changed on a surviving node's value or numeric range.
+pub const ValueDelta = packed struct(u8) {
+    value: bool = false,
+    value_min: bool = false,
+    value_max: bool = false,
+    value_now: bool = false,
+    _pad: u4 = 0,
+
+    pub fn any(self: ValueDelta) bool {
+        return @as(u8, @bitCast(self)) != 0;
+    }
+};
+
 /// One difference between two `A11yTree.sync()` calls, delivered in declaration order except that
 /// `focus_changed` is always last. Look nodes up with `A11yTree.findByNodeId()`.
 pub const A11yEvent = union(enum) {
@@ -136,6 +149,7 @@ pub const A11yEvent = union(enum) {
     };
     pub const Focus = struct { previous: ?u64, current: ?u64 };
     pub const State = struct { node_id: u64, changed: StateDelta };
+    pub const Value = struct { node_id: u64, changed: ValueDelta = .{} };
 
     /// First sync, or a surviving node changed parent or sibling order: re-read every
     /// `parent_node_id` and `child_ids`. Later events in the same batch still apply.
@@ -145,7 +159,7 @@ pub const A11yEvent = union(enum) {
     state_changed: State,
     /// `value`, `value_min`, `value_max`, or `value_now` changed. Never sent for a `secret` node
     /// whose protected value changed.
-    value_changed: struct { node_id: u64 },
+    value_changed: Value,
     bounds_changed: struct { node_id: u64 },
     focus_changed: Focus,
 };
@@ -394,11 +408,13 @@ fn stateDelta(old: *const A11yNode, new: *const A11yNode) StateDelta {
     return delta;
 }
 
-fn valueChanged(old: *const A11yNode, new: *const A11yNode) bool {
-    return !std.mem.eql(u8, old.value, new.value) or
-        !std.meta.eql(old.value_min, new.value_min) or
-        !std.meta.eql(old.value_max, new.value_max) or
-        !std.meta.eql(old.value_now, new.value_now);
+fn valueDelta(old: *const A11yNode, new: *const A11yNode) ValueDelta {
+    return .{
+        .value = !std.mem.eql(u8, old.value, new.value),
+        .value_min = !std.meta.eql(old.value_min, new.value_min),
+        .value_max = !std.meta.eql(old.value_max, new.value_max),
+        .value_now = !std.meta.eql(old.value_now, new.value_now),
+    };
 }
 
 const Diff = struct {
@@ -433,7 +449,8 @@ const Diff = struct {
             const prev = self.old.get(n.node_id) orelse continue;
             const delta = stateDelta(prev, n);
             if (delta.any()) try self.emit(.{ .state_changed = .{ .node_id = n.node_id, .changed = delta } });
-            if (valueChanged(prev, n)) try self.emit(.{ .value_changed = .{ .node_id = n.node_id } });
+            const vdelta = valueDelta(prev, n);
+            if (vdelta.any()) try self.emit(.{ .value_changed = .{ .node_id = n.node_id, .changed = vdelta } });
             if (!std.meta.eql(prev.bounds, n.bounds) or !std.meta.eql(prev.logical_bounds, n.logical_bounds)) {
                 try self.emit(.{ .bounds_changed = .{ .node_id = n.node_id } });
             }
@@ -1181,12 +1198,22 @@ pub const UiaBridge = struct {
             },
             .focus_changed => |f| try self.raise(.{ .node_id = f.current orelse ROOT_NODE_ID, .id = .focus_changed }),
             .bounds_changed => |b| try self.raise(.{ .node_id = b.node_id, .id = .property_changed, .property = .bounding_rectangle }),
-            .value_changed => |v| {
-                const n = tree.findByNodeId(v.node_id) orelse continue;
-                try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = if (n.value_now != null) .range_value else .value });
-            },
+            .value_changed => |v| try self.raiseValue(tree, v),
             .state_changed => |s| try self.raiseState(s),
         };
+    }
+
+    fn raiseValue(self: *UiaBridge, tree: *const A11yTree, v: A11yEvent.Value) Allocator.Error!void {
+        const n = tree.findByNodeId(v.node_id) orelse return;
+        const c = v.changed;
+        if (!c.any()) {
+            try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = if (n.value_now != null) .range_value else .value });
+            return;
+        }
+        if (c.value) try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = .value });
+        if (c.value_now) try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = .range_value });
+        if (c.value_min) try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = .range_minimum });
+        if (c.value_max) try self.raise(.{ .node_id = v.node_id, .id = .property_changed, .property = .range_maximum });
     }
 
     fn raise(self: *UiaBridge, ev: Event) Allocator.Error!void {
@@ -1446,7 +1473,7 @@ test "sync reports each kind of change exactly once" {
     var events = try fx.sync(&next);
     try testing.expectEqualDeep(&[_]A11yEvent{
         .{ .state_changed = .{ .node_id = nodeIdFor("a"), .changed = .{ .selected = true } } },
-        .{ .value_changed = .{ .node_id = nodeIdFor("b") } },
+        .{ .value_changed = .{ .node_id = nodeIdFor("b"), .changed = .{ .value = true } } },
         .{ .focus_changed = .{ .previous = null, .current = nodeIdFor("b") } },
     }, events);
 
@@ -1520,7 +1547,7 @@ const EventFollower = struct {
             const mine = self.nodes.getPtr(n.node_id) orelse return error.NodeMissing;
             try testing.expectEqual(n.parent_node_id, mine.parent_node_id);
             try testing.expectEqual(n.bounds, mine.bounds);
-            try testing.expect(!stateDelta(mine, n).any() and !valueChanged(mine, n));
+            try testing.expect(!stateDelta(mine, n).any() and !valueDelta(mine, n).any());
             reached += n.child_ids.len;
             for (n.child_ids) |c| try testing.expectEqual(n.node_id, tree.findByNodeId(c).?.parent_node_id);
             // Every chain ends at the root: no parent cycles survive.
@@ -1778,5 +1805,15 @@ test "NsAccessibilityBridge and UiaBridge derive minimal platform notifications"
         .{ .node_id = mute, .id = .property_changed, .property = .value },
         .{ .node_id = gain, .id = .property_changed, .property = .range_value },
         .{ .node_id = gain, .id = .focus_changed },
+    }, uia.raised.items);
+
+    // Changing only slider bounds must raise range_minimum / range_maximum, not range_value.
+    anns[1].value_min = 0;
+    anns[1].value_max = 10;
+    const range_events = try fx.sync(&.{ anns[0], anns[1], .{ .id = "n1" }, .{ .id = "n2" } });
+    try uia.publish(&fx.tree, range_events);
+    try testing.expectEqualSlices(UiaBridge.Event, &.{
+        .{ .node_id = gain, .id = .property_changed, .property = .range_minimum },
+        .{ .node_id = gain, .id = .property_changed, .property = .range_maximum },
     }, uia.raised.items);
 }
