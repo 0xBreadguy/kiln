@@ -225,7 +225,7 @@ pub const TraceRecorder = struct {
 
     fn inObserverChain(self: *const TraceRecorder, hooks: session_mod.BackendHooks) bool {
         var cur_fn = hooks.on_frame_observed;
-        var cur_ctx = hooks.observe_ctx;
+        var cur_ctx: ?*anyopaque = hooks.observe_ctx orelse hooks.ctx;
         while (cur_fn == &observe) {
             const rec: *const TraceRecorder = @ptrCast(@alignCast(cur_ctx orelse return false));
             if (rec == self) return true;
