@@ -276,6 +276,9 @@ pub const HeadlessDriver = struct {
     }
 
     /// Hooks for attaching an external live transport to this driver and its existing session.
+    /// Keeps `verify_paint_with_options = null` so v1.3.0 callers that override or clear
+    /// `verify_paint` (or wrap `ctx`) keep exact v1.3.0 dispatch behavior; use
+    /// `backendHooksWithOptions()` when exposing thresholded `verify_paint` to external transports.
     pub fn backendHooks(self: *HeadlessDriver) session_mod.BackendHooks {
         return .{
             .ctx = self,
@@ -294,6 +297,14 @@ pub const HeadlessDriver = struct {
         };
     }
 
+    /// Like `backendHooks()`, plus `verify_paint_with_options` so NDJSON `verify_paint` honors
+    /// `min_contrast`, `min_body_contrast`, and `max_clipped`.
+    pub fn backendHooksWithOptions(self: *HeadlessDriver) session_mod.BackendHooks {
+        var hooks = self.backendHooks();
+        hooks.verify_paint_with_options = verifyPaintWithOptionsCb;
+        return hooks;
+    }
+
     fn explainPixelCb(raw: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         const dpr = if (std.math.isFinite(self.dpr) and self.dpr > 0.0) self.dpr else 1.0;
@@ -305,11 +316,18 @@ pub const HeadlessDriver = struct {
     }
 
     fn verifyPaintCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+        return verifyPaintWithOptionsCb(raw, sem, .{}, writer);
+    }
+
+    fn verifyPaintWithOptionsCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, params: session_mod.VerifyPaintParams, writer: *std.Io.Writer) anyerror!void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
         const rgba = try png_mod.readFramebufferRgba(self.allocator, self.egl.fbo, self.egl.width, self.egl.height);
         defer self.allocator.free(rgba);
         self.applyFrameMasks(rgba, sem);
         var rep = try self.renderer.verifyPaintContracts(self.allocator, sem, .{
+            .min_contrast = params.min_contrast orelse 3.0,
+            .min_body_contrast = params.min_body_contrast,
+            .max_clipped = params.max_clipped orelse 0.1,
             .framebuffer = .{
                 .rgba = rgba,
                 .width = self.egl.width,
@@ -522,10 +540,10 @@ pub const HeadlessDriver = struct {
         self.session.dispatchPointer(self.backendHooks(), kind, x, y, delta, button, mods);
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`)
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`, `explain`, `verify_paint`)
     /// and writes the single-line JSON response to `writer`.
     pub fn handleCommandJson(self: *HeadlessDriver, line: []const u8, writer: *std.Io.Writer) !void {
-        try self.session.handleCommandJson(self.backendHooks(), line, writer);
+        try self.session.handleCommandJson(self.backendHooksWithOptions(), line, writer);
     }
 
     pub fn runStdioLoop(self: *HeadlessDriver) !void {

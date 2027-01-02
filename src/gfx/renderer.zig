@@ -3339,7 +3339,7 @@ pub const Renderer = struct {
             .pass => |p| {
                 const draw_fn = p.pass.draw orelse return;
                 if (skip_textured and p.textures.count != 0) return;
-                self.bindImageUnits(p.textures.ids[0..p.textures.count]);
+                self.bindImageUnits(p.textures.ids[0..p.textures.count], false);
                 gl.glBindVertexArray(0);
                 const frame = self.passFrame(active_clip.*, is_replay);
                 draw_fn(p.pass.ctx, .{
@@ -3418,15 +3418,20 @@ pub const Renderer = struct {
 
     fn submitImages(self: *Renderer, byte_base: usize, group: ImageGroup) void {
         if (group.end == group.first) return;
-        self.bindImageUnits(group.tex[0..group.tex_count]);
+        self.bindImageUnits(group.tex[0..group.tex_count], true);
         self.drawInstanced(ImageInstance, self.prog_image, self.image_vao, byte_base + @as(usize, group.first) * @sizeOf(ImageInstance), group.end - group.first);
         self.image_draws += 1;
     }
 
-    /// Binds `tex[i]` to unit `1 + i`, then leaves unit 0 active so texture uploads and the atlas
-    /// never land on an image slot.
-    fn bindImageUnits(self: *Renderer, tex: []const gl.GLuint) void {
+    /// Binds `tex[i]` to unit `1 + i` and leaves unit 0 active so texture uploads and the atlas
+    /// never land on an image slot. When `pad_unused` is true (the built-in `uTex[8]` image lane),
+    /// remaining units are padded with `tex[0]` so OpenGL 4.1 Core never validates unbound samplers
+    /// as unloadable; `CustomPass.draw` passes `false` to preserve `PassRun.textures`'s contract.
+    fn bindImageUnits(self: *Renderer, tex: []const gl.GLuint, pad_unused: bool) void {
         for (tex, 1..) |id, unit| self.bindTextureUnit(unit, id);
+        if (pad_unused and tex.len > 0) {
+            for (tex.len..IMAGE_SLOTS) |i| self.bindTextureUnit(1 + i, tex[0]);
+        }
         self.setActiveUnit(0);
     }
 

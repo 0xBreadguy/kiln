@@ -2,7 +2,7 @@
 //! decoupled from EGL/GL so `HeadlessDriver`, pure-CPU `CpuDriver`, and live interactive hosts
 //! share one deterministic semantic actuation and privacy-masking contract.
 const std = @import("std");
-/// Wave 2 Track C trace engine. Coordinator re-exports this as `kiln.headless.trace` at merge.
+/// Legacy alias for `kiln.headless.trace` retained for `v1.3.x` compatibility.
 pub const interaction_trace = @import("trace.zig");
 const clock_mod = @import("kiln-core").headless.clock;
 const cursor_mod = @import("kiln-core").json.cursor;
@@ -136,6 +136,19 @@ pub const FrameObservation = struct {
     truncated: bool,
 };
 
+/// Optional threshold overrides for NDJSON/MCP `verify_paint`.
+/// Null fields inherit `paint_contract.Options` defaults (`min_contrast = 3.0`,
+/// `min_body_contrast = null`, `max_clipped = 0.1`).
+pub const VerifyPaintParams = struct {
+    min_contrast: ?f32 = null,
+    min_body_contrast: ?f32 = null,
+    max_clipped: ?f32 = null,
+
+    pub fn hasOverrides(self: VerifyPaintParams) bool {
+        return self.min_contrast != null or self.min_body_contrast != null or self.max_clipped != null;
+    }
+};
+
 pub const BackendHooks = struct {
     ctx: *anyopaque,
     render_frame: *const fn (ctx: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void,
@@ -166,6 +179,11 @@ pub const BackendHooks = struct {
     explain_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
     /// Optional paint-contract hook. When omitted, NDJSON `verify_paint` returns `verify_paint_unsupported`.
     verify_paint: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
+    /// Optional paint-contract hook that honors `VerifyPaintParams` overrides (`min_contrast`,
+    /// `min_body_contrast`, `max_clipped`). Used when threshold overrides are supplied or when
+    /// `verify_paint` is `null`; plain `verify_paint` requests still call `verify_paint` first so
+    /// consumer overrides of `verify_paint` remain effective.
+    verify_paint_with_options: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, params: VerifyPaintParams, writer: *std.Io.Writer) anyerror!void = null,
 };
 
 /// Route trusted host events against the session's current layout and semantics.
@@ -605,6 +623,7 @@ const CommandReq = struct {
     label: ?[]u8 = null,
     x: ?i32 = null,
     y: ?i32 = null,
+    verify_paint: VerifyPaintParams = .{},
 
     fn deinit(r: *CommandReq, a: std.mem.Allocator) void {
         if (r.png_path) |p| a.free(p);
@@ -944,6 +963,7 @@ pub const AgentSession = struct {
             .value => op == .act or op == .wait or op == .assert,
             .text => op == .act or op == .query,
             .x, .y => op == .explain,
+            .min_contrast, .min_body_contrast, .max_clipped => op == .verify_paint,
             else => op == .act,
         };
     }
@@ -984,13 +1004,15 @@ pub const AgentSession = struct {
 
     fn writeCapabilitiesJson(self: *const AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
         try writer.print(
-            ",\"capabilities\":{{\"events\":{},\"actions\":{},\"capture\":{},\"probe\":{},\"scroll_into_view\":{}}}",
+            ",\"capabilities\":{{\"events\":{},\"actions\":{},\"capture\":{},\"probe\":{},\"scroll_into_view\":{},\"explain\":{},\"verify_paint\":{}}}",
             .{
                 self.app.on_event != null,
                 self.app.on_action != null,
                 backend.capture_png != null,
                 backend.probe_pixel != null,
                 self.app.scroll_into_view != null,
+                backend.explain_pixel != null,
+                backend.verify_paint != null or backend.verify_paint_with_options != null,
             },
         );
     }
@@ -1434,6 +1456,9 @@ pub const AgentSession = struct {
             label,
             x,
             y,
+            min_contrast,
+            min_body_contrast,
+            max_clipped,
         };
         var req = CommandReq{ .dpr = default_dpr };
         errdefer req.deinit(self.allocator);
@@ -1490,10 +1515,19 @@ pub const AgentSession = struct {
             .label => req.label = try cur.optString(),
             .x => req.x = try cur.signed(i32),
             .y => req.y = try cur.signed(i32),
+            .min_contrast => req.verify_paint.min_contrast = try readBoundedFloat(cur, 1.0, 21.0),
+            .min_body_contrast => req.verify_paint.min_body_contrast = try readBoundedFloat(cur, 1.0, 21.0),
+            .max_clipped => req.verify_paint.max_clipped = try readBoundedFloat(cur, 0.0, 1.0),
             inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
                 try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
             },
         }
+    }
+
+    fn readBoundedFloat(cur: *cursor_mod.Cursor, min_val: f32, max_val: f32) !f32 {
+        const v = (try cur.real32()) orelse return error.InvalidPaintParam;
+        if (!std.math.isFinite(v) or v < min_val or v > max_val) return error.InvalidPaintParam;
+        return v;
     }
 
     fn parseProbesArray(self: *AgentSession, cur: *cursor_mod.Cursor, out: *std.ArrayList([2]i32)) !void {
@@ -1533,6 +1567,7 @@ pub const AgentSession = struct {
         var req = self.parseCommandReq(&cur, backend.viewport_info(backend.ctx).dpr) catch |err| switch (err) {
             error.UnknownField => return writeErr(writer, "unknown_field"),
             error.DuplicateField => return writeErr(writer, "duplicate_field"),
+            error.InvalidPaintParam => return writeErr(writer, "invalid_paint_param"),
             else => return err,
         };
         defer req.deinit(self.allocator);
@@ -1549,7 +1584,7 @@ pub const AgentSession = struct {
             .wait => try self.execWait(backend, &req, writer),
             .assert => try self.execAssert(backend, &req, writer),
             .explain => try self.execExplain(backend, &req, writer),
-            .verify_paint => try self.execVerifyPaint(backend, writer),
+            .verify_paint => try self.execVerifyPaint(backend, &req, writer),
         }
     }
 
@@ -1565,13 +1600,23 @@ pub const AgentSession = struct {
         try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":{s}}}\n", .{ x, y, payload.written() });
     }
 
-    fn execVerifyPaint(self: *AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
-        const hook = backend.verify_paint orelse return writeErr(writer, "verify_paint_unsupported");
+    fn execVerifyPaint(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        if (backend.verify_paint_with_options == null and backend.verify_paint == null) {
+            return writeErr(writer, "verify_paint_unsupported");
+        }
+        if (backend.verify_paint_with_options == null and req.verify_paint.hasOverrides()) {
+            return writeErr(writer, "verify_paint_options_unsupported");
+        }
         self.ensureObserved(backend);
         if (self.semantics.truncated) return writeErr(writer, "semantic_tree_truncated");
         var payload: std.Io.Writer.Allocating = .init(self.allocator);
         defer payload.deinit();
-        hook(backend.ctx, &self.semantics, &payload.writer) catch |err| return writeErr(writer, @errorName(err));
+        const use_opts = req.verify_paint.hasOverrides() or backend.verify_paint == null;
+        const res = if (use_opts)
+            backend.verify_paint_with_options.?(backend.ctx, &self.semantics, req.verify_paint, &payload.writer)
+        else
+            backend.verify_paint.?(backend.ctx, &self.semantics, &payload.writer);
+        res catch |err| return writeErr(writer, @errorName(err));
         try writer.print("{{\"ok\":true,\"paint\":{s}}}\n", .{payload.written()});
     }
 
@@ -3779,7 +3824,7 @@ test "AgentSession rejects unknown NDJSON fields, accepts probes alias, and repo
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"probes\":[[1,2]]}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"probes\":[[1,2,3,4]]") != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), "\"capabilities\":{\"events\":true,\"actions\":true,\"capture\":true,\"probe\":true,\"scroll_into_view\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"capabilities\":{\"events\":true,\"actions\":true,\"capture\":true,\"probe\":true,\"scroll_into_view\":false,\"explain\":false,\"verify_paint\":false}") != null);
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"snapshot\",\"probe\":[[1,2]],\"probes\":[[3,4]]}", &out.writer);
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"duplicate_field\"}\n", out.written());
@@ -4155,6 +4200,13 @@ test "AgentSession tracks present_ordinal and stages explain and verify_paint re
         fn verify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
             try writer.writeAll("{\"ok\":true}");
         }
+        fn verifyWithOpts(_: *anyopaque, _: *const semantics_mod.SemanticTree, params: VerifyPaintParams, writer: *std.Io.Writer) anyerror!void {
+            try writer.print("{{\"ok\":true,\"min_contrast\":{d:.1},\"min_body_contrast\":{d:.1},\"max_clipped\":{d:.2}}}", .{
+                params.min_contrast orelse 3.0,
+                params.min_body_contrast orelse 0.0,
+                params.max_clipped orelse 0.1,
+            });
+        }
         fn failExplain(ctx: *anyopaque, _: i32, _: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
             return failVerify(ctx, sem, writer);
         }
@@ -4212,6 +4264,27 @@ test "AgentSession tracks present_ordinal and stages explain and verify_paint re
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":true}") != null);
+
+    // Legacy verify_paint hook fails closed when threshold overrides are supplied.
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\",\"min_body_contrast\":4.5}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"verify_paint_options_unsupported\"}\n", out.written());
+
+    // verify_paint_with_options handles thresholded calls while plain verify_paint keeps legacy precedence.
+    backend.verify_paint_with_options = App.verifyWithOpts;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":true,\"paint\":{\"ok\":true}}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\",\"min_contrast\":3.5,\"min_body_contrast\":4.5,\"max_clipped\":0.25}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"min_contrast\":3.5,\"min_body_contrast\":4.5,\"max_clipped\":0.25") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\",\"min_contrast\":0.5}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"invalid_paint_param\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"snapshot\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"explain\":true,\"verify_paint\":true") != null);
+    backend.verify_paint_with_options = null;
 
     backend.explain_pixel = App.failExplain;
     backend.verify_paint = App.failVerify;

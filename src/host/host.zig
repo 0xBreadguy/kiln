@@ -323,6 +323,11 @@ pub const KeyShortcut = struct {
     }
 };
 
+/// Host window and input events delivered to `AppCallbacks.on_event` and `AgentSession.injectEvent`.
+///
+/// Semver growth policy: minor `v1.x` releases may append new `Event` variants (such as
+/// `text_editing` in `v1.3.0`). Consumers switching on `Event` should include an `else => {}`
+/// fallback arm for unhandled variants rather than assuming a closed set.
 pub const Event = union(enum) {
     quit,
     resize: struct { logical_w: f32, logical_h: f32, fb_w: i32, fb_h: i32, dpr: f32 },

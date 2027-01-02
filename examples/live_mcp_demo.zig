@@ -58,6 +58,7 @@ fn runMcp(allocator: std.mem.Allocator) !void {
     var server = agent.mcp.McpServer.init(allocator, .{
         .transport = .{ .unix_socket = .{ .socket_path = path } },
         .capture_dir = capture_dir,
+        .capabilities = .{ .explain = false, .verify_paint = false },
         .instructions = "Attach to the live Kiln window with kiln_snapshot, kiln_query, kiln_act, kiln_wait, and kiln_assert.",
     });
     try server.runStdio();
