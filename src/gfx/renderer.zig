@@ -3075,8 +3075,8 @@ pub const Renderer = struct {
     }
 
     /// Brings the ring slot of this frame up to date: every lane for a new frame, the patched instances
-    /// for a replay. Unchanged frames upload nothing; changed frames diff-upload on Linux/Android/Windows
-    /// and orphan + unsync-map on macOS to avoid GL-on-Metal stalls against in-flight VBOs.
+    /// for a replay. On macOS, GL-on-Metal stalls `glBufferSubData` on in-flight VBOs, so macOS orphans
+    /// and unsync-maps directly with zero shadow copy; other platforms shadow-diff and subdata only deltas.
     fn uploadFrameVbo(self: *Renderer, upload: @FieldType(FrameUploads, "vbo")) FrameVboLayout {
         const slot = &self.vbo_slots[self.frame_ring_idx];
         const vbo = self.frame_vbos[self.frame_ring_idx];
@@ -3085,7 +3085,9 @@ pub const Renderer = struct {
         for (lanes) |bytes| byte_count += bytes.len;
         if (byte_count != 0) {
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
-            switch (upload) {
+            if (builtin.os.tag == .macos) {
+                if (upload != .none) uploadMacosOrphan(slot, lanes);
+            } else switch (upload) {
                 .none => {},
                 .patched => self.uploadPatched(slot, lanes),
                 .all => self.uploadLanes(slot, lanes),
@@ -3096,6 +3098,17 @@ pub const Renderer = struct {
         }
         if (upload != .none) self.patched = @splat(.{});
         return .{ .vbo = vbo, .text_base = slot.base[0], .rect_base = slot.base[1], .image_base = slot.base[2], .pass_base = slot.base[3], .byte_count = byte_count };
+    }
+
+    fn uploadMacosOrphan(slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
+        var total: usize = 0;
+        for (lanes, 0..) |bytes, i| {
+            slot.base[i] = std.mem.alignForward(usize, total, VBO_LANE_ALIGN[i]);
+            slot.len[i] = bytes.len;
+            total = slot.base[i] + bytes.len;
+        }
+        if (total > slot.ends[0]) slot.ends[0] = std.math.ceilPowerOfTwo(usize, total) catch total;
+        orphanUploadLanes(slot.ends[0], lanes, slot.base);
     }
 
     fn uploadLanes(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
@@ -3109,8 +3122,6 @@ pub const Renderer = struct {
             slot.len[i] = bytes.len;
             spans.diff(slot.shadow, base, bytes);
         }
-        if (spans.count == 0) return;
-        if (builtin.os.tag == .macos) return orphanUploadSlot(slot, lanes);
         spans.upload(slot.shadow);
     }
 
@@ -3120,8 +3131,6 @@ pub const Renderer = struct {
         if (size <= slot.shadow.len) {
             var spans = VboSpans{};
             for (lanes, slot.base) |bytes, base| spans.diff(slot.shadow, base, bytes);
-            if (spans.count == 0) return;
-            if (builtin.os.tag == .macos) return orphanUploadSlot(slot, lanes);
             return spans.upload(slot.shadow);
         }
         const grown = self.allocator.alloc(u8, size) catch {
@@ -3139,29 +3148,18 @@ pub const Renderer = struct {
         slot.shadow = grown;
         @memset(grown, 0);
         for (lanes, slot.base) |bytes, base| @memcpy(grown[base..][0..bytes.len], bytes);
-        const usage: gl.GLenum = if (builtin.os.tag == .macos) gl.GL_STREAM_DRAW else gl.GL_DYNAMIC_DRAW;
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(size), grown.ptr, usage);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(size), grown.ptr, gl.GL_DYNAMIC_DRAW);
     }
 
     /// Rewrites the instances `patch*()` edited since the buffer was written; lane lengths cannot change.
     fn uploadPatched(self: *Renderer, slot: *VboSlot, lanes: [VBO_LANES][]const u8) void {
-        var any = false;
         for (self.patched, VBO_PATCH_STRIDES, 0..) |range, stride, lane| {
             if (!range.any()) continue;
-            any = true;
             const src = lanes[lane][range.lo * stride .. range.hi * stride];
             const at = slot.base[lane] + range.lo * stride;
             if (slot.shadow.len != 0) @memcpy(slot.shadow[at..][0..src.len], src);
-            if (builtin.os.tag != .macos) {
-                gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(at), @intCast(src.len), src.ptr);
-            }
+            gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(at), @intCast(src.len), src.ptr);
         }
-        if (builtin.os.tag == .macos and any) orphanUploadSlot(slot, lanes);
-    }
-
-    fn orphanUploadSlot(slot: *const VboSlot, lanes: [VBO_LANES][]const u8) void {
-        const cap = if (slot.shadow.len != 0) slot.shadow.len else slot.base[VBO_LANES - 1] + lanes[VBO_LANES - 1].len;
-        orphanUploadLanes(cap, lanes, slot.base);
     }
 
     fn orphanUploadLanes(cap: usize, lanes: [VBO_LANES][]const u8, bases: [VBO_LANES]usize) void {

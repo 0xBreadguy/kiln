@@ -3040,3 +3040,21 @@ test "a secret projected into a viewport is masked by itself, not with the whole
     try std.testing.expectEqual(tables.Lane.gpu_viewport, res.top().?.lane);
     try std.testing.expect(!res.redacted);
 }
+
+test "replayStable preserves pending patchRectColor for a subsequent replayPatched" {
+    var rig = try PixelRig.init(64, 64, 1.0, DEMO_ATLAS);
+    defer rig.deinit();
+    var cmds = [_]clay_c.Clay_RenderCommand{
+        testRectCmd(8, 8, 32, 32, .{ 20, 40, 220, 255 }),
+    };
+    cmds[0].id = 1;
+    rig.draw(&cmds, 1.0);
+    const slot = rig.r.findRectSlot(1).?;
+    rig.r.patchRectColor(slot, .{ 220, 30, 30, 255 }, .{ 220, 30, 30, 255 });
+    rig.r.replayStable(.{ 0, 0, 0, 1 });
+    // replayStable did not upload the patch yet; framebuffer still shows original blue.
+    try std.testing.expect(rig.px(24, 24)[2] > 200 and rig.px(24, 24)[0] < 40);
+    rig.r.replayPatched(.{ 0, 0, 0, 1 });
+    // Pending patch must survive replayStable and take effect on replayPatched.
+    try std.testing.expect(rig.px(24, 24)[0] > 200 and rig.px(24, 24)[2] < 40);
+}
