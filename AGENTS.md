@@ -51,8 +51,12 @@ test/consumer/check.sh
 # Default install (`kiln-bake-atlas` + `kiln-headless-verify`)
 zig build
 
-# Interactive desktop SDL3 demo build (requires SDL3)
+# KTR1 interaction trace inspector CLI
+zig build trace-inspect
+
+# Interactive desktop SDL3 demos (require SDL3)
 zig build build-demo
+zig build build-live-demo
 
 # Android NDK PIC static library smoke build (requires Android NDK)
 zig build smoke-android -Dtarget=aarch64-linux-android.28 -Dandroid_ndk=/path/to/android-ndk

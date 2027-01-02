@@ -415,3 +415,146 @@ bool kiln_clay_point_hits_element_ex(uint32_t elem_id, float x, float y, bool ch
 bool kiln_clay_point_hits_element(uint32_t elem_id, float x, float y) {
     return kiln_clay_point_hits_element_ex(elem_id, x, y, true);
 }
+
+static bool kiln_derived_map_put(
+    uint32_t *keys,
+    uint8_t *vals,
+    int32_t cap,
+    int32_t *count,
+    uint32_t key,
+    uint8_t val
+) {
+    if (val == 0) return true;
+    uint32_t mask = (uint32_t)(cap - 1);
+    uint32_t slot = key & mask;
+    while (vals[slot] != 0) {
+        if (keys[slot] == key) {
+            vals[slot] = val;
+            return true;
+        }
+        slot = (slot + 1) & mask;
+    }
+    if ((*count + 1) * 2 >= cap) return false;
+    keys[slot] = key;
+    vals[slot] = val;
+    (*count)++;
+    return true;
+}
+
+static uint8_t kiln_derived_map_get(const uint32_t *keys, const uint8_t *vals, int32_t cap, uint32_t key) {
+    uint32_t mask = (uint32_t)(cap - 1);
+    uint32_t slot = key & mask;
+    while (vals[slot] != 0) {
+        if (keys[slot] == key) return vals[slot];
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+// Propagates element group tags through Clay's full element hierarchy (including non-clip
+// containers, borders, betweenChildren dividers, text lines, and floating roots) into
+// `out_cmd_groups[0..cmd_count)` for the live Clay context's render command array.
+// Returns `cmd_count` on success, `0` when `cmds` is not the live Clay command array or
+// no tagged element is present, or `-1` when a caller scratch buffer must grow.
+int32_t kiln_clay_fill_command_groups(
+    const Clay_RenderCommand *cmds,
+    int32_t cmd_count,
+    const uint32_t *tag_ids,
+    const uint8_t *tag_groups,
+    int32_t tag_count,
+    uint32_t *scratch_parents,
+    uint8_t *scratch_elem_groups,
+    int32_t elem_cap,
+    uint32_t *scratch_map_keys,
+    uint8_t *scratch_map_vals,
+    int32_t map_cap,
+    uint8_t *out_cmd_groups
+) {
+    Clay_Context *ctx = Clay_GetCurrentContext();
+    if (!ctx || !cmds || cmd_count <= 0 || tag_count <= 0 || !out_cmd_groups) return 0;
+    if (cmds != ctx->renderCommands.internalArray || cmd_count > ctx->renderCommands.length) return 0;
+    if (ctx->booleanWarnings.maxElementsExceeded) return 0;
+    if (map_cap < 16 || (map_cap & (map_cap - 1)) != 0) return -1;
+
+    int32_t elem_count = ctx->layoutElements.length;
+    if (elem_count <= 0) return 0;
+    if (elem_count > elem_cap) return -1;
+
+    for (int32_t i = 0; i < elem_count; ++i) scratch_elem_groups[i] = 0;
+    bool any_tagged = false;
+    for (int32_t t = 0; t < tag_count; ++t) {
+        if (tag_groups[t] == 0) continue;
+        int32_t idx = kiln_clay_element_index(tag_ids[t]);
+        if (idx >= 0 && idx < elem_count) {
+            scratch_elem_groups[idx] = tag_groups[t];
+            any_tagged = true;
+        }
+    }
+    if (!any_tagged) return 0;
+
+    if (kiln_clay_fill_parents(scratch_parents, elem_count) != elem_count) return 0;
+    for (int32_t i = 0; i < elem_count; ++i) {
+        uint32_t p = scratch_parents[i];
+        if (scratch_elem_groups[i] == 0 && p < (uint32_t)i) {
+            scratch_elem_groups[i] = scratch_elem_groups[p];
+        }
+    }
+
+    for (int32_t i = 0; i < map_cap; ++i) scratch_map_vals[i] = 0;
+    int32_t map_count = 0;
+    Clay_LayoutElement *elems = ctx->layoutElements.internalArray;
+    for (int32_t i = 0; i < elem_count; ++i) {
+        uint8_t g = scratch_elem_groups[i];
+        if (g == 0) continue;
+        Clay_LayoutElement *el = &elems[i];
+        if (Clay__ElementHasConfig(el, CLAY__ELEMENT_CONFIG_TYPE_TEXT)) {
+            Clay__TextElementData *td = el->childrenOrTextContent.textElementData;
+            if (td) {
+                for (int32_t l = 0; l < td->wrappedLines.length; ++l) {
+                    uint32_t tid = Clay__HashNumber((uint32_t)l, el->id).id;
+                    if (!kiln_derived_map_put(scratch_map_keys, scratch_map_vals, map_cap, &map_count, tid, g)) return -1;
+                }
+            }
+            continue;
+        }
+        if (Clay__ElementHasConfig(el, CLAY__ELEMENT_CONFIG_TYPE_BORDER)) {
+            uint32_t child_len = (uint32_t)el->childrenOrTextContent.children.length;
+            uint32_t bid = Clay__HashNumber(el->id, child_len).id;
+            if (!kiln_derived_map_put(scratch_map_keys, scratch_map_vals, map_cap, &map_count, bid, g)) return -1;
+            Clay_BorderElementConfig *bc = Clay__FindElementConfigWithType(el, CLAY__ELEMENT_CONFIG_TYPE_BORDER).borderElementConfig;
+            if (bc && bc->width.betweenChildren > 0 && bc->color.a > 0) {
+                for (uint32_t c = 1; c < child_len; ++c) {
+                    uint32_t did = Clay__HashNumber(el->id, child_len + 1 + c).id;
+                    if (!kiln_derived_map_put(scratch_map_keys, scratch_map_vals, map_cap, &map_count, did, g)) return -1;
+                }
+            }
+        }
+    }
+
+    for (int32_t r = 0; r < ctx->layoutElementTreeRoots.length; ++r) {
+        const Clay__LayoutElementTreeRoot *root = Clay__LayoutElementTreeRootArray_Get(&ctx->layoutElementTreeRoots, r);
+        if (!root->hasEmittedClip || root->clipElementId == 0) continue;
+        int32_t clip_idx = kiln_clay_element_index(root->clipElementId);
+        if (clip_idx < 0 || clip_idx >= elem_count) continue;
+        uint8_t cg = scratch_elem_groups[clip_idx];
+        if (cg == 0 || root->layoutElementIndex < 0 || root->layoutElementIndex >= elem_count) continue;
+        Clay_LayoutElement *root_el = &elems[root->layoutElementIndex];
+        uint32_t sid = Clay__HashNumber(root_el->id, (uint32_t)root_el->childrenOrTextContent.children.length + 10).id;
+        if (!kiln_derived_map_put(scratch_map_keys, scratch_map_vals, map_cap, &map_count, sid, cg)) return -1;
+    }
+
+    for (int32_t c = 0; c < cmd_count; ++c) {
+        const Clay_RenderCommand *cmd = &cmds[c];
+        if (cmd->commandType == CLAY_RENDER_COMMAND_TYPE_SCISSOR_END || cmd->id == 0) {
+            out_cmd_groups[c] = 0;
+            continue;
+        }
+        int32_t idx = kiln_clay_element_index(cmd->id);
+        if (idx >= 0 && idx < elem_count) {
+            out_cmd_groups[c] = scratch_elem_groups[idx];
+        } else {
+            out_cmd_groups[c] = kiln_derived_map_get(scratch_map_keys, scratch_map_vals, map_cap, cmd->id);
+        }
+    }
+    return cmd_count;
+}

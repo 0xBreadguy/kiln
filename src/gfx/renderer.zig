@@ -747,6 +747,27 @@ fn resolveLocs(comptime T: type, prog: gl.GLuint) T {
     return locs;
 }
 
+/// Reusable scratch buffers for propagating `setElementGroup` tags through Clay's element tree.
+const CmdGroupScratch = struct {
+    tag_ids: std.ArrayList(u32) = .empty,
+    tag_groups: std.ArrayList(u8) = .empty,
+    parents: std.ArrayList(u32) = .empty,
+    elem_groups: std.ArrayList(u8) = .empty,
+    map_keys: std.ArrayList(u32) = .empty,
+    map_vals: std.ArrayList(u8) = .empty,
+    cmd_groups: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *CmdGroupScratch, allocator: std.mem.Allocator) void {
+        self.tag_ids.deinit(allocator);
+        self.tag_groups.deinit(allocator);
+        self.parents.deinit(allocator);
+        self.elem_groups.deinit(allocator);
+        self.map_keys.deinit(allocator);
+        self.map_vals.deinit(allocator);
+        self.cmd_groups.deinit(allocator);
+    }
+};
+
 pub const Renderer = struct {
     allocator: std.mem.Allocator,
     caps: gl_mod.GlCaps,
@@ -792,6 +813,7 @@ pub const Renderer = struct {
     owners: frame_tables.FrameOwnerTable = .{},
     clips: frame_tables.FrameClipTable = .{},
     groups: frame_tables.FrameGroupTable = .{},
+    cmd_group_scratch: CmdGroupScratch = .{},
     /// Element id -> corner radii for the clip that element opens.
     clip_radii: std.AutoHashMapUnmanaged(u32, [4]f32) = .empty,
     /// Clips below this index are applied by the shaders; the rest use the hardware scissor. Lower it
@@ -1048,10 +1070,10 @@ pub const Renderer = struct {
             "pass_layer",         "draw_list",
             "prepared_viewports", "cached_viewports",
             "owners",             "clips",
-            "groups",             "clip_radii",
-            "border_decls",       "text_runs",
-            "pass_marks",         "batch_reasons",
-            "draw_batches",
+            "groups",             "cmd_group_scratch",
+            "clip_radii",         "border_decls",
+            "text_runs",          "pass_marks",
+            "batch_reasons",      "draw_batches",
         }) |name| @field(self, name).deinit(self.allocator);
         for (&self.vbo_slots) |*slot| slot.deinit(self.allocator);
         self.allocator.destroy(self);
@@ -1289,6 +1311,7 @@ pub const Renderer = struct {
 
         const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
         const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
+        self.resolveCommandGroups(list);
 
         // Phase 1: Execute custom GpuViewport offscreen passes before clearing main_fbo.
         self.prepareViewports(list, params);
@@ -1369,13 +1392,61 @@ pub const Renderer = struct {
         return .{ .fb_w = self.fb_w, .fb_h = self.fb_h, .logical_w = self.logical_w, .logical_h = self.logical_h };
     }
 
+    /// Populates `cmd_group_scratch.cmd_groups` with each command's inherited group id when `list`
+    /// comes from the live Clay context and at least one group tag is registered.
+    fn resolveCommandGroups(self: *Renderer, list: []const clay.Clay_RenderCommand) void {
+        const scratch = &self.cmd_group_scratch;
+        scratch.cmd_groups.clearRetainingCapacity();
+        if (self.groups.tags.count() == 0 or list.len == 0) return;
+        const elem_count = clay_mod.currentElementCount();
+        if (elem_count == 0) return;
+
+        scratch.tag_ids.clearRetainingCapacity();
+        scratch.tag_groups.clearRetainingCapacity();
+        var it = self.groups.tags.iterator();
+        while (it.next()) |kv| {
+            scratch.tag_ids.append(self.allocator, kv.key_ptr.*) catch return;
+            scratch.tag_groups.append(self.allocator, kv.value_ptr.*) catch return;
+        }
+        var map_cap = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 64), list.len * 2)) catch return;
+        scratch.parents.resize(self.allocator, elem_count) catch return;
+        scratch.elem_groups.resize(self.allocator, elem_count) catch return;
+        scratch.cmd_groups.resize(self.allocator, list.len) catch return;
+        while (map_cap <= (1 << 20)) : (map_cap *= 2) {
+            scratch.map_keys.resize(self.allocator, map_cap) catch break;
+            scratch.map_vals.resize(self.allocator, map_cap) catch break;
+            const res = clay_mod.fillCommandGroups(
+                list,
+                scratch.tag_ids.items,
+                scratch.tag_groups.items,
+                scratch.parents.items,
+                scratch.elem_groups.items,
+                scratch.map_keys.items,
+                scratch.map_vals.items,
+                scratch.cmd_groups.items,
+            );
+            if (res > 0) return;
+            if (res == 0) break;
+        }
+        scratch.cmd_groups.clearRetainingCapacity();
+    }
+
+    inline fn cmdGroupAt(self: *const Renderer, index: usize, clay_id: u32) ?u8 {
+        const resolved = self.cmd_group_scratch.cmd_groups.items;
+        if (self.group_depth == 0 and index < resolved.len) {
+            return if (resolved[index] != 0) resolved[index] else null;
+        }
+        return self.groups.groupOf(clay_id);
+    }
+
     inline fn walkClayCommands(self: *Renderer, list: []const clay.Clay_RenderCommand) void {
         var scopes = ClipScopes{};
         var next_vp_idx: usize = 0;
-        for (list) |*cmd| {
+        for (list, 0..) |*cmd, ci| {
             const bb = cmd.boundingBox;
             const outer_group = self.active_group;
-            const tagged = self.groups.groupOf(cmd.id);
+            const saved_depth = self.group_depth;
+            const tagged = self.cmdGroupAt(ci, cmd.id);
             if (tagged) |g| self.active_group = g;
             self.cmd_clay_id = cmd.id;
             self.cmd_owner = 0;
@@ -1406,7 +1477,7 @@ pub const Renderer = struct {
                 },
                 else => {},
             }
-            if (tagged != null) self.active_group = outer_group;
+            if (tagged != null and self.group_depth == saved_depth) self.active_group = outer_group;
         }
     }
 
@@ -1813,12 +1884,13 @@ pub const Renderer = struct {
     // Transform / opacity groups: motion without layout
     // -------------------------------------------------------------------------
 
-    /// Tags a Clay element with a group (`0` removes the tag) from the next `render()` on. The tag covers
-    /// the element's own fill, image, or custom element. If the element has a Clay `.clip` it also covers the
-    /// clip and the whole subtree, which is the way to move a card with its content. Clay paints borders and
-    /// text lines under ids of their own, so those do not follow the tag of an element without `.clip`:
-    /// give it a `.clip`, or paint it from `CustomPass.emit` between `pushGroup()` and `popGroup()`. A group
-    /// splits the batch around it wherever text or images painted before it could end up underneath.
+    /// Tags a Clay element with a group (`0` removes the tag) from the next `render()` on. When
+    /// rendering a live Clay layout, the tag automatically propagates through the entire element
+    /// subtree (whether or not the container has `.clip`), including borders, `betweenChildren`
+    /// dividers, wrapped text lines, images, nested clips, and attached floating roots. For synthetic
+    /// render-command arrays built outside Clay, the tag covers the element itself and any `.clip`
+    /// subtree it opens. A group splits the batch around it wherever text or images painted before it
+    /// could end up underneath.
     ///
     /// Groups move the rect, scrim, image, and text lanes. Consumer drawing (`CustomPass` instances,
     /// viewports, `app_custom`, alpha holes) stays where the layout put it, but a clip that moves still cuts
@@ -2075,11 +2147,11 @@ pub const Renderer = struct {
         } else false;
         if (!found) return;
         var scopes = ClipScopes{};
-        for (list) |*cmd| {
+        for (list, 0..) |*cmd, ci| {
             switch (cmd.commandType) {
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START => {
                     const outer_group = self.active_group;
-                    if (self.groups.groupOf(cmd.id)) |g| self.active_group = g;
+                    if (self.cmdGroupAt(ci, cmd.id)) |g| self.active_group = g;
                     self.openClip(&scopes, cmd, outer_group);
                 },
                 clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END => self.closeClip(&scopes),
@@ -3000,15 +3072,29 @@ pub const Renderer = struct {
         const clay_id = sem.clayIdForNode(n);
         if (clay_id == 0) return null;
         const clip = self.clipAround(sem, clay_id);
-        const group_id = self.groups.groupOf(clay_id) orelse if (self.clips.source(clip).group_id != 0)
-            self.clips.source(clip).group_id
-        else
-            self.paintedGroup(clay_id);
+        const group_id = blk: {
+            const g = self.groupAround(sem, clay_id);
+            if (g != 0) break :blk g;
+            if (self.clips.source(clip).group_id != 0) break :blk self.clips.source(clip).group_id;
+            break :blk self.paintedGroup(clay_id);
+        };
         const group = self.groups.entries[group_id];
         if (std.meta.eql(group.xform, (frame_tables.GroupEntry{}).xform)) return null;
         const left = frame_tables.intersectBox(group.apply(frame_tables.nodeBox(n.bounds)), self.clips.entry(clip).rect);
         const b = frame_tables.intersectBox(left, self.canvas().box());
         return if (b[2] > b[0] and b[3] > b[1]) boundsOf(b) else null;
+    }
+
+    /// Group tagged on `clay_id` or its nearest Clay ancestor, or 0.
+    fn groupAround(self: *const Renderer, sem: *const semantics_mod.SemanticTree, clay_id: u32) u8 {
+        if (self.groups.tags.count() == 0) return 0;
+        const parents = sem.clay_element_parents;
+        var at = std.mem.findScalar(u32, sem.clay_element_ids, clay_id) orelse return self.groups.groupOf(clay_id) orelse 0;
+        while (true) {
+            if (self.groups.groupOf(sem.clay_element_ids[at])) |g| return g;
+            if (at >= parents.len or parents[at] >= at) return 0;
+            at = parents[at];
+        }
     }
 
     /// Clip opened by the element itself or its nearest ancestor that has one, or 0.
