@@ -249,11 +249,13 @@ pub const CustomPass = struct {
     ) void,
     draw: ?*const fn (ctx: *anyopaque, run: PassRun, frame: *const PassFrame) void = null,
     retention: Retention = .retained,
+    use_gpu_clip: bool = false,
 };
 ```
 
 - During `Renderer.render()`, Kiln calls `emit` in paint order. Inside `emit`, the consumer calls paint-ordered `Renderer.queueSdfRect`, `queueImage`, `queueText`, `queuePassInstance`, `queuePassInstanceChecked`, `queuePassInstanceTextured` (8-slot auto-binding on units `1..8`, automatic run splitting, stale-safe replay), and `isVisible()` (valid only while `frame_open` is true; re-entrant `render()` / `replay*()` calls are rejected). Texture deletions during `emit` or replay are deferred until after the frame finishes submitting.
 - Adjacent instances for the same `CustomPass` pointer merge into a single `PassRun`. Kiln binds VAO `0` before calling `draw`, applies the active GL scissor clip, binds any `run.textures[0..run.texture_count]` onto `GL_TEXTURE1..8`, and restores baseline GL state afterward. Consumers can use `pass.initVao(Instance, &vao, frame.caps.separate_vertex_bindings)` and `pass.bindRun(Instance, vao, run, frame.caps.separate_vertex_bindings)` instead of hand-writing GLES 3.0 / 3.1 attribute setup.
+- **Opt-in Addressable Frame (`use_gpu_clip = true`):** By default (`use_gpu_clip = false`), pass runs split on every clip change and stay at layout coordinates under rectangular `glScissor`. Passes that set `use_gpu_clip = true`, include `shaders.FRAME_VERT_GLSL` / `shaders.FRAME_FRAG_GLSL` (or `CLIP_BLOCK_GLSL`), call `shaders.bindFrameBlocks(prog)` after linking, and pack `frame.clip_id`/`frame.group_id` (or `Renderer.activeFrameMeta()`) into their per-instance attributes batch across GPU-evaluated rounded clips without hardware scissor splits, follow `patchGroupTransform`/`patchGroupOpacity` on `replayPatched()`, and are tracked at their transformed pose by `explain()`, `verifyPaintContracts()`, and `collectPrivateMaskRects()`.
 
 ### Two-Phase `GpuViewport` (`src/gfx/viewport.zig`)
 

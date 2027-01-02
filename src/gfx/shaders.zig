@@ -78,14 +78,28 @@ pub const GROUP_BLOCK_NAME = "GroupBlock";
 pub const CLIP_BLOCK_BINDING = 0;
 pub const GROUP_BLOCK_BINDING = 1;
 
+/// Points `program`'s `ClipBlock` and `GroupBlock` uniform blocks (when declared) at Kiln's fixed
+/// bindings `0` and `1`. Call once after linking or reloading a program binary for any `CustomPass`
+/// shader that opts into Addressable Frame (`CustomPass.use_gpu_clip = true`).
+pub fn bindFrameBlocks(program: gl.GLuint) void {
+    inline for (.{
+        .{ CLIP_BLOCK_NAME, CLIP_BLOCK_BINDING },
+        .{ GROUP_BLOCK_NAME, GROUP_BLOCK_BINDING },
+    }) |block| {
+        const index = gl.glGetUniformBlockIndex(program, block[0]);
+        if (index != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(program, index, block[1]);
+    }
+}
+
 /// 256 `frame_tables.ClipEntry`: rect (x0, y0, x1, y1), then corner radii (tl, tr, br, bl).
-const CLIP_BLOCK_GLSL =
+pub const CLIP_BLOCK_GLSL =
     \\layout(std140) uniform ClipBlock { highp vec4 uClipData[512]; };
     \\
 ;
 
-/// Vertex half of the per-instance group transform and clip, shared by the built-in lanes.
-const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
+/// Vertex half of the per-instance group transform and clip, shared by the built-in lanes and
+/// opt-in `CustomPass` (`use_gpu_clip = true`) shaders.
+pub const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
     \\// 256 `frame_tables.GroupEntry`: (tx, ty, sx, sy), then (alpha, pivot_x, pivot_y, flags).
     \\layout(std140) uniform GroupBlock { highp vec4 uGroupData[512]; };
     \\out highp vec2 vCanvasPx;
@@ -119,7 +133,7 @@ const FRAME_VERT_GLSL = CLIP_BLOCK_GLSL ++
 
 /// Fragment half: group opacity times the coverage of a rounded clip. Needs `SD_ROUNDED_BOX_GLSL` and
 /// `uPxScale` in scope. Rectangular clips are already exact after the vertex stage and cost one branch.
-const FRAME_FRAG_GLSL = CLIP_BLOCK_GLSL ++
+pub const FRAME_FRAG_GLSL = CLIP_BLOCK_GLSL ++
     \\in highp vec2 vCanvasPx;
     \\flat in highp vec3 vFrame;
     \\float frameMask() {
