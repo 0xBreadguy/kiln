@@ -133,6 +133,11 @@ pub const CpuDriver = struct {
         };
     }
 
+    /// Public hook table for hosts that attach recorders or observation callbacks.
+    pub fn hooks(self: *CpuDriver) session_mod.BackendHooks {
+        return self.backendHooks();
+    }
+
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {
         const self: *CpuDriver = @ptrCast(@alignCast(raw));
         self.last_command_count = cmds.length;

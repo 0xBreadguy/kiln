@@ -2,6 +2,8 @@
 //! decoupled from EGL/GL so `HeadlessDriver`, pure-CPU `CpuDriver`, and live interactive hosts
 //! share one deterministic semantic actuation and privacy-masking contract.
 const std = @import("std");
+/// Wave 2 Track C trace engine. Coordinator re-exports this as `kiln.headless.trace` at merge.
+pub const interaction_trace = @import("trace.zig");
 const clock_mod = @import("kiln-core").headless.clock;
 const cursor_mod = @import("kiln-core").json.cursor;
 const loop_mod = @import("kiln-core").loop;
@@ -122,6 +124,18 @@ pub const ViewportInfo = struct {
     vram_bytes: usize = 0,
 };
 
+/// Distinguishes the four frame counters used by headless, live, and recorded pipelines.
+pub const FrameObservation = struct {
+    sim_index: u64,
+    session_cursor: u64,
+    present_ordinal: u64,
+    record_ordinal: ?u64,
+    time_secs: f64,
+    settled: bool,
+    draws: u32,
+    truncated: bool,
+};
+
 pub const BackendHooks = struct {
     ctx: *anyopaque,
     render_frame: *const fn (ctx: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void,
@@ -142,6 +156,16 @@ pub const BackendHooks = struct {
     /// resolved semantics and `VirtualClock` index. Lets hosts record exactly the frames agents drive
     /// (see `driver.FrameRecorder`).
     frame_stepped: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, frame_index: u64) void = null,
+    /// Optional hook invoked after every presented frame (`renderCurrent` / `stepOne`), never for
+    /// `export_frame` renders. `observe_ctx` is used when set so a recorder can share driver hooks.
+    on_frame_observed: ?*const fn (ctx: *anyopaque, obs: FrameObservation, sem: *const semantics_mod.SemanticTree) void = null,
+    observe_ctx: ?*anyopaque = null,
+    /// Optional recording ordinal after `frame_stepped`. Null when not recording or the frame was skipped.
+    current_record_ordinal: ?*const fn (ctx: *anyopaque) ?u64 = null,
+    /// Optional pixel-explain hook. When omitted, NDJSON `explain` returns `explain_unsupported`.
+    explain_pixel: ?*const fn (ctx: *anyopaque, x: i32, y: i32, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
+    /// Optional paint-contract hook. When omitted, NDJSON `verify_paint` returns `verify_paint_unsupported`.
+    verify_paint: ?*const fn (ctx: *anyopaque, sem: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void = null,
 };
 
 /// Route trusted host events against the session's current layout and semantics.
@@ -470,7 +494,7 @@ const TargetCheck = union(enum) {
 const BuiltinAction = enum { click, drag, wheel, key, text, focus, adjust };
 /// Pointer steps; `hover` is the action-less `move_to` form, so every custom action name stays app-owned.
 const PointerAction = enum { click, drag, wheel, hover };
-const Op = enum { snapshot, seek, resize, export_frame, act, query, wait, assert };
+const Op = enum { snapshot, seek, resize, export_frame, act, query, wait, assert, explain, verify_paint };
 const WaitUntil = enum { settled, exists, gone, value, visible };
 
 const CommandReq = struct {
@@ -501,6 +525,8 @@ const CommandReq = struct {
     until: ?WaitUntil = null,
     exists: ?bool = null,
     label: ?[]u8 = null,
+    x: ?i32 = null,
+    y: ?i32 = null,
 
     fn deinit(r: *CommandReq, a: std.mem.Allocator) void {
         if (r.png_path) |p| a.free(p);
@@ -541,6 +567,9 @@ pub const AgentSession = struct {
     tick_budget_hit: bool = false,
     /// When true, `key` / untargeted `text` fail closed without `on_event`, and unknown keys error.
     strict_delivery: bool = false,
+    /// Count of frames presented through `renderCurrent` / `stepOne`, including export renders.
+    present_ordinal: u64 = 0,
+    in_step: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -639,12 +668,16 @@ pub const AgentSession = struct {
     }
 
     fn stepOneUnsynced(self: *AgentSession, backend: BackendHooks) void {
-        const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), self.clock.frame_index);
+        const sim_index = self.clock.frame_index;
+        const moving = self.app.update(self.app.ctx, self.clock.dtSecs(), self.timeSecs(), sim_index);
         const quiescent = self.app.is_quiescent == null or self.app.is_quiescent.?(self.app.ctx);
         self.settled = !moving and quiescent;
+        self.in_step = true;
         self.renderCurrent(backend);
-        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, self.clock.frame_index);
+        self.in_step = false;
+        if (!self.exporting) if (backend.frame_stepped) |cb| cb(backend.ctx, &self.semantics, sim_index);
         self.clock.step(1);
+        if (!self.exporting) self.notifyFrameObserved(backend, sim_index);
     }
 
     /// Re-layouts and renders the current frame without advancing simulation or virtual clock.
@@ -656,6 +689,25 @@ pub const AgentSession = struct {
         self.semantics.resolve(self.layout_ctx);
         backend.render_frame(backend.ctx, cmds, &self.semantics);
         self.observed = true;
+        self.present_ordinal += 1;
+        if (!self.in_step and !self.exporting) self.notifyFrameObserved(backend, self.clock.frame_index);
+    }
+
+    fn notifyFrameObserved(self: *AgentSession, backend: BackendHooks, sim_index: u64) void {
+        const cb = backend.on_frame_observed orelse return;
+        const vp = backend.viewport_info(backend.ctx);
+        const rec = if (backend.current_record_ordinal) |f| f(backend.ctx) else null;
+        const obs = FrameObservation{
+            .sim_index = sim_index,
+            .session_cursor = self.clock.frame_index,
+            .present_ordinal = self.present_ordinal,
+            .record_ordinal = rec,
+            .time_secs = self.timeSecs(),
+            .settled = self.settled,
+            .draws = @intCast(@min(vp.draws, std.math.maxInt(u32))),
+            .truncated = self.semantics.truncated,
+        };
+        cb(backend.observe_ctx orelse backend.ctx, obs, &self.semantics);
     }
 
     pub fn seekFrames(self: *AgentSession, backend: BackendHooks, frames: u64) void {
@@ -813,6 +865,7 @@ pub const AgentSession = struct {
             .target, .ref => op == .act or op == .wait or op == .assert,
             .value => op == .act or op == .wait or op == .assert,
             .text => op == .act or op == .query,
+            .x, .y => op == .explain,
             else => op == .act,
         };
     }
@@ -1301,6 +1354,8 @@ pub const AgentSession = struct {
             until,
             exists,
             label,
+            x,
+            y,
         };
         var req = CommandReq{ .dpr = default_dpr };
         errdefer req.deinit(self.allocator);
@@ -1355,6 +1410,8 @@ pub const AgentSession = struct {
             },
             .exists => req.exists = try cur.boolean(),
             .label => req.label = try cur.optString(),
+            .x => req.x = try cur.signed(i32),
+            .y => req.y = try cur.signed(i32),
             inline .action, .target, .ref, .key, .text, .value, .delta, .mods, .args, .dx, .dy, .from, .move_to => |sf| {
                 try parseStepField(self.allocator, cur, &req.single, @field(StepField, @tagName(sf)));
             },
@@ -1389,7 +1446,7 @@ pub const AgentSession = struct {
         }
     }
 
-    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`)
+    /// Executes a single NDJSON request line (`snapshot`, `act`, `seek`, `resize`, `export_frame`, `query`, `wait`, `assert`, `explain`, `verify_paint`)
     /// and writes the single-line JSON response to `writer`.
     pub fn handleCommandJson(self: *AgentSession, backend: BackendHooks, line: []const u8, writer: *std.Io.Writer) !void {
         var cur = cursor_mod.Cursor{ .a = self.allocator, .rest = line };
@@ -1413,7 +1470,27 @@ pub const AgentSession = struct {
             .query => try self.execQuery(backend, &req, writer),
             .wait => try self.execWait(backend, &req, writer),
             .assert => try self.execAssert(backend, &req, writer),
+            .explain => try self.execExplain(backend, &req, writer),
+            .verify_paint => try self.execVerifyPaint(backend, writer),
         }
+    }
+
+    fn execExplain(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
+        const x = req.x orelse return writeErr(writer, "missing_pixel");
+        const y = req.y orelse return writeErr(writer, "missing_pixel");
+        const hook = backend.explain_pixel orelse return writeErr(writer, "explain_unsupported");
+        self.ensureObserved(backend);
+        try writer.print("{{\"ok\":true,\"x\":{d},\"y\":{d},\"explain\":", .{ x, y });
+        try hook(backend.ctx, x, y, &self.semantics, writer);
+        try writer.writeAll("}\n");
+    }
+
+    fn execVerifyPaint(self: *AgentSession, backend: BackendHooks, writer: *std.Io.Writer) !void {
+        const hook = backend.verify_paint orelse return writeErr(writer, "verify_paint_unsupported");
+        self.ensureObserved(backend);
+        try writer.writeAll("{\"ok\":true,\"paint\":");
+        try hook(backend.ctx, &self.semantics, writer);
+        try writer.writeAll("}\n");
     }
 
     fn execSnapshot(self: *AgentSession, backend: BackendHooks, req: *const CommandReq, writer: *std.Io.Writer) !void {
@@ -3905,4 +3982,93 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
     out.clearRetainingCapacity();
     try ro_sess.handleCommandJson(ro_backend, "{\"op\":\"wait\",\"until\":\"gone\",\"target\":\"missing\",\"max_frames\":0}", &out.writer);
     try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"semantic_tree_truncated\"}\n", out.written());
+}
+
+test "AgentSession tracks present_ordinal and reports explain/verify_paint unsupported" {
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay_mod.LayoutContext, sem: *semantics_mod.SemanticTree) void {
+            const btn = clay_mod.id("btn");
+            clay_mod.openElement(.{ .id = clay_mod.id("root"), .layout = .{ .sizing = .{ .width = clay_mod.sizingGrow(), .height = clay_mod.sizingGrow() } } });
+            clay_mod.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay_mod.sizingFixed(40), .height = clay_mod.sizingFixed(20) } } });
+            sem.annotate(btn, .{ .id = "btn", .role = .button, .label = "Go", .actions = .{ .click = true } });
+            clay_mod.closeElement();
+            clay_mod.closeElement();
+        }
+        fn render(_: *anyopaque, _: clay_mod.c.Clay_RenderCommandArray, _: *semantics_mod.SemanticTree) void {}
+        fn vp(_: *anyopaque) ViewportInfo {
+            return .{ .width = 80, .height = 40, .dpr = 1, .draws = 3 };
+        }
+        fn resize(_: *anyopaque, _: i32, _: i32, _: f32) anyerror!void {}
+        const Obs = struct {
+            last: ?FrameObservation = null,
+            count: u32 = 0,
+            fn on(raw: *anyopaque, obs: FrameObservation, _: *const semantics_mod.SemanticTree) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.last = obs;
+                self.count += 1;
+            }
+        };
+        fn explain(_: *anyopaque, x: i32, y: i32, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.print("{{\"x\":{d},\"y\":{d}}}", .{ x, y });
+        }
+        fn verify(_: *anyopaque, _: *const semantics_mod.SemanticTree, writer: *std.Io.Writer) anyerror!void {
+            try writer.writeAll("{\"ok\":true}");
+        }
+    };
+
+    const layout_ctx = try clay_mod.LayoutContext.init(std.testing.allocator, .{ .width = 80, .height = 40 }, testMeasureFixed, null);
+    defer layout_ctx.deinit();
+    var dummy: u8 = 0;
+    var sess = AgentSession.init(std.testing.allocator, layout_ctx, clock_mod.VirtualClock.init(60, 1, 1), .{
+        .ctx = &dummy,
+        .update = App.update,
+        .layout = App.layout,
+    });
+    defer sess.deinit();
+    var obs = App.Obs{};
+    var backend = BackendHooks{
+        .ctx = &dummy,
+        .render_frame = App.render,
+        .viewport_info = App.vp,
+        .resize = App.resize,
+        .on_frame_observed = App.Obs.on,
+        .observe_ctx = &obs,
+    };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    sess.renderCurrent(backend);
+    try std.testing.expectEqual(@as(u64, 1), sess.present_ordinal);
+    try std.testing.expectEqual(@as(u32, 1), obs.count);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.sim_index);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.session_cursor);
+    try std.testing.expectEqual(@as(u32, 3), obs.last.?.draws);
+
+    sess.stepOne(backend);
+    try std.testing.expectEqual(@as(u64, 2), sess.present_ordinal);
+    try std.testing.expectEqual(@as(u64, 0), obs.last.?.sim_index);
+    try std.testing.expectEqual(@as(u64, 1), obs.last.?.session_cursor);
+    try std.testing.expectEqual(@as(u64, 1), sess.clock.frame_index);
+
+    try sess.handleCommandJson(backend, "{\"op\":\"explain\",\"x\":10,\"y\":4}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"explain_unsupported\"}\n", out.written());
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expectEqualStrings("{\"ok\":false,\"error\":\"verify_paint_unsupported\"}\n", out.written());
+
+    backend.explain_pixel = App.explain;
+    backend.verify_paint = App.verify;
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"explain\",\"x\":10,\"y\":4}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"explain\":{\"x\":10,\"y\":4}") != null);
+    out.clearRetainingCapacity();
+    try sess.handleCommandJson(backend, "{\"op\":\"verify_paint\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"paint\":{\"ok\":true}") != null);
+}
+
+test {
+    _ = interaction_trace;
 }

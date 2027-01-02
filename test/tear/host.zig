@@ -218,6 +218,8 @@ const App = struct {
             .batch_ends = self.batch_ends,
             .last_ok = self.last_ok,
             .last_failed_step = self.last_failed_step,
+            .present_ordinal = d.session.present_ordinal,
+            .session_cursor = d.session.clock.frame_index,
         }, .{});
     }
 };

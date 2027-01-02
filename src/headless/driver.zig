@@ -159,6 +159,8 @@ pub const HeadlessDriver = struct {
     max_line_bytes: usize,
     /// When set, every frame the session steps (never `export_frame` renders) is captured into it.
     recorder: ?*FrameRecorder = null,
+    /// Last successfully recorded frame ordinal, or null when not recording / skipped.
+    last_record_ordinal: ?u64 = null,
 
     /// Opens and pins the output directory as a real OS directory descriptor at initialization
     /// (including `"."` when `output_dir == null`) so later `chdir()` or pathname swaps cannot
@@ -250,14 +252,23 @@ pub const HeadlessDriver = struct {
             .probe_pixel = probePixelCb,
             .capture_png_and_probe = capturePngAndProbeCb,
             .frame_stepped = frameSteppedCb,
+            .current_record_ordinal = recordOrdinalCb,
         };
     }
 
     fn frameSteppedCb(raw: *anyopaque, sem: *const semantics_mod.SemanticTree, _: u64) void {
         const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        self.last_record_ordinal = null;
         const rec = self.recorder orelse return;
+        const before = rec.frames;
         rec.capture(self.egl.fbo, self.egl.color_tex, self.egl.width, self.egl.height, self.dpr, sem, self.clear_color);
+        if (rec.frames > before) self.last_record_ordinal = rec.frames - 1;
         self.renderer.invalidateGlState();
+    }
+
+    fn recordOrdinalCb(raw: *anyopaque) ?u64 {
+        const self: *HeadlessDriver = @ptrCast(@alignCast(raw));
+        return self.last_record_ordinal;
     }
 
     fn renderFrameCb(raw: *anyopaque, cmds: clay_mod.c.Clay_RenderCommandArray, sem: *semantics_mod.SemanticTree) void {

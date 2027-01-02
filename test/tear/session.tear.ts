@@ -20,6 +20,11 @@ type Command =
   | { op: "seek"; frames?: number; settle?: boolean }
   | ({ op: "resize" } & Size)
   | ({ op: "export_frame"; png: string; time_ms: number } & Size)
+  | { op: "query"; role?: string; text?: string }
+  | { op: "wait"; until: "settled" | "exists"; target?: string }
+  | { op: "assert"; target: string; exists?: boolean; role?: string }
+  | { op: "explain"; x: number; y: number }
+  | { op: "verify_paint" }
   | { op: "sync_clock" | "toggle_modal" };
 
 type Observation = {
@@ -36,6 +41,8 @@ type Observation = {
   batch_ends: number;
   last_ok: boolean | null;
   last_failed_step: number | null;
+  present_ordinal: number;
+  session_cursor: number;
 };
 type Snapshot = { nodes: { id: string; value: string }[]; focus: string | null };
 type Reply = {
@@ -131,6 +138,11 @@ export default test<Command, State, { kiln: typeof kiln }>({
   choices({ snapshots }): Choice<Command>[] {
     const choices: Choice<Command>[] = [
       choice({ op: "snapshot", include_hidden: true }),
+      choice({ op: "query", role: "button", text: "save" }),
+      choice({ op: "wait", until: "settled" }),
+      choice({ op: "assert", target: "save", exists: true, role: "button" }),
+      choice({ op: "explain", x: 10, y: 10 }),
+      choice({ op: "verify_paint" }),
       choice({ op: "toggle_modal" }, 2),
       choice({ op: "sync_clock" }),
       choice({ op: "seek", frames: 4 }),
@@ -171,9 +183,12 @@ export default test<Command, State, { kiln: typeof kiln }>({
         events: true, actions: true, capture: false, probe: false, scroll_into_view: true,
       });
     }
-    if (cmd.op === "act" || cmd.op === "seek" || cmd.op === "sync_clock") {
+    if (cmd.op === "act" || cmd.op === "seek" || cmd.op === "sync_clock" || cmd.op === "wait") {
       assert(after.time_secs >= before.time_secs, "clock-monotonic");
     }
+    assert(after.present_ordinal >= before.present_ordinal, "present-ordinal-monotonic");
+    assert(after.session_cursor >= before.session_cursor, "session-cursor-monotonic");
+    assert(after.session_cursor === after.frame, "session-cursor-matches-frame");
     if (cmd.op === "sync_clock") {
       assert(reply.live_secs !== undefined && after.time_secs >= reply.live_secs, "clock-monotonic");
     }
@@ -198,7 +213,18 @@ export default test<Command, State, { kiln: typeof kiln }>({
       expect([reply.ok, reply.error, after.clicks], "modal-blocks-bg").toEqual([false, "target_occluded", before.clicks]);
       return;
     }
+    if (cmd.op === "explain") {
+      expect([reply.ok, reply.error], "explain-cpu-unsupported").toEqual([false, "explain_unsupported"]);
+      return;
+    }
+    if (cmd.op === "verify_paint") {
+      expect([reply.ok, reply.error], "verify-paint-cpu-unsupported").toEqual([false, "verify_paint_unsupported"]);
+      return;
+    }
     expect(reply.ok, "command-succeeded").toEqual(true);
+    if (cmd.op === "query") {
+      expect(reply.ok, "query-ok").toEqual(true);
+    }
     if (cmd.op === "export_frame") {
       expect(clockAndViewport(after), "export-restores-state").toEqual(clockAndViewport(before));
       const captured = after.captured;
@@ -223,5 +249,6 @@ export default test<Command, State, { kiln: typeof kiln }>({
     const s = snapshots.kiln;
     privacy(s);
     expect(s.batch_begins, "batch-hooks-paired").toEqual(s.batch_ends);
+    assert(s.present_ordinal >= s.frame, "present-covers-cursor");
   },
 });

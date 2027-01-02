@@ -1,6 +1,6 @@
 //! Embeddable stdio JSON-RPC 2.0 MCP server exposing Kiln's built-in semantic tools
 //! (`kiln_snapshot`, `kiln_act`, `kiln_seek`, `kiln_resize`, `kiln_export_frame`,
-//! `kiln_query`, `kiln_wait`, `kiln_assert`) plus optional consumer-registered custom tools.
+//! `kiln_query`, `kiln_wait`, `kiln_assert`, `kiln_explain`, `kiln_verify_paint`) plus optional consumer-registered custom tools.
 //!
 //! Can drive either an in-process NDJSON handler (`AgentSession`, `CpuDriver`, `HeadlessDriver`)
 //! or a live Unix-domain socket app (`kiln_agent.socket.sendLine`).
@@ -73,7 +73,7 @@ pub const ServerConfig = struct {
     capture_dir: ?[]const u8 = null,
 };
 
-const BuiltinOp = enum { snapshot, act, seek, resize, export_frame, query, wait, assert };
+const BuiltinOp = enum { snapshot, act, seek, resize, export_frame, query, wait, assert, explain, verify_paint };
 const MAX_INLINE_PNG_BYTES: usize = 8 * 1024 * 1024;
 
 const BuiltinTool = struct {
@@ -206,6 +206,21 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
             "\"exists\":{\"type\":\"boolean\"},\"visible\":{\"type\":\"boolean\"},\"occluded\":{\"type\":\"boolean\"},\"disabled\":{\"type\":\"boolean\"},\"focused\":{\"type\":\"boolean\"}," ++
             "\"role\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}" ++
             "},\"required\":[\"target\"]}",
+    },
+    .{
+        .name = "kiln_explain",
+        .op = .explain,
+        .description = "Explain which paint owner produced the pixel at physical coordinates (x, y). Returns explain_unsupported when the backend has no GPU explain hook.",
+        .schema = "{\"type\":\"object\",\"properties\":{" ++
+            "\"x\":{\"type\":\"integer\",\"description\":\"Physical framebuffer X coordinate.\"}," ++
+            "\"y\":{\"type\":\"integer\",\"description\":\"Physical framebuffer Y coordinate.\"}" ++
+            "},\"required\":[\"x\",\"y\"]}",
+    },
+    .{
+        .name = "kiln_verify_paint",
+        .op = .verify_paint,
+        .description = "Run the backend paint-contract check for the current frame. Returns verify_paint_unsupported when the backend has no GPU paint hook.",
+        .schema = "{\"type\":\"object\",\"properties\":{}}",
     },
 };
 
@@ -670,7 +685,7 @@ fn buildKilnOpCommand(allocator: std.mem.Allocator, op: BuiltinOp, args_raw: []c
     return .{ .cmd = cmd, .inline_image = inline_image };
 }
 
-const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes, inline_image, role, id_prefix, visible, occluded, disabled, focused, limit, until, exists, label };
+const ArgField = enum { op, action, target, ref, key, text, value, png, include_hidden, include_snapshot, settle, frames, max_frames, width, height, time_ms, dpr, delta, dx, dy, steps, args, mods, from, move_to, probe, probes, inline_image, role, id_prefix, visible, occluded, disabled, focused, limit, until, exists, label, x, y };
 const ArgError = cursor_mod.Error || error{InvalidArguments};
 
 fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
@@ -693,6 +708,7 @@ fn allowedField(op: BuiltinOp, nested: bool, field: ArgField) bool {
         .target, .ref => op == .act or op == .wait or op == .assert,
         .value => op == .act or op == .wait or op == .assert,
         .text => op == .act or op == .query,
+        .x, .y => op == .explain,
         else => op == .act,
     };
 }
@@ -712,6 +728,7 @@ const Args = struct {
         if (op == .export_frame and !self.seen.contains(.png)) return error.InvalidArguments;
         if (op == .wait and !self.seen.contains(.until)) return error.InvalidArguments;
         if (op == .assert and !self.seen.contains(.target) and !self.seen.contains(.ref)) return error.InvalidArguments;
+        if (op == .explain and (!self.seen.contains(.x) or !self.seen.contains(.y))) return error.InvalidArguments;
         if (op != .act or self.batch) return;
         const target = self.seen.contains(.target) or self.seen.contains(.ref);
         if (!self.seen.contains(.action) and !(self.seen.contains(.move_to) and target)) return error.InvalidArguments;
@@ -756,6 +773,7 @@ fn readArgument(cur: *cursor_mod.Cursor, field: ArgField, nested: bool, args: *A
         .role, .id_prefix, .until, .label => _ = try readString(cur),
         .width => args.width = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
         .height => args.height = @intFromFloat(try readNumber(cur, true, 1, limits.MAX_VIEWPORT_DIM)),
+        .x, .y => _ = try readNumber(cur, true, 0, limits.MAX_VIEWPORT_DIM),
         .time_ms => _ = try readNumber(cur, false, 0, std.math.floatMax(f64)),
         .dpr => _ = try readNumber(cur, false, limits.MIN_VIEWPORT_DPR, limits.MAX_VIEWPORT_DPR),
         .delta, .dx, .dy => _ = try readNumber(cur, false, -limits.MAX_ACTION_DELTA, limits.MAX_ACTION_DELTA),
@@ -1250,7 +1268,7 @@ test "McpServer tools/list schemas are valid JSON and match AgentSession wire co
     defer parsed.deinit();
 
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array.items;
-    try std.testing.expectEqual(@as(usize, 8), tools.len);
+    try std.testing.expectEqual(@as(usize, 10), tools.len);
 
     const findTool = struct {
         fn get(items: []const std.json.Value, name: []const u8) std.json.ObjectMap {
@@ -2590,4 +2608,52 @@ test "McpServer exposes kiln_query/wait/assert and optional inline image/png con
     out.clearRetainingCapacity();
     try mcp_img.processLine("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_snapshot\",\"arguments\":{\"png\":\"../escape.png\",\"inline_image\":true}}}", &out.writer);
     try std.testing.expect(std.mem.find(u8, out.written(), "UnsafeOutputPath") != null or std.mem.find(u8, out.written(), "\"isError\":true") != null);
+}
+
+test "McpServer exposes kiln_explain and kiln_verify_paint" {
+    const clay = kiln.layout.clay;
+    const semantics = kiln.layout.semantics;
+    const CpuDriver = kiln.headless.cpu_driver.CpuDriver;
+    const App = struct {
+        fn update(_: *anyopaque, _: f32, _: f64, _: u64) bool {
+            return false;
+        }
+        fn layout(_: *anyopaque, _: *clay.LayoutContext, sem: *semantics.SemanticTree) void {
+            const btn = clay.id("nav.save");
+            clay.openElement(.{ .id = clay.id("root"), .layout = .{ .sizing = .{ .width = clay.sizingGrow(), .height = clay.sizingGrow() } } });
+            clay.openElement(.{ .id = btn, .layout = .{ .sizing = .{ .width = clay.sizingFixed(80), .height = clay.sizingFixed(24) } } });
+            sem.annotate(btn, .{ .id = "nav.save", .role = .button, .label = "Save", .actions = .{ .click = true } });
+            clay.closeElement();
+            clay.closeElement();
+        }
+        fn handle(raw: *anyopaque, line: []const u8, w: *std.Io.Writer) anyerror!void {
+            const d: *CpuDriver = @ptrCast(@alignCast(raw));
+            try d.handleCommandJson(line, w);
+        }
+    };
+    var dummy: u8 = 0;
+    var drv = try CpuDriver.init(std.testing.allocator, .{ .width = 160, .height = 80 }, null, .{
+        .ctx = &dummy,
+        .update = App.update,
+        .layout = App.layout,
+    });
+    defer drv.deinit();
+    var mcp = McpServer.init(std.testing.allocator, .{
+        .transport = .{ .in_process = .{ .ctx = &drv, .handle = App.handle } },
+        .max_line_bytes = 64 * 1024,
+    });
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+
+    try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "kiln_explain") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "kiln_verify_paint") != null);
+
+    out.clearRetainingCapacity();
+    try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_explain\",\"arguments\":{\"x\":10,\"y\":4}}}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "explain_unsupported") != null);
+
+    out.clearRetainingCapacity();
+    try mcp.processLine("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"kiln_verify_paint\",\"arguments\":{}}}", &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "verify_paint_unsupported") != null);
 }
