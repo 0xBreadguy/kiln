@@ -102,6 +102,7 @@ fn runWindow(allocator: std.mem.Allocator, io: std.Io) !void {
                 .fb_h = self.win.fb_h,
                 .dpr = self.win.dpr,
             });
+            self.capture.blitToDefault(self.win.fb_w, self.win.fb_h);
         }
         fn vp(raw: *anyopaque) kiln.headless.session.ViewportInfo {
             const self: *@This() = @ptrCast(@alignCast(raw));

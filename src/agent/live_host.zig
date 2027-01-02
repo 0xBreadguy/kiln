@@ -96,6 +96,14 @@ pub fn LiveCaptureFbo(comptime gl_api: type) type {
             gl_api.glViewport(0, 0, self.width, self.height);
         }
 
+        pub fn blitToDefault(self: *const Self, dst_w: i32, dst_h: i32) void {
+            if (self.fbo == 0 or self.width <= 0 or self.height <= 0 or dst_w <= 0 or dst_h <= 0) return;
+            gl_api.glBindFramebuffer(gl_api.GL_READ_FRAMEBUFFER, self.fbo);
+            gl_api.glBindFramebuffer(gl_api.GL_DRAW_FRAMEBUFFER, 0);
+            gl_api.glBlitFramebuffer(0, 0, self.width, self.height, 0, 0, dst_w, dst_h, gl_api.GL_COLOR_BUFFER_BIT, gl_api.GL_NEAREST);
+            gl_api.glBindFramebuffer(gl_api.GL_FRAMEBUFFER, 0);
+        }
+
         pub fn captureMaskedPng(
             self: *const Self,
             allocator: std.mem.Allocator,
@@ -143,35 +151,40 @@ fn beginMacos() AppNapGuard {
     const lib = dl.dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", 1) orelse return .{};
     const get_class: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "objc_getClass") orelse return .{ .lib = lib }));
     const sel_reg: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "sel_registerName") orelse return .{ .lib = lib }));
-    const msg: *const fn (?*anyopaque, ?*anyopaque) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "objc_msgSend") orelse return .{ .lib = lib }));
+    const msg_raw = dl.dlsym(lib, "objc_msgSend") orelse return .{ .lib = lib };
+    const msg0: *const fn (?*anyopaque, ?*anyopaque) ?*anyopaque = @ptrCast(@alignCast(msg_raw));
+    const msg_str: *const fn (?*anyopaque, ?*anyopaque, [*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(msg_raw));
+    const msg_act: *const fn (?*anyopaque, ?*anyopaque, u64, ?*anyopaque) ?*anyopaque = @ptrCast(@alignCast(msg_raw));
     const cls = get_class("NSProcessInfo") orelse return .{ .lib = lib };
-    const info = msg(cls, sel_reg("processInfo")) orelse return .{ .lib = lib };
-    const begin_sel = sel_reg("beginActivityWithOptions:reason:");
-    const Msg3 = *const fn (?*anyopaque, ?*anyopaque, u64, ?*anyopaque) ?*anyopaque;
-    const msg3: Msg3 = @ptrCast(@alignCast(dl.dlsym(lib, "objc_msgSend") orelse return .{ .lib = lib }));
+    const info = msg0(cls, sel_reg("processInfo")) orelse return .{ .lib = lib };
     const nsstring_cls = get_class("NSString") orelse return .{ .lib = lib };
-    const reason = msg3(nsstring_cls, sel_reg("stringWithUTF8String:"), 0, @ptrCast(@constCast("Kiln live host")));
+    const reason = msg_str(nsstring_cls, sel_reg("stringWithUTF8String:"), "Kiln live host") orelse return .{ .lib = lib };
     const opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
-    const activity = msg3(info, begin_sel, opts, reason);
+    const activity = msg_act(info, sel_reg("beginActivityWithOptions:reason:"), opts, reason) orelse return .{ .lib = lib };
+    _ = msg0(activity, sel_reg("retain"));
     return .{ .activity = activity, .lib = lib };
 }
 
 fn endMacos(self: *AppNapGuard) void {
     const lib = self.lib orelse return;
-    defer self.* = .{};
-    if (self.activity) |activity| {
-        const dl = struct {
-            extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
-        };
-        const get_class: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "objc_getClass") orelse return));
-        const sel_reg: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "sel_registerName") orelse return));
-        const msg: *const fn (?*anyopaque, ?*anyopaque) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "objc_msgSend") orelse return));
-        const cls = get_class("NSProcessInfo") orelse return;
-        const info = msg(cls, sel_reg("processInfo")) orelse return;
-        const Msg2 = *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) void;
-        const msg2: Msg2 = @ptrCast(@alignCast(dl.dlsym(lib, "objc_msgSend") orelse return));
-        msg2(info, sel_reg("endActivity:"), activity);
+    const activity = self.activity orelse {
+        self.* = .{};
+        return;
+    };
+    self.* = .{};
+    const dl = struct {
+        extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
+    };
+    const get_class: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "objc_getClass") orelse return));
+    const sel_reg: *const fn ([*:0]const u8) ?*anyopaque = @ptrCast(@alignCast(dl.dlsym(lib, "sel_registerName") orelse return));
+    const msg_raw = dl.dlsym(lib, "objc_msgSend") orelse return;
+    const msg0: *const fn (?*anyopaque, ?*anyopaque) ?*anyopaque = @ptrCast(@alignCast(msg_raw));
+    const msg_void1: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) void = @ptrCast(@alignCast(msg_raw));
+    const msg_void0: *const fn (?*anyopaque, ?*anyopaque) void = @ptrCast(@alignCast(msg_raw));
+    if (get_class("NSProcessInfo")) |cls| {
+        if (msg0(cls, sel_reg("processInfo"))) |info| msg_void1(info, sel_reg("endActivity:"), activity);
     }
+    msg_void0(activity, sel_reg("release"));
 }
 
 test "AppNapGuard is a no-op off macOS and LiveHost clock helpers stay monotonic" {

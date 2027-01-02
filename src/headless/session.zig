@@ -1614,7 +1614,7 @@ pub const AgentSession = struct {
     }
 
     fn queryNodeVisible(n: semantics_mod.ResolvedNode, include_hidden: bool) bool {
-        if (n.privacy == .hidden) return include_hidden;
+        if (n.privacy == .hidden) return false;
         return include_hidden or n.visible;
     }
 
@@ -1698,7 +1698,10 @@ pub const AgentSession = struct {
         return switch (until) {
             .settled => self.settled,
             .exists => self.resolveWaitTarget(req.single.target) != null,
-            .gone => self.resolveWaitTarget(req.single.target) == null,
+            .gone => blk: {
+                const q = req.single.target orelse break :blk false;
+                break :blk self.semantics.resolveTarget(q) == .not_found;
+            },
             .visible => if (self.resolveWaitTarget(req.single.target)) |n| n.visible else false,
             .value => blk: {
                 const n = self.resolveWaitTarget(req.single.target) orelse break :blk false;
@@ -1715,7 +1718,7 @@ pub const AgentSession = struct {
         self.beginTickBudget();
         defer self.endTickBudget();
         var steps_taken: u64 = 0;
-        if (self.clock.frame_index == 0 or until == .settled) {
+        if (self.clock.frame_index == 0 or (until == .settled and req.max_frames > 0)) {
             if (!self.stepTick(backend)) return writeErr(writer, "tick_budget_exceeded");
             steps_taken = 1;
         }
@@ -1740,7 +1743,11 @@ pub const AgentSession = struct {
         const target = req.single.target orelse return writeErr(writer, "missing_target");
         self.ensureObserved(backend);
         const want_exists = req.exists orelse true;
-        const found = self.resolveWaitTarget(target);
+        const found: ?*const semantics_mod.ResolvedNode = switch (self.semantics.resolveTarget(target)) {
+            .found => |n| n,
+            .not_found => null,
+            .ambiguous => return writeErr(writer, "target_ambiguous"),
+        };
         var buf: std.Io.Writer.Allocating = .init(self.allocator);
         defer buf.deinit();
         try buf.writer.writeByte('[');
@@ -3807,7 +3814,8 @@ test "AgentSession query/wait/assert, app quiescence, and wider semantic changes
 
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"query\",\"include_hidden\":true,\"limit\":20}", &out.writer);
-    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "internal.flag") == null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "hidden-secret") == null);
 
     out.clearRetainingCapacity();
     try sess.handleCommandJson(backend, "{\"op\":\"query\",\"nope\":1}", &out.writer);

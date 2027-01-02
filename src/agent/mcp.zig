@@ -182,7 +182,7 @@ const BUILTIN_TOOLS = [_]BuiltinTool{
             "\"text\":{\"type\":\"string\",\"description\":\"Substring match against id, label, or public value.\"}," ++
             "\"id_prefix\":{\"type\":\"string\",\"description\":\"Require node ids to start with this prefix.\"}," ++
             "\"visible\":{\"type\":\"boolean\"},\"occluded\":{\"type\":\"boolean\"},\"disabled\":{\"type\":\"boolean\"},\"focused\":{\"type\":\"boolean\"}," ++
-            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include clipped and privacy-hidden nodes. Secret values stay redacted.\"}," ++
+            "\"include_hidden\":{\"type\":\"boolean\",\"description\":\"Include fully clipped nodes. Privacy-hidden nodes stay omitted and secret values stay redacted.\"}," ++
             "\"limit\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":256,\"description\":\"Maximum nodes to return (default 20).\"}" ++
             "}}",
     },
